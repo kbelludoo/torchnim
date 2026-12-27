@@ -79,6 +79,30 @@ Limitações conhecidas: só float32/float64 (sem int/bool ainda), sem
 ops in-place com autograd (mutar tensor já no grafo não é rastreado), grad de
 cada nó é contíguo na ordem lógica dele.
 
+## Exemplos PoE2 (v0.7.0)
+
+Três exemplos reais treinando a IA do `poe2-stockfish-ai` na GPU, tudo em
+Nim dentro do runtime (rodados numa Tesla T4):
+
+- **`examples/poe2_nnue_cuda.nim`** — treina as cabeças ItemScorer e
+  PriceEstimator da NNUE P2NN replicando o treinador original (dataset,
+  split, perdas), com **QAT** (fake-quant STE + clipping ótimo de escala)
+  para a quantização int8 não destruir a regressão. Resultado quantizado
+  no holdout: item **95,52% de acurácia / MAE 2,11** e preço sintético
+  **86,19% / MAE log 0,468**, gerando o arquivo `.poe2nn` v2 de
+  281.096 bytes com verificação de ida-e-volta. Ressalva honesta: o
+  arquivo foi selecionado entre 6 execuções pela métrica do holdout, então
+  o holdout não é prova independente dele.
+- **`examples/poe2_preco_real_cuda.nim`** — retreina a cabeça de preço
+  misturando o dataset sintético com preços reais de únicos do poe.ninja
+  (API pública de economia). No holdout real, o MAE log caiu de **3,29
+  para 1,45** e a acurácia de 10% para 21–24%: melhora grande, mas longe
+  do alvo, porque as features não incluem os mods dos únicos.
+- **`examples/build_eval_cuda.nim`** — rede avaliadora de builds: MLP que
+  aprende a prever DPS/EHP/sobrevivência que o Path of Building calcularia,
+  para filtrar combinações na GPU antes do juiz exato. Dataset inicial de
+  156 builds rotuladas pelo PoB2; o gargalo é amostra, não a rede.
+
 ## Backend CUDA + BitLinear 1,58-bit + GPT na GPU
 
 `Tensor` ganhou device: `t.cuda()`, `t.cpu()`, `t.device` (`devCpu`/`devCuda`),
