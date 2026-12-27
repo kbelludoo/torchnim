@@ -28,6 +28,25 @@ suite "torchnim megakernel persistente":
                                  nLayer = 4, nHead = 4, nEmbd = 128, rng2)
     unpackMegaParams(other, flat)
     check packMegaParams(other) == flat
+    # config maior: embd 256, 6 camadas, 8 heads, ctx 256
+    var rngBig = initRand(7)
+    var big = initGPT[float32](vocabSize = 95, blockSize = 256,
+                               nLayer = 6, nHead = 8, nEmbd = 256,
+                               rngBig)
+    check big.numParams == 4828928
+    check megaParamCount(95, 256, 256, 6) == big.numParams
+    check tnCudaMegaParamFloats(95, 256, 256, 6) == big.numParams
+    check tnCudaMegaActFloats(32, 256, 256, 6, 8, 95) ==
+      megaActFloats(32, 256, 256, 6, 8, 95)
+    check tnCudaMegaScratchFloats(32, 256, 256, 6, 8, 95) ==
+      megaScratchFloats(32, 256, 256, 6, 8, 95)
+    let flatBig = packMegaParams(big)
+    var rngBig2 = initRand(99)
+    var big2 = initGPT[float32](vocabSize = 95, blockSize = 256,
+                                nLayer = 6, nHead = 8, nEmbd = 256,
+                                rngBig2)
+    unpackMegaParams(big2, flatBig)
+    check packMegaParams(big2) == flatBig
 
   test "50 steps em 1 launch: loss inicial sã e caindo":
     # corpus sintético com padrão aprendível (vocab 16)
@@ -71,7 +90,7 @@ suite "torchnim megakernel persistente":
     for v in flat:
       check v == v and abs(v) < 1e6
 
-  test "diagnóstico: 1 step megakernel vs caminho atual, mesmo batch":
+  proc diagnostico(ctx, layers, heads, embd: int, tol: float64) =
     # Mesma inicialização e MESMO batch nos dois caminhos: os
     # starts do step 0 do megakernel são replicados aqui (xorshift32
     # de kernels.cu: seed ^ 1*2654435761 ^ (tid+1)*40503).
@@ -80,6 +99,7 @@ suite "torchnim megakernel persistente":
     # divergência de layout/gradiente (ex.: peso Linear [in,out]
     # no modelo vs [out,in] no kernel).
     const vocab = 95
+    const batch = 32
     var corpus: seq[int]
     var crng = initRand(11)
     for i in 0 ..< 60000:
@@ -91,21 +111,21 @@ suite "torchnim megakernel persistente":
       s = s xor (s shl 13)
       s = s xor (s shr 17)
       s = s xor (s shl 5)
-      int(s mod uint32(corpusLen - 128 - 1))
+      int(s mod uint32(corpusLen - ctx - 1))
     var idx, targets: seq[seq[int]]
-    for b in 0 ..< 32:
+    for b in 0 ..< batch:
       let start = megaStart(42, b, corpus.len)
-      idx.add corpus[start ..< start + 128]
-      targets.add corpus[start + 1 ..< start + 129]
+      idx.add corpus[start ..< start + ctx]
+      targets.add corpus[start + 1 ..< start + ctx + 1]
 
     var rngA = initRand(123)
-    var modelA = initGPT[float32](vocabSize = vocab, blockSize = 128,
-                                  nLayer = 4, nHead = 4, nEmbd = 128,
-                                  rngA)
+    var modelA = initGPT[float32](vocabSize = vocab, blockSize = ctx,
+                                  nLayer = layers, nHead = heads,
+                                  nEmbd = embd, rngA)
     var rngB = initRand(123)
-    var modelB = initGPT[float32](vocabSize = vocab, blockSize = 128,
-                                  nLayer = 4, nHead = 4, nEmbd = 128,
-                                  rngB)
+    var modelB = initGPT[float32](vocabSize = vocab, blockSize = ctx,
+                                  nLayer = layers, nHead = heads,
+                                  nEmbd = embd, rngB)
     check packMegaParams(modelA) == packMegaParams(modelB)
 
     # caminho atual: 1 step AdamW na GPU
@@ -124,9 +144,11 @@ suite "torchnim megakernel persistente":
 
     # megakernel: 1 step, mesmo seed => mesmo batch
     let res = megaTrain(modelB, corpus, steps = 1, seed = 42,
-                        lr = 3e-3, weightDecay = 0.01)
-    echo &"  loss 1 step: atual {lossAtualVal:.4f}  " &
-         &"megakernel {res.losses[0]:.4f}"
+                        lr = 3e-3, weightDecay = 0.01, batch = batch)
+    echo &"  config ctx{ctx} L{layers} H{heads} C{embd}: " &
+         &"loss 1 step atual {lossAtualVal:.4f}  " &
+         &"megakernel {res.losses[0]:.4f}  grid {res.blocks} blocos"
+    check res.launches == 1
     check abs(lossAtualVal - float64(res.losses[0])) <= 0.01
 
     # pesos após o step, tensor a tensor
@@ -151,4 +173,12 @@ suite "torchnim megakernel persistente":
     echo &"  pior tensor: {worstName} erro máx {worst:.2e}"
     # tolerância declarada: Adam move ~lr=3e-3/step; ordem de soma
     # atômica difere, mas layout/gradiente errados dão erro ~1e-3+
-    check worst <= 5e-4
+    check worst <= tol
+
+  test "diagnóstico v1: 1 step megakernel vs caminho atual":
+    diagnostico(ctx = 128, layers = 4, heads = 4, embd = 128,
+                tol = 5e-4)
+
+  test "diagnóstico maior: 1 step megakernel vs caminho atual":
+    diagnostico(ctx = 256, layers = 6, heads = 8, embd = 256,
+                tol = 1e-3)

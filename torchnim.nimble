@@ -1,5 +1,5 @@
 # Package
-version     = "0.5.0"
+version     = "0.6.0"
 author      = "kbelludoo"
 description = "Núcleo tipo PyTorch em Nim puro: tensor, autograd e nn sem Python nem libtorch"
 license     = "MIT"

@@ -277,13 +277,15 @@ type
   AdamFn = proc (p, g, m, v: ptr float32, n: cint, lr, beta1, beta2,
                  eps, weightDecay, bc1, bc2: float32,
                  adamw: cint) {.cdecl.}
-  MegaTrainFn = proc (corpus: ptr int32, corpusLen, vocab, steps: cint,
+  MegaTrainFn = proc (corpus: ptr int32, corpusLen, vocab, batch, ctx,
+                      embd, layers, heads, steps: cint,
                       seed: cuint, lr, weightDecay: float32,
                       w, g, m, v, acts, scratch, losses: ptr float32,
                       idx, targets, starts: ptr int32,
                       outBlocks: ptr cint): cint {.cdecl.}
-  MegaSizeFn = proc (): cint {.cdecl.}
-  MegaParamFn = proc (vocab: cint): cint {.cdecl.}
+  MegaSizeFn = proc (batch, ctx, embd, layers, heads,
+                     vocab: cint): cint {.cdecl.}
+  MegaParamFn = proc (vocab, ctx, embd, layers: cint): cint {.cdecl.}
 
 var
   kernelLib: LibHandle
@@ -485,16 +487,26 @@ proc tnCudaAdam*(p, g, m, v: ptr float32, n: cint, lr, beta1, beta2, eps,
 # Um launch cooperativo executa N steps inteiros na GPU (ver
 # kernels.cu, seção megakernel, e torchnim/mega para a API de treino).
 
-proc tnCudaMegaActFloats*(): int =
-  requireKernels(); int(pMegaActFloats())
+proc tnCudaMegaActFloats*(batch = 32, ctx = 128, embd = 128,
+                          layers = 4, heads = 4, vocab = 128): int =
+  requireKernels()
+  int(pMegaActFloats(batch.cint, ctx.cint, embd.cint, layers.cint,
+                     heads.cint, vocab.cint))
 
-proc tnCudaMegaScratchFloats*(): int =
-  requireKernels(); int(pMegaScratchFloats())
+proc tnCudaMegaScratchFloats*(batch = 32, ctx = 128, embd = 128,
+                              layers = 4, heads = 4,
+                              vocab = 128): int =
+  requireKernels()
+  int(pMegaScratchFloats(batch.cint, ctx.cint, embd.cint,
+                         layers.cint, heads.cint, vocab.cint))
 
-proc tnCudaMegaParamFloats*(vocab: int): int =
-  requireKernels(); int(pMegaParamFloats(vocab.cint))
+proc tnCudaMegaParamFloats*(vocab: int, ctx = 128, embd = 128,
+                            layers = 4): int =
+  requireKernels()
+  int(pMegaParamFloats(vocab.cint, ctx.cint, embd.cint, layers.cint))
 
-proc tnCudaMegaTrain*(corpus: ptr int32, corpusLen, vocab, steps: int,
+proc tnCudaMegaTrain*(corpus: ptr int32, corpusLen, vocab, batch, ctx,
+                      embd, layers, heads, steps: int,
                       seed: uint32, lr, weightDecay: float32,
                       w, g, m, v, acts, scratch,
                       losses: ptr float32,
@@ -505,10 +517,11 @@ proc tnCudaMegaTrain*(corpus: ptr int32, corpusLen, vocab, steps: int,
   ## nada fica rodando na GPU nesse caso.
   requireKernels()
   var blocks: cint
-  let err = pMegaTrain(corpus, corpusLen.cint, vocab.cint, steps.cint,
-                       seed.cuint, lr, weightDecay, w, g, m, v, acts,
-                       scratch, losses, idx, targets, starts,
-                       addr blocks)
+  let err = pMegaTrain(corpus, corpusLen.cint, vocab.cint, batch.cint,
+                       ctx.cint, embd.cint, layers.cint, heads.cint,
+                       steps.cint, seed.cuint, lr, weightDecay, w, g,
+                       m, v, acts, scratch, losses, idx, targets,
+                       starts, addr blocks)
   if err == -1:
     raise newException(IOError,
       "megakernel: nenhum bloco cooperativo cabe residente nesta " &

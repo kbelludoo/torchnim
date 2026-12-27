@@ -4,7 +4,7 @@ Um núcleo tipo PyTorch **em Nim puro**: tensor + autograd + `nn`, sem Python,
 sem libtorch/ATen e sem dependência nenhuma além da stdlib do Nim.
 API familiar para quem vem do PyTorch, binário nativo único no fim.
 
-> Estado: v0.5.0 (fases 0–3 + backend CUDA + BitLinear 1,58-bit + megakernel persistente de treino). Instalação:
+> Estado: v0.6.0 (fases 0–3 + backend CUDA + BitLinear 1,58-bit + megakernel persistente configurável). Instalação:
 > `nimble install https://github.com/kbelludoo/torchnim`
 
 ## O que já funciona (testado)
@@ -55,6 +55,13 @@ API familiar para quem vem do PyTorch, binário nativo único no fim.
   loss) e 5000 steps em 365 s com validação 1,77. Config fixa v1
   (batch 32, contexto 128, embd 128, 4 camadas/4 heads, vocabulário ≤ 128,
   float32); erro de lançamento falha limpo sem travar a GPU.
+- **Megakernel configurável + otimizado (v0.6.0)**: dimensões variáveis
+  (`--embd --layers --heads --ctx --batch`, limites declarados e validação
+  antes de alocar), matmul 64×64 com register blocking e loads float4 —
+  modelo de 4,83M parâmetros (embd 256, 6 camadas, contexto 256) treinou
+  nas obras completas de Machado de Assis (11 obras, 3,68M caracteres,
+  `--corpus machado`) com validação **1,46 em 3000 steps a 0,203 s/step**,
+  1 launch; o config pequeno caiu para 0,028 s/step.
 
 ```nim
 let loss = mseLoss(forward(x), y)
