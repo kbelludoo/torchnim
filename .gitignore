@@ -1,0 +1,6 @@
+nimcache/
+*.exe
+/examples/xor
+/examples/fase1
+/tests/test_torchnim
+/benchmarks/bench_matmul
