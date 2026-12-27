@@ -1,0 +1,157 @@
+import std/[math, os, random, unittest]
+import ../src/torchnim
+
+proc gradcheck[T](params: openArray[Tensor[T]],
+                  lossFn: proc (): Tensor[T], tol = 1e-6) =
+  zeroGrad(params)
+  lossFn().backward()
+  let eps = 1e-6
+  for p in params:
+    for i in 0 ..< p.numel:
+      let orig = p.getFlat(i)
+      p.setFlat(i, orig + T(eps))
+      let plus = float64(lossFn().item)
+      p.setFlat(i, orig - T(eps))
+      let minus = float64(lossFn().item)
+      p.setFlat(i, orig)
+      let numeric = (plus - minus) / (2 * eps)
+      if abs(numeric - float64(p.grad[i])) >= tol:
+        echo "gradcheck falhou: shape=", p.shape, " i=", i,
+             " numérico=", numeric, " analítico=", p.grad[i]
+      check abs(numeric - float64(p.grad[i])) < tol
+
+suite "torchnim fase 2: nn":
+  test "Conv2d shape com stride/padding e gradcheck":
+    var rng = initRand(21)
+    let conv = initConv2d[float64](2, 3, 3, rng, stride = 2, padding = 1)
+    let x = randn[float64](@[2, 2, 7, 7], rng, 0.5, true)
+    check conv.forward(x).shape == @[2, 3, 4, 4]
+    let w = randn[float64](@[2, 3, 4, 4], rng)
+    gradcheck([x, conv.weight, conv.bias], proc (): Tensor[float64] =
+      sum(tanh(conv.forward(x)) * w))
+
+  test "MaxPool/AvgPool shape e gradcheck":
+    var rng = initRand(23)
+    let x = randn[float64](@[2, 3, 6, 6], rng, 1.0, true)
+    check maxPool2d(x, 2).shape == @[2, 3, 3, 3]
+    check avgPool2d(x, 3, stride = 1).shape == @[2, 3, 4, 4]
+    gradcheck([x], proc (): Tensor[float64] =
+      sum(maxPool2d(x, 2)) + sum(avgPool2d(x, 2) * avgPool2d(x, 2)))
+
+  test "Embedding: índice repetido acumula gradiente":
+    var rng = initRand(29)
+    let emb = initEmbedding[float64](10, 4, rng)
+    let embOut = emb.forward(@[3, 1, 3])
+    check embOut.shape == @[3, 4]
+    check emb.forward(@[@[1, 2], @[3, 4]]).shape == @[2, 2, 4]
+    gradcheck([emb.weight], proc (): Tensor[float64] =
+      sum(tanh(emb.forward(@[3, 1, 3, 3]))))
+
+  test "LayerNorm normaliza e gradcheck":
+    var rng = initRand(31)
+    let ln = initLayerNorm[float64](5)
+    let x = randn[float64](@[4, 5], rng, 2.0, true)
+    let y = ln.forward(x)
+    # gamma=1, beta=0 no início: cada linha tem média ~0 e var ~1
+    for r in 0 ..< 4:
+      var mu = 0.0
+      for c in 0 ..< 5: mu += y[r, c]
+      mu /= 5
+      check abs(mu) < 1e-9
+    gradcheck([x, ln.weight, ln.bias], proc (): Tensor[float64] =
+      sum(tanh(ln.forward(x)) * x))
+
+  test "Dropout: avaliação é identidade, treino escala e zera":
+    var rng = initRand(37)
+    let x = ones[float64](@[100, 100])
+    check dropout(x, 0.5, rng, training = false).data == x.data
+    let y = dropout(x, 0.5, rng, training = true)
+    var zeros = 0
+    var sumY = 0.0
+    for v in y.data:
+      if v == 0: inc zeros
+      else: check v == 2.0  # 1/(1-0.5)
+      sumY += v
+    check zeros > 4000 and zeros < 6000
+    check abs(sumY / 10000.0 - 1.0) < 0.05  # média preservada
+
+  test "CrossEntropy: valor conhecido e gradcheck":
+    let logits = tensor(@[@[2.0, 1.0, 0.1], @[0.5, 2.5, 0.3]],
+                        requiresGrad = true)
+    let loss = crossEntropyLoss(logits, @[0, 1])
+    # -mean(log softmax) calculado à mão
+    let expected = -0.5 * (ln(exp(2.0) / (exp(2.0) + exp(1.0) + exp(0.1))) +
+                           ln(exp(2.5) / (exp(0.5) + exp(2.5) + exp(0.3))))
+    check abs(loss.item - expected) < 1e-12
+    gradcheck([logits], proc (): Tensor[float64] =
+      crossEntropyLoss(logits, @[0, 1]))
+
+  test "indexSelect gradcheck (dim do meio)":
+    var rng = initRand(41)
+    let x = randn[float64](@[3, 5, 2], rng, 1.0, true)
+    gradcheck([x], proc (): Tensor[float64] =
+      sum(tanh(indexSelect(x, 1, @[4, 0, 4]))))
+
+suite "torchnim fase 2: otimizadores":
+  test "Adam minimiza quadrática; AdamW encolhe peso sem gradiente":
+    let p = tensor(@[3.0, -4.0], requiresGrad = true)
+    var opt = initAdam([p], lr = 0.1)
+    for step in 1 .. 200:
+      opt.zeroGrad()
+      sum(p * p).backward()
+      opt.step()
+    check abs(p.getFlat(0)) < 0.05 and abs(p.getFlat(1)) < 0.05
+    let q = tensor(@[1.0], requiresGrad = true)
+    var optW = initAdamW([q], lr = 0.1, weightDecay = 0.1)
+    optW.zeroGrad()
+    sum(q * 0.0).backward()   # gradiente zero: só o decay age
+    optW.step()
+    check abs(q.getFlat(0) - 0.99) < 1e-12
+
+  test "SGD com momentum desce mais rápido que sem":
+    proc run(momentum: float64): float64 =
+      let p = tensor(@[5.0], requiresGrad = true)
+      var opt = initSGD([p], lr = 0.01, momentum = momentum)
+      for step in 1 .. 50:
+        opt.zeroGrad()
+        sum(p * p).backward()
+        opt.step()
+      abs(p.getFlat(0))
+    check run(0.9) < run(0.0)
+
+suite "torchnim fase 2: DataLoader e pesos":
+  test "DataLoader: batches, último parcial, shuffle determinístico":
+    let x = tensor(@[0.0, 1, 2, 3, 4, 5, 6, 7, 8, 9], @[10, 1])
+    let y = @[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    var loader = initDataLoader(x, y, batchSize = 4, shuffle = false)
+    check loader.len == 3
+    var sizes: seq[int]
+    var seen: seq[int]
+    for batch in loader.batches:
+      sizes.add batch.y.len
+      seen.add batch.y
+      check batch.x.shape == @[batch.y.len, 1]
+    check sizes == @[4, 4, 2]
+    check seen == y
+    var l1 = initDataLoader(x, y, batchSize = 10, shuffle = true, seed = 7)
+    var l2 = initDataLoader(x, y, batchSize = 10, shuffle = true, seed = 7)
+    for batch in l1.batches: seen = batch.y
+    var seen2: seq[int]
+    for batch in l2.batches: seen2 = batch.y
+    check seen == seen2          # mesma seed, mesma ordem
+    check seen != y              # e embaralhou de verdade
+
+  test "save/load state dict roundtrip (float32 e float64)":
+    var rng = initRand(43)
+    let layer = initLinear[float32](4, 3, rng)
+    let path = getTempDir() / "torchnim-test-weights.bin"
+    saveStateDict(path, [("fc.weight", layer.weight),
+                         ("fc.bias", layer.bias)])
+    let fresh = initLinear[float32](4, 3, rng)
+    loadStateDict(path, [("fc.weight", fresh.weight),
+                         ("fc.bias", fresh.bias)])
+    check fresh.weight.data == layer.weight.data
+    check fresh.bias.data == layer.bias.data
+    let loaded = loadStateDictFile[float32](path)
+    check loaded.len == 2 and loaded[0][0] == "fc.weight"
+    removeFile(path)

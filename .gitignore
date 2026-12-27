@@ -4,3 +4,16 @@ nimcache/
 /examples/fase1
 /tests/test_torchnim
 /benchmarks/bench_matmul
+/examples/mnist
+/examples/data/
+/tests/test_nn
+/examples/cnn_mnist
+/examples/gpt
+/tests/test_transformer
+/colab/
+/examples/mlp_cuda
+/examples/gpt_cuda
+/tests/test_cuda
+/tests/test_gpt_cuda
+*.so
+libtorchnim_cuda.so

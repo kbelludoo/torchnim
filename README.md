@@ -4,10 +4,10 @@ Um núcleo tipo PyTorch **em Nim puro**: tensor + autograd + `nn`, sem Python,
 sem libtorch/ATen e sem dependência nenhuma além da stdlib do Nim.
 API familiar para quem vem do PyTorch, binário nativo único no fim.
 
-> Estado: v0.1.0 (fases 0–1 do roadmap abaixo). Instalação:
+> Estado: v0.4.0 (fases 0–3 + backend CUDA + BitLinear 1,58-bit). Instalação:
 > `nimble install https://github.com/kbelludoo/torchnim`
 
-## O que já funciona (fases 0–1, testado)
+## O que já funciona (testado)
 
 - `Tensor[T]` **N-d** genérico (`float32`/`float64`) com shape/strides/offset
 - **Views que compartilham storage**: `transpose`/`t`, `permute`, `reshape`
@@ -22,14 +22,30 @@ API familiar para quem vem do PyTorch, binário nativo único no fim.
 - `matmul` 2D e **em lote** (`[...,m,k] @ [...,k,n]`, broadcast do lote),
   com caminho rápido para 2D contíguo
 - Autograd reverse-mode: `loss.backward()`, gradiente acumulando até `zeroGrad`
-- `nn`: `Linear` (init Xavier, aceita entrada `[..., in]`), `parameters`, SGD,
-  `mseLoss`
-- **15 testes**, incluindo gradcheck (analítico vs numérico, erro < 1e-6) de
-  views/broadcast/elementwise/reduções/softmax/cat/matmul em lote e o MLP
-  aprendendo XOR (loss 0,249 → 0,00037)
-- Benchmark inicial (`benchmarks/bench_matmul.nim`): matmul 512×512 float64
-  ~111 ms forward (**~2,4 GFLOPS**, kernel ingênuo single-thread, `-d:release`
-  nesta máquina compartilhada). Longe de BLAS — performance é a fase 4.
+- `nn` (módulos `torchnim/nn`, `torchnim/optim`, `torchnim/dataset`,
+  `torchnim/serialize`; `import torchnim` traz tudo): `Linear`, `Conv2d`
+  (stride/padding, via im2col+matmul), `maxPool2d`/`avgPool2d`, `flatten`,
+  `Embedding`, `LayerNorm`, `Dropout`, `crossEntropyLoss`, `mseLoss`,
+  otimizadores SGD com momentum e **Adam/AdamW**, `DataLoader` com shuffle
+  determinístico e salvar/carregar pesos (`saveStateDict`/`loadStateDict`)
+- **31 testes CPU** (+ testes GPU em `tests/test_cuda.nim` e `tests/test_gpt_cuda.nim`, com skip limpo sem GPU), incluindo gradcheck (analítico vs numérico, erro < 1e-6) de
+  views/broadcast/elementwise/reduções/softmax/cat/matmul em lote, Conv2d,
+  pooling, Embedding, LayerNorm, CrossEntropy e indexSelect
+- **MNIST de verdade** (`examples/mnist.nim`, baixa o dataset na 1ª vez):
+  MLP 784→128→10 float32 + Adam, 60 mil imagens, **97,41% de acurácia no
+  teste em 5 epochs (~4,4 s/epoch** nesta máquina), pesos salvos e
+  recarregados com a mesma acurácia. CNN (`examples/cnn_mnist.nim`) em
+  subconjunto de 6 mil imagens: 90,40% (teste de 2 mil) em 2 epochs —
+  o im2col ainda é ingênuo (~27 s/epoch no subconjunto), performance é a
+  fase 4
+- Kernels CPU via C emitido pelo Nim (`__restrict__`): matmul 512×512
+  float32 **16,4 GFLOPS** single-thread; na GPU (Tesla T4) matmul 1024×1024
+  entre **279 e 439 GFLOPS** nas rodadas medidas.
+- **GPT decoder-only** (`torchnim/transformer`, estilo nanoGPT) treinando
+  Dom Casmurro em nível de caractere (381.456 caracteres, vocabulário 95,
+  821.888 parâmetros): na GPU, validação 4,50 → **2,50 em 400 steps**
+  (batch 64, 0,43 s/step, memória plana) e → **1,71 em 1500 steps**
+  (batch 32), gerando português reconhecível com ortografia antiga.
 
 ```nim
 let loss = mseLoss(forward(x), y)
@@ -38,13 +54,59 @@ loss.backward()
 sgdStep(params, lr = 0.5)
 ```
 
-Rodar: `nim c -r -d:release examples/xor.nim` e `examples/fase1.nim` ·
-Testes: `nim c -r -d:release tests/test_torchnim.nim` ·
+Rodar: `nim c -r -d:release examples/mnist.nim` (e `xor.nim`, `fase1.nim`,
+`cnn_mnist.nim`) · Testes: `nim c -r -d:release tests/test_torchnim.nim` e
+`tests/test_nn.nim` ·
 Bench: `nim c -r -d:release benchmarks/bench_matmul.nim`
 
-Limitações conhecidas: só CPU, só float32/float64 (sem int/bool ainda), sem
+Limitações conhecidas: só float32/float64 (sem int/bool ainda), sem
 ops in-place com autograd (mutar tensor já no grafo não é rastreado), grad de
 cada nó é contíguo na ordem lógica dele.
+
+## Backend CUDA + BitLinear 1,58-bit + GPT na GPU
+
+`Tensor` ganhou device: `t.cuda()`, `t.cpu()`, `t.device` (`devCpu`/`devCuda`),
+no espírito do PyTorch. Na GPU (só **float32**, tensores contíguos) rodam:
+elementwise `+ - * /` (mesmo shape e bias/sufixo) e unárias
+(`relu`/`gelu`/`tanh`/`sigmoid`/`exp`/`log`/`sqrt`/`abs`/`neg`/escalar),
+`matmul` 2D (kernel com tiling em shared memory), `softmax` na última dim,
+`sum`/`mean` (última dim e total), `mseLoss` e `Linear` — tudo com backward
+na GPU; o gradiente é sincronizado para `t.grad` (seq CPU) no fim do
+`backward()`, e `zeroGrad`/`sgdStep` são cientes de CUDA. Os kernels vivem em
+`src/torchnim/kernels.cu` e o Nim carrega `libcudart` + a lib de kernels com
+dlopen preguiçoso: importar e rodar na CPU **não** exige GPU nem CUDA.
+
+```bash
+nvcc -O3 -arch=sm_75 -shared -Xcompiler -fPIC \
+  src/torchnim/kernels.cu -o libtorchnim_cuda.so
+nim c -d:release --mm:orc --path:src -o:test_cuda tests/test_cuda.nim
+LD_LIBRARY_PATH=. ./test_cuda          # sem GPU: SKIP limpo, exit 0
+nim c -d:release --mm:orc --path:src -o:mlp_cuda examples/mlp_cuda.nim
+LD_LIBRARY_PATH=. ./mlp_cuda
+nim c -d:release --mm:orc --path:src -o:test_gpt_cuda tests/test_gpt_cuda.nim
+LD_LIBRARY_PATH=.:/usr/lib64-nvidia ./test_gpt_cuda
+nim c -d:release --mm:orc --path:src -o:gpt_cuda examples/gpt_cuda.nim
+LD_LIBRARY_PATH=.:/usr/lib64-nvidia ./gpt_cuda --steps 400
+```
+
+Alternativa linkando direto (sem dlopen dos kernels):
+`nim c --passL:"-L. -ltorchnim_cuda -L/usr/local/cuda/lib64 -lcudart -lstdc++ -Wl,-rpath,." ...`
+— o caminho padrão continua dlopen preguiçoso para a CPU não exigir CUDA.
+
+**BitLinear** (`torchnim/nn`): pesos ternários `{-1, 0, +1}` estilo BitNet
+b1.58 — escala por linha (média dos `|w|`), treino com STE
+(straight-through: forward ternário, gradiente direto pro peso mestre float),
+inferência empacotada em **2 bits/peso** (`packWeights`/`forwardPacked`;
+camada 128×128: 5.120 B vs 66.048 B float32, ~7,8%). Funciona na CPU e na
+GPU (dequant + matmul).
+
+Limitações honestas: float64, convolução, `cat`/`gatherFlat`/`max`/`clamp`,
+`indexSelect` fora da dim 0, broadcast de lote parcial no matmul e SGD com
+momentum ainda são CPU; views GPU de mais de 4 dims caem para cópia via CPU
+em `contiguous`; depois do `backward()`/`freeGraph` os dados dos
+intermediários GPU voltam ao cache e não devem mais ser lidos (o loss raiz
+sobrevive ao backward); o cache segura o pico de VRAM do treino até
+`devEmptyCache()`.
 
 ## Por que não é "reescrever o PyTorch inteiro"
 
@@ -57,11 +119,11 @@ equipe grande — prometer isso seria mentira. O projeto viável e útil é o
 |---|---|---|
 | 0 ✅ | Tensor 2D, autograd, Linear, SGD | gradcheck + XOR |
 | 1 ✅ | Tensor N-d shape/strides/views, broadcasting geral, float32/float64, elementwise/reduções/softmax/cat, matmul em lote | 15 testes com gradcheck das ops novas |
-| 2 | `nn` de verdade: Conv2d, Embedding, LayerNorm, Dropout, CrossEntropy, Adam/AdamW, DataLoader, salvar/carregar pesos | treinar MNIST (ou Fashion-MNIST) em CPU e reportar acurácia |
-| 3 | Transformer: atenção multi-head, bloco GPT | treinar um GPT minúsculo em texto e gerar texto |
+| 2 ✅ | `nn` de verdade: Conv2d, pooling, Embedding, LayerNorm, Dropout, CrossEntropy, Adam/AdamW, DataLoader, salvar/carregar pesos | MNIST: MLP 97,41% teste em 5 epochs; CNN 90,40% em subconjunto |
+| 3 ✅ | Transformer: atenção multi-head, bloco GPT | GPT minúsculo em Dom Casmurro (CPU e GPU), geração de texto |
 | 4 | Performance: matmul com blocking/SIMD/threads, BLAS opcional | benchmark honesto vs PyTorch CPU no mesmo modelo, mesmo dataset |
 | 5 | Interop: importar pesos (safetensors), talvez ONNX | carregar um modelo treinado fora e rodar inferência |
-| ? | GPU (CUDA) | decisão separada — é outro projeto dentro do projeto |
+| 3.5 ✅ | Backend CUDA v1 + BitLinear 1,58-bit | 6 testes GPU na T4, matmul 347–439 GFLOPS, MLP GPU, ternário 7,8% da memória |
 
 ## Como isso se diferencia do que já existe em Nim
 
