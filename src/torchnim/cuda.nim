@@ -277,6 +277,13 @@ type
   AdamFn = proc (p, g, m, v: ptr float32, n: cint, lr, beta1, beta2,
                  eps, weightDecay, bc1, bc2: float32,
                  adamw: cint) {.cdecl.}
+  MegaTrainFn = proc (corpus: ptr int32, corpusLen, vocab, steps: cint,
+                      seed: cuint, lr, weightDecay: float32,
+                      w, g, m, v, acts, scratch, losses: ptr float32,
+                      idx, targets, starts: ptr int32,
+                      outBlocks: ptr cint): cint {.cdecl.}
+  MegaSizeFn = proc (): cint {.cdecl.}
+  MegaParamFn = proc (vocab: cint): cint {.cdecl.}
 
 var
   kernelLib: LibHandle
@@ -305,6 +312,10 @@ var
   pCrossEntropy: CrossEntropyFn
   pCrossEntropyBwd: CrossEntropyBwdFn
   pAdam: AdamFn
+  pMegaTrain: MegaTrainFn
+  pMegaActFloats: MegaSizeFn
+  pMegaScratchFloats: MegaSizeFn
+  pMegaParamFloats: MegaParamFn
 
 proc requireKernels() =
   requireCudart()
@@ -347,6 +358,10 @@ proc requireKernels() =
   pCrossEntropy = sym[CrossEntropyFn]("tnCudaCrossEntropy")
   pCrossEntropyBwd = sym[CrossEntropyBwdFn]("tnCudaCrossEntropyBwd")
   pAdam = sym[AdamFn]("tnCudaAdam")
+  pMegaTrain = sym[MegaTrainFn]("tnCudaMegaTrain")
+  pMegaActFloats = sym[MegaSizeFn]("tnCudaMegaActFloats")
+  pMegaScratchFloats = sym[MegaSizeFn]("tnCudaMegaScratchFloats")
+  pMegaParamFloats = sym[MegaParamFn]("tnCudaMegaParamFloats")
 
 proc tnCudaBinary*(op, mode: cint, a, b, o: ptr float32, n, modv: cint) =
   requireKernels(); pBinary(op, mode, a, b, o, n, modv)
@@ -465,3 +480,40 @@ proc tnCudaAdam*(p, g, m, v: ptr float32, n: cint, lr, beta1, beta2, eps,
                  weightDecay, bc1, bc2: float32, adamw: cint) =
   requireKernels()
   pAdam(p, g, m, v, n, lr, beta1, beta2, eps, weightDecay, bc1, bc2, adamw)
+
+# ------------------------------------------------- megakernel persistente
+# Um launch cooperativo executa N steps inteiros na GPU (ver
+# kernels.cu, seção megakernel, e torchnim/mega para a API de treino).
+
+proc tnCudaMegaActFloats*(): int =
+  requireKernels(); int(pMegaActFloats())
+
+proc tnCudaMegaScratchFloats*(): int =
+  requireKernels(); int(pMegaScratchFloats())
+
+proc tnCudaMegaParamFloats*(vocab: int): int =
+  requireKernels(); int(pMegaParamFloats(vocab.cint))
+
+proc tnCudaMegaTrain*(corpus: ptr int32, corpusLen, vocab, steps: int,
+                      seed: uint32, lr, weightDecay: float32,
+                      w, g, m, v, acts, scratch,
+                      losses: ptr float32,
+                      idx, targets, starts: ptr int32): int =
+  ## Lança o megakernel (1 launch p/ todos os steps) e devolve o
+  ## tamanho do grid cooperativo lançado. Erro de lançamento ou
+  ## grid que não cabe residente vira IOError com mensagem clara —
+  ## nada fica rodando na GPU nesse caso.
+  requireKernels()
+  var blocks: cint
+  let err = pMegaTrain(corpus, corpusLen.cint, vocab.cint, steps.cint,
+                       seed.cuint, lr, weightDecay, w, g, m, v, acts,
+                       scratch, losses, idx, targets, starts,
+                       addr blocks)
+  if err == -1:
+    raise newException(IOError,
+      "megakernel: nenhum bloco cooperativo cabe residente nesta " &
+      "GPU (occupancy zero); treino não lançado")
+  if err != 0:
+    checkCuda(err, "cudaLaunchCooperativeKernel (megakernel, grid de " &
+                   $blocks & " blocos não lançado; GPU livre)")
+  int(blocks)

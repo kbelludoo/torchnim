@@ -9,7 +9,9 @@
 //             11 pow escalar (x^s, p/ LayerNorm)
 // Backward sempre acumula (+=) no gradiente de destino.
 #include <cuda_runtime.h>
+#include <cooperative_groups.h>
 #include <math.h>
+#include <stdlib.h>
 
 namespace {
 
@@ -518,6 +520,586 @@ void tnCudaAdam(float* p, const float* g, float* m, float* v, int n,
   if (n > 0)
     adamKernel<<<blocksFor(n), 256>>>(p, g, m, v, n, lr, beta1, beta2, eps,
                                       weightDecay, bc1, bc2, adamw);
+}
+
+}  // extern "C"
+
+// ============================================================ megakernel
+// Treino persistente do GPT (config fixa v1: B=32, T=128, C=128,
+// L=4, H=4, hs=32, MLP=512, vocab runtime <= 128, float32).
+// UM launch cooperativo executa N steps inteiros na GPU: amostragem
+// do corpus residente, forward, backward, cross-entropy e AdamW,
+// com grid.sync() entre fases. A CPU só sobe corpus/pesos uma vez e
+// lê losses/pesos no fim. Sem alocação dentro do kernel: pesos,
+// gradientes, m/v do AdamW, ativações e scratch são buffers fixos
+// pré-alocados pelo host (layout abaixo, espelhado em mega.nim).
+//
+// Layout de pesos (float32, concatenado):
+//   tokEmb [V*C] | posEmb [T*C] | 4x bloco | lnF [2*C]
+//   bloco: ln1 w/b [C,C] | cAttn W [3C,C] b [3C] | cProj W [C,C] b [C]
+//          ln2 w/b [C,C] | mlpFc W [4C,C] b [4C] | mlpProj W [C,4C] b [C]
+// Layout de ativações por camada (ACT_LAYER floats) e scratch:
+//   ver constantes MEGA_ACT_* / MEGA_SCR_* abaixo.
+
+namespace cg = cooperative_groups;
+
+namespace mega {
+
+constexpr int B = 32, T = 128, C = 128, L = 4, H = 4, HS = 32;
+constexpr int BT = B * T;              // 4096 tokens
+constexpr int MLP = 4 * C;             // 512
+constexpr int BLOCK_PARAMS = 198272;   // por camada (ver layout acima)
+
+// ativações por camada
+constexpr int A_X = 0;                       // [BT,C] residual in
+constexpr int A_LN1 = 524288;                // [BT,C]
+constexpr int A_XH1 = 1048576;               // [BT,C] xhat ln1
+constexpr int A_QKV = 1572864;               // [BT,3C]
+constexpr int A_Q = 3145728;                 // [B*H,T,HS]
+constexpr int A_K = 3670016;
+constexpr int A_V = 4194304;
+constexpr int A_PROBS = 4718592;             // [B*H,T,T]
+constexpr int A_Y = 6815744;                 // [BT,C] attn merged
+constexpr int A_MID = 7340032;               // [BT,C] residual meio
+constexpr int A_LN2 = 7864320;               // [BT,C]
+constexpr int A_XH2 = 8388608;               // [BT,C]
+constexpr int A_PRE = 8912896;               // [BT,MLP]
+constexpr int A_GELU = 11010048;             // [BT,MLP]
+constexpr int A_RSTD1 = 13107200;            // [BT]
+constexpr int A_RSTD2 = 13111296;            // [BT]
+constexpr int ACT_LAYER = 13115392;
+constexpr int A_FIN = L * ACT_LAYER;
+constexpr int A_CUR = A_FIN;                 // [BT,C] residual final
+constexpr int A_LNF = A_FIN + 524288;        // [BT,C]
+constexpr int A_XHF = A_FIN + 1048576;       // [BT,C]
+constexpr int A_LOGITS = A_FIN + 1572864;    // [BT,128] (vocab<=128)
+constexpr int A_RSTDF = A_FIN + 2097152;     // [BT]
+constexpr int ACT_TOTAL = A_FIN + 2101248;
+
+// scratch (reusado entre fases, sempre após grid.sync)
+constexpr int S_DX = 0;                      // [BT,C] grad residual
+constexpr int S_TMP = 524288;                // [BT,C]
+constexpr int S_DMLP = 1048576;              // [BT,MLP]
+constexpr int S_DPROBS = 3145728;            // [B*H,T,T]
+constexpr int S_DQKV = 5242880;              // [BT,3C]
+constexpr int S_DQ = 6815744;                // [B*H,T,HS]
+constexpr int S_DK = 7340032;
+constexpr int S_DV = 7864320;
+constexpr int S_DYH = 8388608;               // [B*H,T,HS] / ramo LN
+constexpr int S_DLOGITS = 8912896;           // [BT,128]
+constexpr int S_LOSSACC = 9437184;           // [1]
+constexpr int SCRATCH_TOTAL = 9437185;
+
+// offsets dentro do bloco de parâmetros de uma camada
+constexpr int P_LN1W = 0, P_LN1B = 128;
+constexpr int P_CATTNW = 256, P_CATTNB = 49408;
+constexpr int P_CPROJW = 49792, P_CPROJB = 66176;
+constexpr int P_LN2W = 66304, P_LN2B = 66432;
+constexpr int P_FCW = 66560, P_FCB = 132096;
+constexpr int P_PROJW = 132608, P_PROJB = 198144;
+static_assert(P_PROJB + C == BLOCK_PARAMS,
+              "layout do bloco nao fecha em BLOCK_PARAMS");
+
+__host__ __device__ __forceinline__ int tokOff(int vocab) { return 0; }
+__host__ __device__ __forceinline__ int posOff(int vocab) { return vocab * C; }
+__host__ __device__ __forceinline__ int layerOff(int vocab, int l) {
+  return vocab * C + T * C + l * BLOCK_PARAMS;
+}
+__host__ __device__ __forceinline__ int lnFOff(int vocab) {
+  return vocab * C + T * C + L * BLOCK_PARAMS;
+}
+__host__ __device__ __forceinline__ int totalParams(int vocab) {
+  return lnFOff(vocab) + 2 * C;
+}
+
+__device__ __forceinline__ unsigned xorshift32(unsigned x) {
+  x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+  return x;
+}
+
+// Matmul tiled 16x16 com grid-stride sobre tiles (batch incluído).
+// C[M,N] = A[M,K] @ B[K,N]; transA: A físico é [K,M]; transB: B
+// físico é [N,K]. accumulate: C += resultado (senão C = resultado
+// + bias[col] se bias != nullptr).
+__device__ void matmul(const float* A, const float* Bm, float* Cm,
+                       int M, int K, int N, int transA, int transB,
+                       int accumulate, const float* bias, int batch,
+                       int aStride, int bStride, int cStride) {
+  __shared__ float As[16][17];
+  __shared__ float Bs[16][17];
+  const int tilesM = (M + 15) / 16;
+  const int tilesN = (N + 15) / 16;
+  const int totalTiles = batch * tilesM * tilesN;
+  for (int tile = blockIdx.x; tile < totalTiles; tile += gridDim.x) {
+    int bt = tile / (tilesM * tilesN);
+    int rem = tile % (tilesM * tilesN);
+    int tm = rem / tilesN;
+    int tn = rem % tilesN;
+    const float* a = A + bt * aStride;
+    const float* b = Bm + bt * bStride;
+    float* c = Cm + bt * cStride;
+    int row = tm * 16 + threadIdx.y;
+    int col = tn * 16 + threadIdx.x;
+    float acc = 0.0f;
+    for (int t = 0; t < (K + 15) / 16; t++) {
+      int aCol = t * 16 + threadIdx.x;
+      int bRow = t * 16 + threadIdx.y;
+      As[threadIdx.y][threadIdx.x] =
+          (row < M && aCol < K)
+              ? (transA ? a[aCol * M + row] : a[row * K + aCol])
+              : 0.0f;
+      Bs[threadIdx.y][threadIdx.x] =
+          (bRow < K && col < N)
+              ? (transB ? b[col * K + bRow] : b[bRow * N + col])
+              : 0.0f;
+      __syncthreads();
+      #pragma unroll
+      for (int j = 0; j < 16; j++)
+        acc += As[threadIdx.y][j] * Bs[j][threadIdx.x];
+      __syncthreads();
+    }
+    if (row < M && col < N) {
+      if (accumulate) c[row * N + col] += acc;
+      else c[row * N + col] = acc + (bias ? bias[col] : 0.0f);
+    }
+    __syncthreads();
+  }
+}
+
+__device__ void lnForward(const float* x, float* out, float* xhat,
+                          float* rstd, const float* gamma,
+                          const float* beta, int tid, int nthreads) {
+  for (int r = tid; r < BT; r += nthreads) {
+    const float* xr = x + r * C;
+    float mean = 0.0f;
+    for (int j = 0; j < C; j++) mean += xr[j];
+    mean /= C;
+    float var = 0.0f;
+    for (int j = 0; j < C; j++) {
+      float d = xr[j] - mean;
+      var += d * d;
+    }
+    var /= C;
+    float rs = rsqrtf(var + 1e-5f);
+    rstd[r] = rs;
+    float* orow = out + r * C;
+    float* hrow = xhat + r * C;
+    for (int j = 0; j < C; j++) {
+      float h = (xr[j] - mean) * rs;
+      hrow[j] = h;
+      orow[j] = h * gamma[j] + beta[j];
+    }
+  }
+}
+
+// dx de uma linha + dgamma/dbeta por chunks (32 chunks por coluna).
+__device__ void lnBackward(const float* dy, const float* xhat,
+                           const float* rstd, const float* gamma,
+                           float* dx, float* dgamma, float* dbeta,
+                           int tid, int nthreads) {
+  for (int r = tid; r < BT; r += nthreads) {
+    const float* dyr = dy + r * C;
+    const float* hr = xhat + r * C;
+    float s1 = 0.0f, s2 = 0.0f;
+    for (int j = 0; j < C; j++) {
+      float dg = dyr[j] * gamma[j];
+      s1 += dg;
+      s2 += dg * hr[j];
+    }
+    float scale = rstd[r] / C;
+    float* dxr = dx + r * C;
+    for (int j = 0; j < C; j++)
+      dxr[j] = scale * (C * dyr[j] * gamma[j] - s1 - hr[j] * s2);
+  }
+  for (int idx = tid; idx < C * 32; idx += nthreads) {
+    int col = idx / 32;
+    int chunk = idx % 32;
+    float sg = 0.0f, sb = 0.0f;
+    for (int r = chunk * (BT / 32); r < (chunk + 1) * (BT / 32); r++) {
+      sg += dy[r * C + col] * xhat[r * C + col];
+      sb += dy[r * C + col];
+    }
+    atomicAdd(&dgamma[col], sg);
+    atomicAdd(&dbeta[col], sb);
+  }
+}
+
+__device__ void biasGrad(const float* dy, float* dbias, int rows,
+                         int cols, int tid, int nthreads) {
+  const int chunks = 32;
+  const int per = rows / chunks;
+  for (int idx = tid; idx < cols * chunks; idx += nthreads) {
+    int col = idx / chunks;
+    int chunk = idx % chunks;
+    float s = 0.0f;
+    for (int r = chunk * per; r < (chunk + 1) * per; r++)
+      s += dy[r * cols + col];
+    atomicAdd(&dbias[col], s);
+  }
+}
+
+}  // namespace mega
+
+__global__ void megaTrainKernel(const int* corpus, int corpusLen,
+                                int vocab, int steps, unsigned seed,
+                                float lr, float weightDecay, float* W,
+                                float* G, float* M, float* V,
+                                float* acts, float* scratch,
+                                float* losses, int* idx, int* targets,
+                                int* starts) {
+  using namespace mega;
+  cg::grid_group grid = cg::this_grid();
+  const int tid = blockIdx.x * 256 + threadIdx.y * 16 + threadIdx.x;
+  const int nthreads = gridDim.x * 256;
+  const int nParams = totalParams(vocab);
+  const float attnScale = 0.17677669529663687f;  // 1/sqrt(32)
+
+  for (int step = 0; step < steps; step++) {
+    // ---- zera gradientes + amostra batch do corpus residente
+    for (int i = tid; i < nParams; i += nthreads) G[i] = 0.0f;
+    if (tid < B) {
+      unsigned s = seed ^ (unsigned)(step + 1) * 2654435761u ^
+                   (unsigned)(tid + 1) * 40503u;
+      if (s == 0) s = 1;
+      s = xorshift32(s);
+      starts[tid] = (int)(s % (unsigned)(corpusLen - T - 1));
+    }
+    if (tid == 0) scratch[S_LOSSACC] = 0.0f;
+    grid.sync();
+    for (int i = tid; i < BT; i += nthreads) {
+      int start = starts[i / T];
+      int t = i % T;
+      idx[i] = corpus[start + t];
+      targets[i] = corpus[start + t + 1];
+    }
+    grid.sync();
+
+    // ---- embedding tok+pos -> X da camada 0
+    {
+      const float* tok = W + tokOff(vocab);
+      const float* pos = W + posOff(vocab);
+      float* x = acts + A_X;
+      for (int i = tid; i < BT * C; i += nthreads) {
+        int tok_i = idx[i / C];
+        int t = (i / C) % T;
+        x[i] = tok[tok_i * C + i % C] + pos[t * C + i % C];
+      }
+    }
+    grid.sync();
+
+    // ---- forward das camadas
+    for (int l = 0; l < L; l++) {
+      float* act = acts + l * ACT_LAYER;
+      const float* p = W + layerOff(vocab, l);
+      lnForward(act + A_X, act + A_LN1, act + A_XH1, act + A_RSTD1,
+                p + P_LN1W, p + P_LN1B, tid, nthreads);
+      grid.sync();
+      matmul(act + A_LN1, p + P_CATTNW, act + A_QKV, BT, C, 3 * C,
+             0, 1, 0, p + P_CATTNB, 1, 0, 0, 0);
+      grid.sync();
+      // split heads: qkv [B,T,3C] -> q/k/v [B,H,T,HS]
+      for (int i = tid; i < BT * C; i += nthreads) {
+        int d = i % HS;
+        int t = (i / HS) % T;
+        int h = (i / (HS * T)) % H;
+        int b = i / (HS * T * H);
+        int src = (b * T + t) * 3 * C + h * HS + d;
+        act[A_Q + i] = act[A_QKV + src];
+        act[A_K + i] = act[A_QKV + src + C];
+        act[A_V + i] = act[A_QKV + src + 2 * C];
+      }
+      grid.sync();
+      matmul(act + A_Q, act + A_K, act + A_PROBS, T, HS, T,
+             0, 1, 0, nullptr, B * H, T * HS, T * HS, T * T);
+      grid.sync();
+      // softmax causal com escala, in-place em PROBS
+      for (int r = tid; r < B * H * T; r += nthreads) {
+        int t = r % T;
+        float* row = act + A_PROBS + r * T;
+        float mx = -1e30f;
+        for (int j = 0; j <= t; j++)
+          mx = fmaxf(mx, row[j] * attnScale);
+        float total = 0.0f;
+        for (int j = 0; j < T; j++) {
+          float e = j <= t ? expf(row[j] * attnScale - mx) : 0.0f;
+          row[j] = e;
+          total += e;
+        }
+        float inv = 1.0f / total;
+        for (int j = 0; j < T; j++) row[j] *= inv;
+      }
+      grid.sync();
+      matmul(act + A_PROBS, act + A_V, scratch + S_DYH, T, T, HS,
+             0, 0, 0, nullptr, B * H, T * T, T * HS, T * HS);
+      grid.sync();
+      // merge heads: [B,H,T,HS] -> Y [B,T,C]
+      for (int i = tid; i < BT * C; i += nthreads) {
+        int d = i % HS;
+        int t = (i / HS) % T;
+        int h = (i / (HS * T)) % H;
+        int b = i / (HS * T * H);
+        act[A_Y + (b * T + t) * C + h * HS + d] = scratch[S_DYH + i];
+      }
+      grid.sync();
+      matmul(act + A_Y, p + P_CPROJW, scratch + S_TMP, BT, C, C,
+             0, 1, 0, p + P_CPROJB, 1, 0, 0, 0);
+      grid.sync();
+      for (int i = tid; i < BT * C; i += nthreads)
+        act[A_MID + i] = act[A_X + i] + scratch[S_TMP + i];
+      grid.sync();
+      lnForward(act + A_MID, act + A_LN2, act + A_XH2, act + A_RSTD2,
+                p + P_LN2W, p + P_LN2B, tid, nthreads);
+      grid.sync();
+      matmul(act + A_LN2, p + P_FCW, act + A_PRE, BT, C, MLP,
+             0, 1, 0, p + P_FCB, 1, 0, 0, 0);
+      grid.sync();
+      for (int i = tid; i < BT * MLP; i += nthreads)
+        act[A_GELU + i] = unaryF(1, act[A_PRE + i], 0.0f);
+      grid.sync();
+      matmul(act + A_GELU, p + P_PROJW, scratch + S_TMP, BT, MLP, C,
+             0, 1, 0, p + P_PROJB, 1, 0, 0, 0);
+      grid.sync();
+      float* nextX = (l + 1 < L) ? acts + (l + 1) * ACT_LAYER + A_X
+                                 : acts + A_CUR;
+      for (int i = tid; i < BT * C; i += nthreads)
+        nextX[i] = act[A_MID + i] + scratch[S_TMP + i];
+      grid.sync();
+    }
+
+    // ---- lnF + cabeça amarrada + cross-entropy (fwd+bwd dos logits)
+    {
+      const float* p = W + lnFOff(vocab);
+      lnForward(acts + A_CUR, acts + A_LNF, acts + A_XHF,
+                acts + A_RSTDF, p, p + C, tid, nthreads);
+      grid.sync();
+      matmul(acts + A_LNF, W + tokOff(vocab), acts + A_LOGITS,
+             BT, C, vocab, 0, 1, 0, nullptr, 1, 0, 0, 0);
+      grid.sync();
+      for (int r = tid; r < BT; r += nthreads) {
+        const float* row = acts + A_LOGITS + r * vocab;
+        float* drow = scratch + S_DLOGITS + r * vocab;
+        float mx = row[0];
+        for (int j = 1; j < vocab; j++) mx = fmaxf(mx, row[j]);
+        float total = 0.0f;
+        for (int j = 0; j < vocab; j++) total += expf(row[j] - mx);
+        atomicAdd(&scratch[S_LOSSACC],
+                  (mx + logf(total)) - row[targets[r]]);
+        float inv = 1.0f / (total * BT);
+        for (int j = 0; j < vocab; j++)
+          drow[j] = expf(row[j] - mx) * inv -
+                    (j == targets[r] ? 1.0f / BT : 0.0f);
+      }
+      grid.sync();
+      if (tid == 0) losses[step] = scratch[S_LOSSACC] / BT;
+    }
+    grid.sync();
+
+    // ---- backward: cabeça + lnF
+    matmul(scratch + S_DLOGITS, acts + A_LNF, G + tokOff(vocab),
+           vocab, BT, C, 1, 0, 1, nullptr, 1, 0, 0, 0);
+    grid.sync();
+    matmul(scratch + S_DLOGITS, W + tokOff(vocab), scratch + S_TMP,
+           BT, vocab, C, 0, 0, 0, nullptr, 1, 0, 0, 0);
+    grid.sync();
+    lnBackward(scratch + S_TMP, acts + A_XHF, acts + A_RSTDF,
+               W + lnFOff(vocab), scratch + S_DX,
+               G + lnFOff(vocab), G + lnFOff(vocab) + C,
+               tid, nthreads);
+    grid.sync();
+
+    // ---- backward das camadas (reverso)
+    for (int l = L - 1; l >= 0; l--) {
+      float* act = acts + l * ACT_LAYER;
+      const float* p = W + layerOff(vocab, l);
+      float* g = G + layerOff(vocab, l);
+      // MLP: proj
+      matmul(scratch + S_DX, act + A_GELU, g + P_PROJW,
+             C, BT, MLP, 1, 0, 1, nullptr, 1, 0, 0, 0);
+      grid.sync();
+      biasGrad(scratch + S_DX, g + P_PROJB, BT, C, tid, nthreads);
+      matmul(scratch + S_DX, p + P_PROJW, scratch + S_DMLP,
+             BT, C, MLP, 0, 0, 0, nullptr, 1, 0, 0, 0);
+      grid.sync();
+      for (int i = tid; i < BT * MLP; i += nthreads)
+        scratch[S_DMLP + i] *=
+            unaryDf(1, act[A_PRE + i], 0.0f);
+      grid.sync();
+      // MLP: fc
+      matmul(scratch + S_DMLP, act + A_LN2, g + P_FCW,
+             MLP, BT, C, 1, 0, 1, nullptr, 1, 0, 0, 0);
+      grid.sync();
+      biasGrad(scratch + S_DMLP, g + P_FCB, BT, MLP, tid, nthreads);
+      matmul(scratch + S_DMLP, p + P_FCW, scratch + S_TMP,
+             BT, MLP, C, 0, 0, 0, nullptr, 1, 0, 0, 0);
+      grid.sync();
+      lnBackward(scratch + S_TMP, act + A_XH2, act + A_RSTD2,
+                 p + P_LN2W, scratch + S_DYH, g + P_LN2W, g + P_LN2B,
+                 tid, nthreads);
+      grid.sync();
+      for (int i = tid; i < BT * C; i += nthreads)
+        scratch[S_DX + i] += scratch[S_DYH + i];
+      grid.sync();
+      // atenção: cProj
+      matmul(scratch + S_DX, act + A_Y, g + P_CPROJW,
+             C, BT, C, 1, 0, 1, nullptr, 1, 0, 0, 0);
+      grid.sync();
+      biasGrad(scratch + S_DX, g + P_CPROJB, BT, C, tid, nthreads);
+      matmul(scratch + S_DX, p + P_CPROJW, scratch + S_TMP,
+             BT, C, C, 0, 0, 0, nullptr, 1, 0, 0, 0);
+      grid.sync();
+      // dy [B,T,C] -> DYH [B,H,T,HS]
+      for (int i = tid; i < BT * C; i += nthreads) {
+        int d = i % HS;
+        int t = (i / HS) % T;
+        int h = (i / (HS * T)) % H;
+        int b = i / (HS * T * H);
+        scratch[S_DYH + i] =
+            scratch[S_TMP + (b * T + t) * C + h * HS + d];
+      }
+      grid.sync();
+      matmul(scratch + S_DYH, act + A_V, scratch + S_DPROBS,
+             T, HS, T, 0, 1, 0, nullptr, B * H, T * HS, T * HS, T * T);
+      grid.sync();
+      matmul(act + A_PROBS, scratch + S_DYH, scratch + S_DV,
+             T, T, HS, 1, 0, 0, nullptr, B * H, T * T, T * HS, T * HS);
+      grid.sync();
+      // softmax backward causal com escala, in-place em DPROBS
+      for (int r = tid; r < B * H * T; r += nthreads) {
+        int t = r % T;
+        const float* prow = act + A_PROBS + r * T;
+        float* drow = scratch + S_DPROBS + r * T;
+        float dot = 0.0f;
+        for (int j = 0; j <= t; j++) dot += drow[j] * prow[j];
+        for (int j = 0; j < T; j++)
+          drow[j] = j <= t ? prow[j] * (drow[j] - dot) * attnScale
+                           : 0.0f;
+      }
+      grid.sync();
+      matmul(scratch + S_DPROBS, act + A_K, scratch + S_DQ,
+             T, T, HS, 0, 0, 0, nullptr, B * H, T * T, T * HS, T * HS);
+      grid.sync();
+      matmul(scratch + S_DPROBS, act + A_Q, scratch + S_DK,
+             T, T, HS, 1, 0, 0, nullptr, B * H, T * T, T * HS, T * HS);
+      grid.sync();
+      // monta dqkv [B,T,3C] a partir de dq/dk/dv [B,H,T,HS]
+      for (int i = tid; i < BT * C; i += nthreads) {
+        int d = i % HS;
+        int t = (i / HS) % T;
+        int h = (i / (HS * T)) % H;
+        int b = i / (HS * T * H);
+        int dst = (b * T + t) * 3 * C + h * HS + d;
+        scratch[S_DQKV + dst] = scratch[S_DQ + i];
+        scratch[S_DQKV + dst + C] = scratch[S_DK + i];
+        scratch[S_DQKV + dst + 2 * C] = scratch[S_DV + i];
+      }
+      grid.sync();
+      matmul(scratch + S_DQKV, act + A_LN1, g + P_CATTNW,
+             3 * C, BT, C, 1, 0, 1, nullptr, 1, 0, 0, 0);
+      grid.sync();
+      biasGrad(scratch + S_DQKV, g + P_CATTNB, BT, 3 * C,
+               tid, nthreads);
+      matmul(scratch + S_DQKV, p + P_CATTNW, scratch + S_TMP,
+             BT, 3 * C, C, 0, 0, 0, nullptr, 1, 0, 0, 0);
+      grid.sync();
+      lnBackward(scratch + S_TMP, act + A_XH1, act + A_RSTD1,
+                 p + P_LN1W, scratch + S_DYH, g + P_LN1W, g + P_LN1B,
+                 tid, nthreads);
+      grid.sync();
+      for (int i = tid; i < BT * C; i += nthreads)
+        scratch[S_DX + i] += scratch[S_DYH + i];
+      grid.sync();
+    }
+
+    // ---- backward dos embeddings
+    {
+      float* gTok = G + tokOff(vocab);
+      for (int i = tid; i < BT * C; i += nthreads)
+        atomicAdd(&gTok[idx[i / C] * C + i % C], scratch[S_DX + i]);
+      float* gPos = G + posOff(vocab);
+      for (int i = tid; i < T * C; i += nthreads) {
+        int t = i / C;
+        float s = 0.0f;
+        for (int b = 0; b < B; b++)
+          s += scratch[S_DX + (b * T + t) * C + i % C];
+        gPos[i] += s;
+      }
+    }
+    grid.sync();
+
+    // ---- AdamW em todos os parâmetros (como o caminho atual)
+    {
+      const float beta1 = 0.9f, beta2 = 0.999f, eps = 1e-8f;
+      float bc1 = 1.0f - powf(beta1, (float)(step + 1));
+      float bc2 = 1.0f - powf(beta2, (float)(step + 1));
+      for (int i = tid; i < nParams; i += nthreads) {
+        float pv = W[i] - lr * weightDecay * W[i];
+        float gv = G[i];
+        float mv = beta1 * M[i] + (1.0f - beta1) * gv;
+        float vv = beta2 * V[i] + (1.0f - beta2) * gv * gv;
+        M[i] = mv;
+        V[i] = vv;
+        W[i] = pv - lr * (mv / bc1) / (sqrtf(vv / bc2) + eps);
+      }
+    }
+    grid.sync();
+  }
+}
+
+extern "C" {
+
+// Lança o megakernel cooperativo. Retorna 0 em sucesso ou o código
+// cudaError_t do lançamento/occupancy; -1 se nenhum bloco couber
+// residente (grid cooperativo impossível nesta GPU/config).
+// outBlocks (se não-nulo) recebe o tamanho do grid lançado.
+int tnCudaMegaTrain(const int* corpus, int corpusLen, int vocab,
+                    int steps, unsigned seed, float lr,
+                    float weightDecay, float* W, float* G, float* M,
+                    float* V, float* acts, float* scratch,
+                    float* losses, int* idx, int* targets,
+                    int* starts, int* outBlocks) {
+  int blocksPerSM = 0;
+  cudaError_t err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+      &blocksPerSM, (const void*)megaTrainKernel, 256, 0);
+  if (err != cudaSuccess) return (int)err;
+  int smCount = 0;
+  err = cudaDeviceGetAttribute(&smCount,
+                               cudaDevAttrMultiProcessorCount, 0);
+  if (err != cudaSuccess) return (int)err;
+  if (blocksPerSM <= 0 || smCount <= 0) return -1;
+  int grid = blocksPerSM * smCount;
+  // Override p/ demonstrar/testar o erro de lançamento: com
+  // TN_MEGA_BLOCKS=100000 o grid não cabe residente e
+  // cudaLaunchCooperativeKernel falha de forma síncrona (nada é
+  // lançado, GPU não trava). Sem a variável, grid = occupancy.
+  if (const char* env = getenv("TN_MEGA_BLOCKS")) {
+    int forced = atoi(env);
+    if (forced > 0) grid = forced;
+  }
+  if (outBlocks) *outBlocks = grid;
+  void* args[] = {(void*)&corpus, (void*)&corpusLen, (void*)&vocab,
+                  (void*)&steps,  (void*)&seed,      (void*)&lr,
+                  (void*)&weightDecay, (void*)&W,    (void*)&G,
+                  (void*)&M,      (void*)&V,         (void*)&acts,
+                  (void*)&scratch, (void*)&losses,   (void*)&idx,
+                  (void*)&targets, (void*)&starts};
+  err = cudaLaunchCooperativeKernel((void*)megaTrainKernel,
+                                    dim3(grid), dim3(16, 16), args,
+                                    0, 0);
+  if (err != cudaSuccess) {
+    // Limpa o erro pendente p/ não contaminar chamadas seguintes;
+    // o código volta p/ o Nim, que levanta IOError com a mensagem
+    // de cudaGetErrorString. Nada ficou rodando na GPU.
+    (void)cudaGetLastError();
+    return (int)err;
+  }
+  return (int)cudaGetLastError();
+}
+
+// Tamanhos dos buffers fixos p/ o host alocar sem duplicar contas.
+int tnCudaMegaActFloats() { return mega::ACT_TOTAL; }
+int tnCudaMegaScratchFloats() { return mega::SCRATCH_TOTAL; }
+int tnCudaMegaParamFloats(int vocab) {
+  return mega::totalParams(vocab);
 }
 
 }  // extern "C"

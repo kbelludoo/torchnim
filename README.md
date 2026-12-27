@@ -4,7 +4,7 @@ Um núcleo tipo PyTorch **em Nim puro**: tensor + autograd + `nn`, sem Python,
 sem libtorch/ATen e sem dependência nenhuma além da stdlib do Nim.
 API familiar para quem vem do PyTorch, binário nativo único no fim.
 
-> Estado: v0.4.0 (fases 0–3 + backend CUDA + BitLinear 1,58-bit). Instalação:
+> Estado: v0.5.0 (fases 0–3 + backend CUDA + BitLinear 1,58-bit + megakernel persistente de treino). Instalação:
 > `nimble install https://github.com/kbelludoo/torchnim`
 
 ## O que já funciona (testado)
@@ -28,7 +28,7 @@ API familiar para quem vem do PyTorch, binário nativo único no fim.
   `Embedding`, `LayerNorm`, `Dropout`, `crossEntropyLoss`, `mseLoss`,
   otimizadores SGD com momentum e **Adam/AdamW**, `DataLoader` com shuffle
   determinístico e salvar/carregar pesos (`saveStateDict`/`loadStateDict`)
-- **31 testes CPU** (+ testes GPU em `tests/test_cuda.nim` e `tests/test_gpt_cuda.nim`, com skip limpo sem GPU), incluindo gradcheck (analítico vs numérico, erro < 1e-6) de
+- **31 testes CPU** (+ testes GPU em `tests/test_cuda.nim`, `tests/test_gpt_cuda.nim` e `tests/test_mega_cuda.nim`, com skip limpo sem GPU), incluindo gradcheck (analítico vs numérico, erro < 1e-6) de
   views/broadcast/elementwise/reduções/softmax/cat/matmul em lote, Conv2d,
   pooling, Embedding, LayerNorm, CrossEntropy e indexSelect
 - **MNIST de verdade** (`examples/mnist.nim`, baixa o dataset na 1ª vez):
@@ -46,6 +46,15 @@ API familiar para quem vem do PyTorch, binário nativo único no fim.
   821.888 parâmetros): na GPU, validação 4,50 → **2,50 em 400 steps**
   (batch 64, 0,43 s/step, memória plana) e → **1,71 em 1500 steps**
   (batch 32), gerando português reconhecível com ortografia antiga.
+- **Megakernel persistente de treino** (`torchnim/mega`, `examples/gpt_mega.nim`):
+  o treino inteiro dentro da placa de vídeo — **1 launch de CPU** executa
+  centenas/milhares de steps (amostragem do corpus residente na VRAM,
+  forward, backward, cross-entropy e AdamW em laço device-side com
+  barreiras globais, grid cooperativo). Na T4: 400 steps com validação
+  **2,66** a **0,070 s/step** (2,9× o caminho com CPU no meio, paridade de
+  loss) e 5000 steps em 365 s com validação 1,77. Config fixa v1
+  (batch 32, contexto 128, embd 128, 4 camadas/4 heads, vocabulário ≤ 128,
+  float32); erro de lançamento falha limpo sem travar a GPU.
 
 ```nim
 let loss = mseLoss(forward(x), y)
