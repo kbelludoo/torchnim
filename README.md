@@ -86,7 +86,9 @@ Bench: `nim c -r -d:release benchmarks/bench_matmul.nim`
 
 Limitações conhecidas: só float32/float64 (sem int/bool ainda), sem
 ops in-place com autograd (mutar tensor já no grafo não é rastreado), grad de
-cada nó é contíguo na ordem lógica dele.
+cada nó é contíguo na ordem lógica dele. Nos pontos de não-diferenciabilidade
+(`clamp` exatamente no limite, `abs` em zero), o subgradiente adotado é 0; o
+gradcheck dessas ops roda em float64 na CPU, fora dos kinks.
 
 ## Exemplos PoE2 (v0.7.0)
 
