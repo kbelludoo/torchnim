@@ -4,8 +4,17 @@ Um núcleo tipo PyTorch **em Nim puro**: tensor + autograd + `nn`, sem Python,
 sem libtorch/ATen e sem dependência nenhuma além da stdlib do Nim.
 API familiar para quem vem do PyTorch, binário nativo único no fim.
 
-> Estado: v0.6.0 (fases 0–3 + backend CUDA + BitLinear 1,58-bit + megakernel persistente configurável). Instalação:
-> `nimble install https://github.com/kbelludoo/torchnim`
+## Instalação
+
+O torchnim está na **lista oficial do Nimble**. Instale com:
+
+```bash
+nimble install torchnim
+```
+
+Depois, no seu código: `import torchnim`.
+
+> Estado: v0.7.0 (fases 0–3 + backend CUDA + BitLinear 1,58-bit + megakernel persistente configurável + exemplos PoE2).
 
 ## O que já funciona (testado)
 
@@ -174,3 +183,13 @@ equipe grande — prometer isso seria mentira. O projeto viável e útil é o
 - **torchnim**: zero dependência, API espelhando o PyTorch, foco em treino
   pequeno/médio em CPU e em embutir em programa Nim (ex.: treinar a NNUE do
   `poe2-stockfish-ai` sem sair do Nim).
+
+## Contribuir
+
+Contribuições são bem-vindas: correção de bug, teste novo, exemplo,
+documentação e recurso pequeno com teste. Comece pelo guia
+[CONTRIBUTING.md](CONTRIBUTING.md) (English:
+[CONTRIBUTING.en.md](CONTRIBUTING.en.md)) e pelas tarefas de entrada em
+[docs/good-first-issues.md](docs/good-first-issues.md). Projeto pessoal,
+sem equipe de suporte e sem prazo de resposta garantido; código
+contribuído entra sob a licença MIT.
