@@ -86,29 +86,39 @@ let maskSum = block:
   for v in mTr: s += v.float
   s
 
-var rng = initRand(20261227)
-var l1 = initLinear[float32](dim, 128, rng)
-var l2 = initLinear[float32](128, 128, rng)
-var l3 = initLinear[float32](128, 3, rng)
-for l in [addr l1, addr l2, addr l3]:
-  l.weight = l.weight.cuda(); l.bias = l.bias.cuda()
-let params = parameters(l1) & parameters(l2) & parameters(l3)
-var opt = initAdamW(params, lr = 0.003, weightDecay = 0.01)
-
-proc forwardAll(xv: Tensor[float32]): Tensor[float32] =
-  forward(l3, gelu(forward(l2, gelu(forward(l1, xv)))))
-
+# Ensemble de 5 seeds + weight decay forte + cosine: dataset pequeno
+# overfita facil; media de redes reduz variancia da previsao.
+type Net = object
+  l1, l2, l3: Linear[float32]
+proc forwardNet(net: var Net, xv: Tensor[float32]): Tensor[float32] =
+  forward(net.l3, gelu(forward(net.l2, gelu(forward(net.l1, xv)))))
+var nets: seq[Net]
 let t0 = cpuTime()
-for epoch in 0 ..< epochs:
-  let pred = forwardAll(x)
-  let diff = (pred - y) * mask
-  let loss = (diff * diff).sum() / maskSum
-  zeroGrad(params)
-  loss.backward()
-  opt.step()
-  if epoch mod 500 == 0 or epoch == epochs - 1:
-    echo &"  epoch {epoch}: loss {loss.item:.5f}"
-echo &"treino: {epochs} epochs em {cpuTime() - t0:.2f}s"
+for seedIdx in 0 ..< 5:
+  var rng = initRand(20261227 + seedIdx * 7919)
+  var net = Net(l1: initLinear[float32](dim, 96, rng),
+                l2: initLinear[float32](96, 96, rng),
+                l3: initLinear[float32](96, 3, rng))
+  for l in [addr net.l1, addr net.l2, addr net.l3]:
+    l.weight = l.weight.cuda(); l.bias = l.bias.cuda()
+  let params = parameters(net.l1) & parameters(net.l2) & parameters(net.l3)
+  var opt = initAdamW(params, lr = 0.003, weightDecay = 0.05)
+  for epoch in 0 ..< epochs:
+    opt.lr = 0.0003 + 0.0027 * 0.5 * (1 + cos(PI * epoch.float / epochs.float))
+    let pred = forwardNet(net, x)
+    let diff = (pred - y) * mask
+    let loss = (diff * diff).sum() / maskSum
+    zeroGrad(params)
+    loss.backward()
+    opt.step()
+    if seedIdx == 0 and (epoch mod 500 == 0 or epoch == epochs - 1):
+      echo &"  epoch {epoch}: loss {loss.item:.5f}"
+  nets.add net
+echo &"treino: ensemble 5x {epochs} epochs em {cpuTime() - t0:.2f}s"
+proc forwardAll(xv: Tensor[float32]): Tensor[float32] =
+  result = forwardNet(nets[0], xv)
+  for i in 1 ..< nets.len: result = result + forwardNet(nets[i], xv)
+  result = result / nets.len.float32
 
 # Holdout na CPU a partir das previsões da GPU
 let predHo = forwardAll(tensor(xHo, @[nHold, dim]).cuda()).cpu().data
@@ -164,7 +174,7 @@ if survErr.len > 0:
        &"erro_abs_mediano={median(survErr) * 100:.1f}pp"
 
 # Benchmark: inferência em lote grande na GPU
-let batch = 65536
+let batch = 8192
 var xb = newSeq[float32](batch * dim)
 for i in 0 ..< batch:
   let src = i mod n
@@ -181,8 +191,13 @@ echo &"INFERENCIA lote={batch} reps={reps} " &
      &"builds_por_s={batch.float * reps.float / dt:.0f} (sink={sink:.3f})"
 
 if outPath.len > 0:
-  saveStateDict(outPath, @[("l1.weight", l1.weight.cpu()),
-    ("l1.bias", l1.bias.cpu()), ("l2.weight", l2.weight.cpu()),
-    ("l2.bias", l2.bias.cpu()), ("l3.weight", l3.weight.cpu()),
-    ("l3.bias", l3.bias.cpu())])
+  var sd: seq[(string, Tensor[float32])]
+  for i, net in nets:
+    sd.add (&"net{i}.l1.weight", net.l1.weight.cpu())
+    sd.add (&"net{i}.l1.bias", net.l1.bias.cpu())
+    sd.add (&"net{i}.l2.weight", net.l2.weight.cpu())
+    sd.add (&"net{i}.l2.bias", net.l2.bias.cpu())
+    sd.add (&"net{i}.l3.weight", net.l3.weight.cpu())
+    sd.add (&"net{i}.l3.bias", net.l3.bias.cpu())
+  saveStateDict(outPath, sd)
   echo &"pesos salvos: {outPath} ({getFileSize(outPath)} bytes)"
