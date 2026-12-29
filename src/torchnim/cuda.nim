@@ -309,6 +309,7 @@ var
   pMatmulTb64: MatmulFn[float64]
   pMatmulTa32: MatmulFn[float32]
   pMatmulTa64: MatmulFn[float64]
+  pMatmulWmma32: MatmulFn[float32]
   pReduceLast32: ReduceLastFn[float32]
   pReduceLast64: ReduceLastFn[float64]
   pReduceAll32: ReduceAllFn[float32]
@@ -384,6 +385,7 @@ proc requireKernels() =
   pMatmulTb64 = sym[MatmulFn[float64]]("tnCudaMatmulTbF64")
   pMatmulTa32 = sym[MatmulFn[float32]]("tnCudaMatmulTa")
   pMatmulTa64 = sym[MatmulFn[float64]]("tnCudaMatmulTaF64")
+  pMatmulWmma32 = sym[MatmulFn[float32]]("tnCudaMatmulWmma")
   pReduceLast32 = sym[ReduceLastFn[float32]]("tnCudaReduceLast")
   pReduceLast64 = sym[ReduceLastFn[float64]]("tnCudaReduceLastF64")
   pReduceAll32 = sym[ReduceAllFn[float32]]("tnCudaReduceAll")
@@ -448,6 +450,15 @@ proc tnCudaSoftmaxBwd*[T](o, g, ga: ptr T, rows, last: cint) =
 
 proc tnCudaMatmul*[T](a, b, o: ptr T, m, k, n: cint) =
   requireKernels(); (when T is float64: pMatmul64 else: pMatmul32)(a, b, o, m, k, n)
+
+proc tnCudaMatmulWmma*(a, b, o: ptr float32, m, k, n: cint) =
+  ## Tensor cores FP16 (sobrescreve `o`); .so antigo sem o símbolo
+  ## cai no matmul float32 comum.
+  requireKernels()
+  if pMatmulWmma32 != nil:
+    pMatmulWmma32(a, b, o, m, k, n)
+  else:
+    pMatmul32(a, b, o, m, k, n)
 
 proc tnCudaMatmulTb*[T](g, b, ga: ptr T, m, k, n: cint) =
   requireKernels(); (when T is float64: pMatmulTb64 else: pMatmulTb32)(g, b, ga, m, k, n)
