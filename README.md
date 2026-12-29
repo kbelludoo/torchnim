@@ -71,8 +71,11 @@ Depois, no seu código: `import torchnim`.
   baseline é o próprio torchnim anterior, declarado. Na GPU (Tesla T4) matmul 1024×1024
   entre **279 e 439 GFLOPS** nas rodadas medidas; protótipo WMMA
   (tensor cores FP16, `examples/wmma_bench.cu`) mediu **4.276,9 GFLOPS**
-  no matmul 1024×1024 na mesma T4 — integração no megakernel é a
-  próxima fatia GPU.
+  no matmul 1024×1024 na mesma T4; integrado ao backend como
+  `tnCudaMatmulWmma` (binding Nim `cuda.tnCudaMatmulWmma`, fallback
+  float32 fora do alinhamento): **2.066,2 GFLOPS** incluindo conversão
+  float→half, erro máx vs float32 de 2e-6. Cache de pesos half e uso
+  no megakernel são as próximas fatias GPU.
 - **GPT decoder-only** (`torchnim/transformer`, estilo nanoGPT) treinando
   Dom Casmurro em nível de caractere (381.456 caracteres, vocabulário 95,
   821.888 parâmetros): na GPU, validação 4,50 → **2,50 em 400 steps**
