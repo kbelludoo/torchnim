@@ -49,13 +49,19 @@ Depois, no seu código: `import torchnim`.
   subconjunto de 6 mil imagens: 90,40% (teste de 2 mil) em 2 epochs —
   o im2col da CPU ainda é ingênuo (~27 s/epoch no subconjunto); na GPU o
   Conv2d roda im2col (`gatherFlat` CUDA) + matmul na placa.
-- Kernels CPU via C emitido pelo Nim (`__restrict__`), fase 4: matmul com
-  **register blocking** (4 linhas × 16/8 colunas em acumuladores),
-  **OpenMP** por bloco de linhas e **AVX2/FMA** em x86_64
-  (`-d:torchnimNoThreads`/`-d:torchnimNoAvx2` desligam). Medido na mesma
-  máquina compartilhada, melhor de 15/7 repetições, antes → depois:
-  matmul 512×512 float32 8,6 → **16,4 GFLOPS**, 1024×1024 float32
-  3,0 → **6,8 GFLOPS**, 1024×1024 float64 1,25 → **1,83 GFLOPS**.
+- Kernels CPU via C emitido pelo Nim, fase 4: GEMM estilo GotoBLAS com
+  **packing** de A/B em painéis, **microkernel 6×16 (f32) / 6×8 (f64)**
+  com acumuladores em registrador via intrinsics **AVX2/FMA**,
+  **OpenMP** por bloco de colunas (`-d:torchnimNoThreads`/
+  `-d:torchnimNoAvx2` desligam; sem AVX2 o mesmo desenho roda escalar).
+  Um kernel só pros três sentidos: forward, dA=G@Bᵀ e dB=Aᵀ@G são o
+  mesmo GEMM com transposição no packing. Medido na mesma máquina
+  compartilhada (4 núcleos), melhor de 15/7 repetições, antes → depois:
+  matmul 512×512 float32 24,9 → **~45–59 GFLOPS**, 1024×1024 float32
+  16,8 → **~73–107 GFLOPS**, 1024×1024 float64 6,1 → **~55–64 GFLOPS**;
+  forward+backward 512 f32 115,9 → **~23 ms**, 1024 f32 892 → **~196 ms**
+  (checksum idêntico). Ainda atrás do BLAS do PyTorch (253,6 GFLOPS no
+  512, medido no Kaggle), mas o buraco caiu de ~13× para ~4–5×.
   Elementwise com threads foi medido e **piorou** (16M f32: ~35 ms
   sem threads vs ~117 ms com 4, limitado por memória), então threads
   ficam só no matmul. Sem PyTorch nesta máquina para comparar —

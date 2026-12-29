@@ -179,8 +179,12 @@ proc cuda*[T](t: Tensor[T]): Tensor[T] =
   if t.device == devCuda:
     return t
   let src = contiguous(t)
+  # Etapa 9: entrada sem gradiente (lote de dados) e' temporaria e
+  # volta ao cache no backward; sem isso cada lote vazava o storage
+  # GPU (OOM na T4 com dataset 5335x2168). Parametro (requiresGrad)
+  # continua persistente.
   result = fromDevData[T](src.shape, cudabackend.devUpload(src.data),
-                       src.requiresGrad, temp = false)
+                       src.requiresGrad, temp = not src.requiresGrad)
   result.parents = @[src]
   let outT = result
   result.backwardFn = proc () =
@@ -1401,106 +1405,143 @@ proc batchGradBase[T](t: Tensor[T], batchIdx: seq[int],
     fullIdx[i] = if t.shape[i] == 1: 0 else: batchIdx[shift + i]
   ravel(fullIdx, t.shape)
 
-# Kernels de matmul em C emitido pelo próprio Nim: o `__restrict__` é o
-# que permite ao compilador vetorizar o loop interno (sem ele, o loop
-# equivalente em Nim fica ~7x mais lento por aliasing de ponteiros).
-# Continua zero dependência: é código gerado no backend C do Nim.
-# Fase 4: register blocking (4 linhas x W colunas em acumuladores
-# locais, W=16 float32 / 8 float64) + OpenMP por bloco de linhas
-# quando o trabalho passa de ~1M de multiplicações. A soma continua
-# acumulando em `o` (backward soma gradiente), por isso o bloco
-# descarrega com += no fim.
+# Kernels de matmul em C emitido pelo próprio Nim (zero dependência:
+# é código gerado no backend C). GEMM estilo GotoBLAS: packing de A/B
+# em painéis + microkernel MRxNR com acumuladores em registrador
+# (AVX2/FMA via intrinsics quando disponíveis, genérico fora disso).
+# Um kernel só pros três sentidos: forward C+=A@B, dA=G@B^T e
+# dB=A^T@G são o mesmo GEMM com transposição no packing. OpenMP por
+# bloco de colunas quando o trabalho passa de ~2M de multiplicações.
+# Acumula em `o` com += (backward soma gradiente).
 {.emit: """
-#define TN_MM(T, NAME, W) \
-static void NAME(const T* __restrict__ a, const T* __restrict__ b, \
-                 T* __restrict__ o, int m, int k, int n) { \
-  _Pragma("omp parallel for schedule(static) if((long long)m * k * n >= 1048576)") \
-  for (int ii = 0; ii < m; ii += 4) { \
-    int rows = m - ii < 4 ? m - ii : 4; \
-    for (int jj = 0; jj < n; jj += W) { \
-      int cols = n - jj < W ? n - jj : W; \
-      T c[4][W]; \
-      for (int r = 0; r < 4; r++) \
-        for (int j = 0; j < W; j++) c[r][j] = 0; \
-      for (int kk = 0; kk < k; kk++) { \
-        const T* brow = b + kk * n + jj; \
-        for (int r = 0; r < rows; r++) { \
-          T aik = a[(ii + r) * k + kk]; \
-          for (int j = 0; j < cols; j++) c[r][j] += aik * brow[j]; \
-        } \
-      } \
-      for (int r = 0; r < rows; r++) { \
-        T* orow = o + (ii + r) * n + jj; \
-        for (int j = 0; j < cols; j++) orow[j] += c[r][j]; \
-      } \
-    } \
-  } \
-}
-#define TN_MMTB(T, NAME) \
-static void NAME(const T* __restrict__ g, const T* __restrict__ b, \
-                 T* __restrict__ o, int m, int k, int n) { \
-  _Pragma("omp parallel for schedule(static) if((long long)m * k * n >= 1048576)") \
-  for (int i = 0; i < m; i++) \
+#if defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#define TN_HAS_AVX2_FMA 1
+#endif
+#include <stdlib.h>
+#include <string.h>
+
+#define TN_GEMM(T, PFX, MR, NR, MC, KC, NC, VEC, LOAD, STORE, BCAST, FMADD) \
+static void PFX##_pack_b(const T* b, int ldb, int tb, int k, int n, T* pb) { \
+  for (int j = 0; j < n; j += NR) { \
+    int cols = n - j < NR ? n - j : NR; \
     for (int kk = 0; kk < k; kk++) { \
-      const T* grow = g + i * n; \
-      const T* brow = b + kk * n; \
-      T s0 = 0, s1 = 0, s2 = 0, s3 = 0; \
-      int j = 0; \
-      for (; j + 3 < n; j += 4) { \
-        s0 += grow[j] * brow[j]; \
-        s1 += grow[j+1] * brow[j+1]; \
-        s2 += grow[j+2] * brow[j+2]; \
-        s3 += grow[j+3] * brow[j+3]; \
-      } \
-      for (; j < n; j++) s0 += grow[j] * brow[j]; \
-      o[i*k+kk] += (s0 + s1) + (s2 + s3); \
-    } \
-}
-#define TN_MMTA(T, NAME, W) \
-static void NAME(const T* __restrict__ a, const T* __restrict__ g, \
-                 T* __restrict__ o, int m, int k, int n) { \
-  _Pragma("omp parallel for schedule(static) if((long long)m * k * n >= 1048576)") \
-  for (int kk0 = 0; kk0 < k; kk0 += 4) { \
-    int rows = k - kk0 < 4 ? k - kk0 : 4; \
-    for (int jj = 0; jj < n; jj += W) { \
-      int cols = n - jj < W ? n - jj : W; \
-      T c[4][W]; \
-      for (int r = 0; r < 4; r++) \
-        for (int j = 0; j < W; j++) c[r][j] = 0; \
-      for (int i = 0; i < m; i++) { \
-        const T* grow = g + i * n + jj; \
-        for (int r = 0; r < rows; r++) { \
-          T aik = a[i * k + kk0 + r]; \
-          for (int j = 0; j < cols; j++) c[r][j] += aik * grow[j]; \
-        } \
-      } \
-      for (int r = 0; r < rows; r++) { \
-        T* orow = o + (kk0 + r) * n + jj; \
-        for (int j = 0; j < cols; j++) orow[j] += c[r][j]; \
-      } \
+      T* dst = pb + (j / NR) * k * NR + kk * NR; \
+      for (int jj = 0; jj < NR; jj++) \
+        dst[jj] = jj < cols ? (tb ? b[(j + jj) * ldb + kk] : b[kk * ldb + j + jj]) : 0; \
     } \
   } \
+} \
+static void PFX##_pack_a(const T* a, int lda, int ta, int m, int k, T* pa) { \
+  for (int i = 0; i < m; i += MR) { \
+    int rows = m - i < MR ? m - i : MR; \
+    for (int kk = 0; kk < k; kk++) { \
+      T* dst = pa + (i / MR) * k * MR + kk * MR; \
+      for (int r = 0; r < MR; r++) \
+        dst[r] = r < rows ? (ta ? a[kk * lda + i + r] : a[(i + r) * lda + kk]) : 0; \
+    } \
+  } \
+} \
+static void PFX##_micro(const T* pa, const T* pb, T* c, int ldc, \
+                        int rows, int cols, int k) { \
+  if (rows == MR && cols == NR) { \
+    VEC acc[MR][NR / (int)(sizeof(VEC) / sizeof(T))]; \
+    for (int r = 0; r < MR; r++) \
+      for (int j = 0; j < NR / (int)(sizeof(VEC) / sizeof(T)); j++) \
+        acc[r][j] = LOAD(c + r * ldc + j * (int)(sizeof(VEC) / sizeof(T))); \
+    for (int kk = 0; kk < k; kk++) { \
+      VEC bv[NR / (int)(sizeof(VEC) / sizeof(T))]; \
+      for (int j = 0; j < NR / (int)(sizeof(VEC) / sizeof(T)); j++) \
+        bv[j] = LOAD(pb + kk * NR + j * (int)(sizeof(VEC) / sizeof(T))); \
+      for (int r = 0; r < MR; r++) { \
+        VEC av = BCAST(pa[kk * MR + r]); \
+        for (int j = 0; j < NR / (int)(sizeof(VEC) / sizeof(T)); j++) \
+          acc[r][j] = FMADD(av, bv[j], acc[r][j]); \
+      } \
+    } \
+    for (int r = 0; r < MR; r++) \
+      for (int j = 0; j < NR / (int)(sizeof(VEC) / sizeof(T)); j++) \
+        STORE(c + r * ldc + j * (int)(sizeof(VEC) / sizeof(T)), acc[r][j]); \
+  } else { \
+    for (int kk = 0; kk < k; kk++) \
+      for (int r = 0; r < rows; r++) { \
+        T av = pa[kk * MR + r]; \
+        for (int j = 0; j < cols; j++) c[r * ldc + j] += av * pb[kk * NR + j]; \
+      } \
+  } \
+} \
+static void PFX##_gemm(const T* a, int lda, int ta, const T* b, int ldb, \
+                       int tb, T* c, int m, int k, int n) { \
+  if (m <= 0 || k <= 0 || n <= 0) return; \
+  _Pragma("omp parallel if((long long)m * k * n >= 2097152)") \
+  { \
+    T* pb = (T*)malloc(sizeof(T) * KC * NC); \
+    T* pa = (T*)malloc(sizeof(T) * MC * KC); \
+    _Pragma("omp for schedule(static)") \
+    for (int jc = 0; jc < n; jc += NC) { \
+      int nc = n - jc < NC ? n - jc : NC; \
+      for (int pc = 0; pc < k; pc += KC) { \
+        int kc = k - pc < KC ? k - pc : KC; \
+        PFX##_pack_b(tb ? b + jc * ldb + pc : b + pc * ldb + jc, \
+                     ldb, tb, kc, nc, pb); \
+        for (int ic = 0; ic < m; ic += MC) { \
+          int mc = m - ic < MC ? m - ic : MC; \
+          PFX##_pack_a(ta ? a + pc * lda + ic : a + ic * lda + pc, \
+                       lda, ta, mc, kc, pa); \
+          for (int j = 0; j < nc; j += NR) { \
+            int cols = nc - j < NR ? nc - j : NR; \
+            for (int i = 0; i < mc; i += MR) { \
+              int rows = mc - i < MR ? mc - i : MR; \
+              PFX##_micro(pa + (i / MR) * kc * MR, pb + (j / NR) * kc * NR, \
+                          c + (ic + i) * n + jc + j, n, rows, cols, kc); \
+            } \
+          } \
+        } \
+      } \
+    } \
+    free(pb); free(pa); \
+  } \
+} \
+static void PFX##_mm(const T* a, const T* b, T* o, int m, int k, int n) { \
+  PFX##_gemm(a, k, 0, b, n, 0, o, m, k, n); \
+} \
+static void PFX##_mmtb(const T* g, const T* b, T* o, int m, int k, int n) { \
+  PFX##_gemm(g, n, 0, b, n, 1, o, m, n, k); \
+} \
+static void PFX##_mmta(const T* a, const T* g, T* o, int m, int k, int n) { \
+  PFX##_gemm(a, k, 1, g, n, 0, o, k, m, n); \
 }
-TN_MM(float, tn_mm_f32, 16)
-TN_MM(double, tn_mm_f64, 8)
-TN_MMTB(float, tn_mmtb_f32)
-TN_MMTB(double, tn_mmtb_f64)
-TN_MMTA(float, tn_mmta_f32, 16)
-TN_MMTA(double, tn_mmta_f64, 8)
+
+#ifdef TN_HAS_AVX2_FMA
+TN_GEMM(float, tn_f32, 6, 16, 72, 256, 128, __m256,
+        _mm256_loadu_ps, _mm256_storeu_ps, _mm256_set1_ps, _mm256_fmadd_ps)
+TN_GEMM(double, tn_f64, 6, 8, 72, 256, 128, __m256d,
+        _mm256_loadu_pd, _mm256_storeu_pd, _mm256_set1_pd, _mm256_fmadd_pd)
+#else
+/* sem AVX2/FMA: mesmo desenho, microkernel escalar p/ o compilador */
+#define TN_LOAD(p) (*(p))
+#define TN_STORE(p, v) (*(p) = (v))
+#define TN_BCAST(x) (x)
+#define TN_FMADD(a, b, c) ((a) * (b) + (c))
+TN_GEMM(float, tn_f32, 4, 4, 64, 256, 128, float,
+        TN_LOAD, TN_STORE, TN_BCAST, TN_FMADD)
+TN_GEMM(double, tn_f64, 4, 4, 64, 256, 128, double,
+        TN_LOAD, TN_STORE, TN_BCAST, TN_FMADD)
+#endif
 """.}
 
 proc tnMmF32(a, b, o: ptr UncheckedArray[float32], m, k, n: cint)
-  {.importc: "tn_mm_f32", nodecl.}
+  {.importc: "tn_f32_mm", nodecl.}
 proc tnMmF64(a, b, o: ptr UncheckedArray[float64], m, k, n: cint)
-  {.importc: "tn_mm_f64", nodecl.}
+  {.importc: "tn_f64_mm", nodecl.}
 proc tnMmTbF32(g, b, o: ptr UncheckedArray[float32], m, k, n: cint)
-  {.importc: "tn_mmtb_f32", nodecl.}
+  {.importc: "tn_f32_mmtb", nodecl.}
 proc tnMmTbF64(g, b, o: ptr UncheckedArray[float64], m, k, n: cint)
-  {.importc: "tn_mmtb_f64", nodecl.}
+  {.importc: "tn_f64_mmtb", nodecl.}
 proc tnMmTaF32(a, g, o: ptr UncheckedArray[float32], m, k, n: cint)
-  {.importc: "tn_mmta_f32", nodecl.}
+  {.importc: "tn_f32_mmta", nodecl.}
 proc tnMmTaF64(a, g, o: ptr UncheckedArray[float64], m, k, n: cint)
-  {.importc: "tn_mmta_f64", nodecl.}
+  {.importc: "tn_f64_mmta", nodecl.}
 
 proc mmKernel[T](a, b, o: ptr UncheckedArray[T], m, k, n: int) =
   when T is float32: tnMmF32(a, b, o, m.cint, k.cint, n.cint)

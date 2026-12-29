@@ -165,6 +165,17 @@ suite "torchnim fase 1: matmul em lote e float32":
     gradcheck([a, b], proc (): Tensor[float64] =
       sum(tanh(matmul(a, b)) * w))
 
+  test "gradcheck: matmul 2D maior que o microkernel (packing)":
+    # shapes que cruzam MR/NR e bordas: regressão do packing
+    # transposto de B (dA = G @ B^T) no GEMM com painéis
+    var rng = initRand(23)
+    for (m, k, n) in [(7, 13, 11), (16, 16, 16), (3, 7, 2), (20, 5, 18)]:
+      let a = randn[float64](@[m, k], rng, 0.5, true)
+      let b = randn[float64](@[k, n], rng, 0.5, true)
+      let w = randn[float64](@[m, n], rng)
+      gradcheck([a, b], proc (): Tensor[float64] =
+        sum(matmul(a, b) * w))
+
   test "float32 de ponta a ponta (forward, backward, Linear)":
     var rng = initRand(17)
     let x = tensor(@[@[1.0'f32, 2.0'f32], @[3.0'f32, 4.0'f32]])
