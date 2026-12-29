@@ -39,7 +39,7 @@ Depois, no seu código: `import torchnim`.
   determinístico e salvar/carregar pesos (`saveStateDict`/`loadStateDict`;
   **safetensors** ler/escrever com `saveSafetensors`/`loadSafetensors`,
   F32/F64, metadata, erro claro em dtype errado — fase 5)
-- **37 testes CPU** (31 + 6 de safetensors) (+ testes GPU em `tests/test_cuda.nim`, `tests/test_gpt_cuda.nim` e `tests/test_mega_cuda.nim`, com skip limpo sem GPU), incluindo gradcheck (analítico vs numérico, erro < 1e-6) de
+- **50 testes CPU** (16 tensor + 11 nn + 6 transformer + 6 safetensors + 11 ONNX) (+ testes GPU em `tests/test_cuda.nim`, `tests/test_gpt_cuda.nim` e `tests/test_mega_cuda.nim`, com skip limpo sem GPU), incluindo gradcheck (analítico vs numérico, erro < 1e-6) de
   views/broadcast/elementwise/reduções/softmax/cat/matmul em lote, Conv2d,
   pooling, Embedding, LayerNorm, CrossEntropy e indexSelect
 - **MNIST de verdade** (`examples/mnist.nim`, baixa o dataset na 1ª vez):
@@ -60,8 +60,11 @@ Depois, no seu código: `import torchnim`.
   matmul 512×512 float32 24,9 → **~45–59 GFLOPS**, 1024×1024 float32
   16,8 → **~73–107 GFLOPS**, 1024×1024 float64 6,1 → **~55–64 GFLOPS**;
   forward+backward 512 f32 115,9 → **~23 ms**, 1024 f32 892 → **~196 ms**
-  (checksum idêntico). Ainda atrás do BLAS do PyTorch (253,6 GFLOPS no
-  512, medido no Kaggle), mas o buraco caiu de ~13× para ~4–5×.
+  (checksum idêntico). Com AVX-512 nesta máquina: 512 f32 até
+  **149,7 GFLOPS**, 1024 f32 até **141,0**, 1024 f64 até **127,7**,
+  fwd+bwd 1024 f32 **~85 ms**. Ainda atrás do BLAS do PyTorch
+  (253,6 GFLOPS no 512, medido no Kaggle), mas o buraco caiu de
+  ~13× para ~2–5× conforme o caminho.
   Elementwise com threads foi medido e **piorou** (16M f32: ~35 ms
   sem threads vs ~117 ms com 4, limitado por memória), então threads
   ficam só no matmul. Sem PyTorch nesta máquina para comparar —

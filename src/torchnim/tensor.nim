@@ -1150,6 +1150,29 @@ proc reduce[T](a: Tensor[T], dim: int, keepdim: bool,
                                             rows.cint, last.cint,
                                             T(scale))
     return result
+  if dim == -999 and a.isContiguous:
+    # caminho rápido redução total: loop direto, sem mapa de índices
+    var outShape: seq[int]
+    if keepdim:
+      for _ in a.shape: outShape.add 1
+    let ap = a.dataPtr
+    var s0, s1, s2, s3 = T(0)
+    var i = 0
+    while i + 3 < a.numel:
+      s0 += ap[i]; s1 += ap[i + 1]; s2 += ap[i + 2]; s3 += ap[i + 3]
+      i += 4
+    while i < a.numel:
+      s0 += ap[i]; i += 1
+    let total = ((s0 + s1) + (s2 + s3)) * T(scale)
+    result = fromData(outShape, @[total], a.requiresGrad)
+    result.parents = @[a]
+    let outT = result
+    result.backwardFn = proc () =
+      if a.requiresGrad:
+        let g = outT.grad[0] * T(scale)
+        for j in 0 ..< a.numel:
+          a.grad[j] += g
+    return result
   if dim != -999 and a.ndim > 0 and
      normalizeDim(dim, a.ndim) == a.ndim - 1 and a.isContiguous:
     # caminho rápido última dim (LayerNorm, softmax adjacente...)
@@ -1421,7 +1444,7 @@ proc batchGradBase[T](t: Tensor[T], batchIdx: seq[int],
 #include <stdlib.h>
 #include <string.h>
 
-#define TN_GEMM(T, PFX, MR, NR, MC, KC, NC, VEC, LOAD, STORE, BCAST, FMADD) \
+#define TN_GEMM(T, PFX, MR, NR, MC, KC, NC, ATTR, VEC, LOAD, STORE, BCAST, FMADD) \
 static void PFX##_pack_b(const T* b, int ldb, int tb, int k, int n, T* pb) { \
   for (int j = 0; j < n; j += NR) { \
     int cols = n - j < NR ? n - j : NR; \
@@ -1442,7 +1465,7 @@ static void PFX##_pack_a(const T* a, int lda, int ta, int m, int k, T* pa) { \
     } \
   } \
 } \
-static void PFX##_micro(const T* pa, const T* pb, T* c, int ldc, \
+static ATTR void PFX##_micro(const T* pa, const T* pb, T* c, int ldc, \
                         int rows, int cols, int k) { \
   if (rows == MR && cols == NR) { \
     VEC acc[MR][NR / (int)(sizeof(VEC) / sizeof(T))]; \
@@ -1470,7 +1493,7 @@ static void PFX##_micro(const T* pa, const T* pb, T* c, int ldc, \
       } \
   } \
 } \
-static void PFX##_gemm(const T* a, int lda, int ta, const T* b, int ldb, \
+static ATTR void PFX##_gemm(const T* a, int lda, int ta, const T* b, int ldb, \
                        int tb, T* c, int m, int k, int n) { \
   if (m <= 0 || k <= 0 || n <= 0) return; \
   _Pragma("omp parallel if((long long)m * k * n >= 2097152)") \
@@ -1502,31 +1525,67 @@ static void PFX##_gemm(const T* a, int lda, int ta, const T* b, int ldb, \
     free(pb); free(pa); \
   } \
 } \
-static void PFX##_mm(const T* a, const T* b, T* o, int m, int k, int n) { \
+static ATTR void PFX##_mm_impl(const T* a, const T* b, T* o, int m, int k, int n) { \
   PFX##_gemm(a, k, 0, b, n, 0, o, m, k, n); \
 } \
-static void PFX##_mmtb(const T* g, const T* b, T* o, int m, int k, int n) { \
+static ATTR void PFX##_mmtb_impl(const T* g, const T* b, T* o, int m, int k, int n) { \
   PFX##_gemm(g, n, 0, b, n, 1, o, m, n, k); \
 } \
-static void PFX##_mmta(const T* a, const T* g, T* o, int m, int k, int n) { \
+static ATTR void PFX##_mmta_impl(const T* a, const T* g, T* o, int m, int k, int n) { \
   PFX##_gemm(a, k, 1, g, n, 0, o, k, m, n); \
 }
 
 #ifdef TN_HAS_AVX2_FMA
-TN_GEMM(float, tn_f32, 6, 16, 72, 256, 128, __m256,
+#define TN_ATTR512 __attribute__((target("avx512f,fma")))
+TN_GEMM(float, tn_f32, 6, 16, 72, 256, 128, , __m256,
         _mm256_loadu_ps, _mm256_storeu_ps, _mm256_set1_ps, _mm256_fmadd_ps)
-TN_GEMM(double, tn_f64, 6, 8, 72, 256, 128, __m256d,
+TN_GEMM(double, tn_f64, 6, 8, 72, 256, 128, , __m256d,
         _mm256_loadu_pd, _mm256_storeu_pd, _mm256_set1_pd, _mm256_fmadd_pd)
+TN_GEMM(float, tn512_f32, 6, 32, 72, 256, 128, TN_ATTR512, __m512,
+        _mm512_loadu_ps, _mm512_storeu_ps, _mm512_set1_ps, _mm512_fmadd_ps)
+TN_GEMM(double, tn512_f64, 6, 16, 72, 256, 128, TN_ATTR512, __m512d,
+        _mm512_loadu_pd, _mm512_storeu_pd, _mm512_set1_pd, _mm512_fmadd_pd)
+static int tn_has_avx512(void) {
+  static int cached = -1;
+  if (cached < 0)
+    cached = (__builtin_cpu_supports("avx512f") &&
+              __builtin_cpu_supports("fma")) ? 1 : 0;
+  return cached;
+}
+#define TN_DISPATCH(T, PFX, P512) \
+static void PFX##_mm(const T* a, const T* b, T* o, int m, int k, int n) { \
+  if (tn_has_avx512()) P512##_mm_impl(a, b, o, m, k, n); \
+  else PFX##_mm_impl(a, b, o, m, k, n); \
+} \
+static void PFX##_mmtb(const T* g, const T* b, T* o, int m, int k, int n) { \
+  if (tn_has_avx512()) P512##_mmtb_impl(g, b, o, m, k, n); \
+  else PFX##_mmtb_impl(g, b, o, m, k, n); \
+} \
+static void PFX##_mmta(const T* a, const T* g, T* o, int m, int k, int n) { \
+  if (tn_has_avx512()) P512##_mmta_impl(a, g, o, m, k, n); \
+  else PFX##_mmta_impl(a, g, o, m, k, n); \
+}
+TN_DISPATCH(float, tn_f32, tn512_f32)
+TN_DISPATCH(double, tn_f64, tn512_f64)
 #else
 /* sem AVX2/FMA: mesmo desenho, microkernel escalar p/ o compilador */
 #define TN_LOAD(p) (*(p))
 #define TN_STORE(p, v) (*(p) = (v))
 #define TN_BCAST(x) (x)
 #define TN_FMADD(a, b, c) ((a) * (b) + (c))
-TN_GEMM(float, tn_f32, 4, 4, 64, 256, 128, float,
+TN_GEMM(float, tn_f32, 4, 4, 64, 256, 128, , float,
         TN_LOAD, TN_STORE, TN_BCAST, TN_FMADD)
-TN_GEMM(double, tn_f64, 4, 4, 64, 256, 128, double,
+TN_GEMM(double, tn_f64, 4, 4, 64, 256, 128, , double,
         TN_LOAD, TN_STORE, TN_BCAST, TN_FMADD)
+#define TN_PLAIN(T, PFX) \
+static void PFX##_mm(const T* a, const T* b, T* o, int m, int k, int n) { \
+  PFX##_mm_impl(a, b, o, m, k, n); } \
+static void PFX##_mmtb(const T* g, const T* b, T* o, int m, int k, int n) { \
+  PFX##_mmtb_impl(g, b, o, m, k, n); } \
+static void PFX##_mmta(const T* a, const T* g, T* o, int m, int k, int n) { \
+  PFX##_mmta_impl(a, g, o, m, k, n); }
+TN_PLAIN(float, tn_f32)
+TN_PLAIN(double, tn_f64)
 #endif
 """.}
 
