@@ -10,6 +10,7 @@
 // Backward sempre acumula (+=) no gradiente de destino.
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#include <mma.h>
 #include <cooperative_groups.h>
 #include <math.h>
 #include <stdlib.h>
@@ -394,6 +395,41 @@ int blocksFor(int n) { return (n + 255) / 256; }
 
 }  // namespace
 
+
+// WMMA tensor cores FP16: tile 64x64 por warp (4x4 fragmentos
+// 16x16x16), acumulador float32. Medido na T4: 4.276,9 GFLOPS no
+// matmul 1024 (protótipo examples/wmma_bench.cu).
+__global__ void wmmaMatmulKernel(const half* A, const half* B, float* C,
+                                 int M, int N, int K) {
+  using namespace nvcuda;
+  int warpM = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+  int warpN = blockIdx.y;
+  wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[4][4];
+  for (int i = 0; i < 4; i++)
+    for (int j = 0; j < 4; j++) wmma::fill_fragment(acc[i][j], 0.0f);
+  for (int k = 0; k < K; k += 16) {
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a[4];
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> b[4];
+    for (int i = 0; i < 4; i++)
+      wmma::load_matrix_sync(a[i], A + (warpM * 64 + i * 16) * K + k, K);
+    for (int j = 0; j < 4; j++)
+      wmma::load_matrix_sync(b[j], B + k * N + warpN * 64 + j * 16, N);
+    for (int i = 0; i < 4; i++)
+      for (int j = 0; j < 4; j++)
+        wmma::mma_sync(acc[i][j], a[i], b[j], acc[i][j]);
+  }
+  for (int i = 0; i < 4; i++)
+    for (int j = 0; j < 4; j++)
+      wmma::store_matrix_sync(C + (warpM * 64 + i * 16) * N + warpN * 64 +
+                                  j * 16,
+                              acc[i][j], N, wmma::mem_row_major);
+}
+
+__global__ void floatToHalfKernel(const float* a, half* o, int n) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) o[i] = __float2half(a[i]);
+}
+
 extern "C" {
 
 void tnCudaBinary(int op, int mode, const float* a, const float* b,
@@ -449,6 +485,27 @@ void tnCudaMatmulTa(const float* a, const float* g, float* gb, int m,
   dim3 threads(TILE, TILE);
   dim3 blocks((n + TILE - 1) / TILE, (k + TILE - 1) / TILE);
   matmulKernel<<<blocks, threads>>>(a, g, gb, k, m, n, 1, 0, 1);
+}
+
+void tnCudaMatmulWmma(const float* a, const float* b, float* o, int m,
+                      int k, int n) {
+  // Tensor cores FP16; exige m%256==0, n%64==0, k%16==0, senão
+  // cai no matmul float32 comum. Conversão float->half em scratch
+  // temporário (correção primeiro; cache de pesos half é fatia
+  // seguinte). Sobrescreve `o` (não acumula).
+  if (m % 256 != 0 || n % 64 != 0 || k % 16 != 0) {
+    tnCudaMatmul(a, b, o, m, k, n);
+    return;
+  }
+  half *ha, *hb;
+  cudaMalloc(&ha, (size_t)m * k * sizeof(half));
+  cudaMalloc(&hb, (size_t)k * n * sizeof(half));
+  floatToHalfKernel<<<(m * k + 255) / 256, 256>>>(a, ha, m * k);
+  floatToHalfKernel<<<(k * n + 255) / 256, 256>>>(b, hb, k * n);
+  dim3 grid(m / 256, n / 64);
+  wmmaMatmulKernel<<<grid, 128>>>(ha, hb, o, m, n, k);
+  cudaFree(ha);
+  cudaFree(hb);
 }
 
 void tnCudaReduceLast(const float* a, float* o, int rows, int last,

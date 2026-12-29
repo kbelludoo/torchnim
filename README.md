@@ -214,7 +214,7 @@ equipe grande — prometer isso seria mentira. O projeto viável e útil é o
 | 2 ✅ | `nn` de verdade: Conv2d, pooling, Embedding, LayerNorm, Dropout, CrossEntropy, Adam/AdamW, DataLoader, salvar/carregar pesos | MNIST: MLP 97,41% teste em 5 epochs; CNN 90,40% em subconjunto |
 | 3 ✅ | Transformer: atenção multi-head, bloco GPT | GPT minúsculo em Dom Casmurro (CPU e GPU), geração de texto |
 | 4 ✅ | Performance: matmul register blocking + OpenMP + AVX2/FMA, elementwise medido sem threads | bench antes/depois na mesma máquina (512 f32: 8,6 → 16,4 GFLOPS); sem PyTorch na máquina, baseline declarada |
-| 5 ✅ | Interop: safetensors (F32/F64) + ONNX MLP exportar/importar | safetensors 6 testes; ONNX 11 testes ida-e-volta erro 0,0 + validado no onnxruntime oficial 1.32.0, erro máx 3,7e-09 |
+| 5 ✅ | Interop: safetensors (F32/F64) + ONNX MLP exportar/importar | safetensors 6 testes + validado nos dois sentidos contra a biblioteca oficial; ONNX 11 testes ida-e-volta erro 0,0 + validado no onnxruntime oficial 1.32.0, erro máx 3,7e-09 |
 | 3.5 ✅ | Backend CUDA v1 + BitLinear 1,58-bit | 6 testes GPU na T4, matmul 347–439 GFLOPS, MLP GPU, ternário 7,8% da memória |
 
 ## Como isso se diferencia do que já existe em Nim
