@@ -1887,9 +1887,16 @@ proc gatherFlat*[T](t: Tensor[T], indices: openArray[int],
                                         ensureGradDev(src), nIdx.cint)
     return result
   var data = newSeq[T](indices.len)
-  for i, idx in indices:
-    if idx >= 0:
-      data[i] = t.getFlat(idx)
+  if t.isContiguous:
+    let tp = cast[ptr UncheckedArray[T]](addr t.storage.data[t.offset])
+    let op = cast[ptr UncheckedArray[T]](addr data[0])
+    for i, idx in indices:
+      if idx >= 0:
+        op[i] = tp[idx]
+  else:
+    for i, idx in indices:
+      if idx >= 0:
+        data[i] = t.getFlat(idx)
   result = fromData(@outShape, data, t.requiresGrad)
   result.parents = @[t]
   let outT = result

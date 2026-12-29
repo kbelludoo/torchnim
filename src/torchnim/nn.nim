@@ -58,7 +58,7 @@ proc forward*[T](c: Conv2d[T], x: Tensor[T]): Tensor[T] =
             for kj in 0 ..< kw:
               let wi = wo * c.stride + kj - c.padding
               indices[pos] = if hi >= 0 and hi < h and wi >= 0 and wi < w:
-                               ravel(@[ni, ci, hi, wi], x.shape)
+                               ((ni * cin + ci) * h + hi) * w + wi
                              else: -1
               inc pos
   let col = gatherFlat(x, indices, @[n * hout * wout, cin * kh * kw])
