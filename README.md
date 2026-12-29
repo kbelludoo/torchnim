@@ -56,8 +56,10 @@ Depois, no seu código: `import torchnim`.
   máquina compartilhada, melhor de 15/7 repetições, antes → depois:
   matmul 512×512 float32 8,6 → **16,4 GFLOPS**, 1024×1024 float32
   3,0 → **6,8 GFLOPS**, 1024×1024 float64 1,25 → **1,83 GFLOPS**.
-  Sem PyTorch nesta máquina para comparar — baseline é o próprio
-  torchnim anterior, declarado. Na GPU (Tesla T4) matmul 1024×1024
+  Elementwise com threads foi medido e **piorou** (16M f32: ~35 ms
+  sem threads vs ~117 ms com 4, limitado por memória), então threads
+  ficam só no matmul. Sem PyTorch nesta máquina para comparar —
+  baseline é o próprio torchnim anterior, declarado. Na GPU (Tesla T4) matmul 1024×1024
   entre **279 e 439 GFLOPS** nas rodadas medidas.
 - **GPT decoder-only** (`torchnim/transformer`, estilo nanoGPT) treinando
   Dom Casmurro em nível de caractere (381.456 caracteres, vocabulário 95,
@@ -180,7 +182,7 @@ equipe grande — prometer isso seria mentira. O projeto viável e útil é o
 | 1 ✅ | Tensor N-d shape/strides/views, broadcasting geral, float32/float64, elementwise/reduções/softmax/cat, matmul em lote | 15 testes com gradcheck das ops novas |
 | 2 ✅ | `nn` de verdade: Conv2d, pooling, Embedding, LayerNorm, Dropout, CrossEntropy, Adam/AdamW, DataLoader, salvar/carregar pesos | MNIST: MLP 97,41% teste em 5 epochs; CNN 90,40% em subconjunto |
 | 3 ✅ | Transformer: atenção multi-head, bloco GPT | GPT minúsculo em Dom Casmurro (CPU e GPU), geração de texto |
-| 4 ✅ | Performance: matmul register blocking + OpenMP + AVX2/FMA, elementwise com threads | bench antes/depois na mesma máquina (512 f32: 8,6 → 16,4 GFLOPS); sem PyTorch na máquina, baseline declarada |
+| 4 ✅ | Performance: matmul register blocking + OpenMP + AVX2/FMA, elementwise medido sem threads | bench antes/depois na mesma máquina (512 f32: 8,6 → 16,4 GFLOPS); sem PyTorch na máquina, baseline declarada |
 | 5 ✅ | Interop: safetensors ler/escrever (F32/F64), ONNX fica para depois | 6 testes de ida-e-volta, metadata, não contíguo, dtype errado e arquivo inválido |
 | 3.5 ✅ | Backend CUDA v1 + BitLinear 1,58-bit | 6 testes GPU na T4, matmul 347–439 GFLOPS, MLP GPU, ternário 7,8% da memória |
 

@@ -26,7 +26,8 @@
 import std/[math, random, sequtils, sets, strformat, strutils]
 import ./cuda as cudabackend
 
-# Fase 4 (performance CPU): kernels em C emitido com OpenMP (threads)
+# Fase 4 (performance CPU): kernels em C emitido com OpenMP no matmul
+# (elementwise com threads foi medido e piorou: é limitado por memória)
 # e AVX2/FMA em x86_64. Compilar com -d:torchnimNoThreads desliga o
 # OpenMP; -d:torchnimNoAvx2 desliga AVX2/FMA (CPU anterior a ~2013).
 # Sem as flags os pragmas são ignorados e o código continua correto,
@@ -704,27 +705,22 @@ static void NAME(int op, int mode, const T* __restrict__ a, \
                  const T* __restrict__ b, T* __restrict__ o, \
                  int n, int mod) { \
   if (mode == 0) { \
-    _Pragma("omp parallel for schedule(static) if(n >= 262144)") \
     for (int i = 0; i < n; i++) o[i] = TN_BINOP(op, a[i], b[i]); \
   } else if (mode == 1) { \
-    _Pragma("omp parallel for schedule(static) if(n >= 262144)") \
     for (int s = 0; s < n; s += mod) \
       for (int j = 0; j < mod; j++) \
         o[s+j] = TN_BINOP(op, a[s+j], b[j]); \
   } else if (mode == 2) { \
-    _Pragma("omp parallel for schedule(static) if(n >= 262144)") \
     for (int s = 0; s < n; s += mod) \
       for (int j = 0; j < mod; j++) \
         o[s+j] = TN_BINOP(op, a[j], b[s+j]); \
   } else if (mode == 3) { \
-    _Pragma("omp parallel for schedule(static) if(n >= 262144)") \
     for (int r = 0; r < n / mod; r++) { \
       T bv = b[r]; \
       for (int j = 0; j < mod; j++) \
         o[r*mod+j] = TN_BINOP(op, a[r*mod+j], bv); \
     } \
   } else { \
-    _Pragma("omp parallel for schedule(static) if(n >= 262144)") \
     for (int r = 0; r < n / mod; r++) { \
       T av = a[r]; \
       for (int j = 0; j < mod; j++) \
@@ -737,7 +733,6 @@ static void NAME(int op, int mode, const T* __restrict__ a, \
                  const T* __restrict__ b, const T* __restrict__ g, \
                  T* __restrict__ ga, T* __restrict__ gb, \
                  int n, int mod, int doA, int doB) { \
-  _Pragma("omp parallel for schedule(static) if(mode == 0 && n >= 262144)") \
   for (int i = 0; i < n; i++) { \
     int ai = mode == 2 ? i % mod : mode == 4 ? i / mod : i; \
     int bi = mode == 1 ? i % mod : mode == 3 ? i / mod : i; \
@@ -789,19 +784,16 @@ static T NAME##_df(int op, T x, T s) { \
 } \
 static void NAME(int op, const T* __restrict__ a, T* __restrict__ o, \
                  int n, T s) { \
-  _Pragma("omp parallel for schedule(static) if(n >= 262144)") \
   for (int i = 0; i < n; i++) o[i] = NAME##_f(op, a[i], s); \
 } \
 static void NAME##_bwd(int op, const T* __restrict__ a, \
                        const T* __restrict__ g, T* __restrict__ ga, \
                        int n, T s) { \
-  _Pragma("omp parallel for schedule(static) if(n >= 262144)") \
   for (int i = 0; i < n; i++) ga[i] += g[i] * NAME##_df(op, a[i], s); \
 }
 #define TN_SOFTMAX(T, NAME, EXP) \
 static void NAME(const T* __restrict__ a, T* __restrict__ o, \
                  int rows, int last) { \
-  _Pragma("omp parallel for schedule(static) if(rows * last >= 262144)") \
   for (int r = 0; r < rows; r++) { \
     const T* arow = a + r * last; \
     T* orow = o + r * last; \
@@ -819,7 +811,6 @@ static void NAME(const T* __restrict__ a, T* __restrict__ o, \
 static void NAME##_bwd(const T* __restrict__ o, \
                        const T* __restrict__ g, T* __restrict__ ga, \
                        int rows, int last) { \
-  _Pragma("omp parallel for schedule(static) if(rows * last >= 262144)") \
   for (int r = 0; r < rows; r++) { \
     const T* orow = o + r * last; \
     const T* grow = g + r * last; \
