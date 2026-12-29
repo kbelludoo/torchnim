@@ -68,6 +68,12 @@ proc forward*[T](c: Conv2d[T], x: Tensor[T]): Tensor[T] =
 
 proc parameters*[T](c: Conv2d[T]): seq[Tensor[T]] = @[c.weight, c.bias]
 
+proc cuda*[T](c: Conv2d[T]): Conv2d[T] =
+  ## Move peso/bias para a GPU (float32); o forward roda o im2col
+  ## (gatherFlat CUDA) + matmul na placa.
+  Conv2d[T](weight: cudaLeaf(c.weight), bias: cudaLeaf(c.bias),
+            stride: c.stride, padding: c.padding)
+
 # ----------------------------------------------------------------- pooling
 
 proc pool2d[T](x: Tensor[T], kernel, stride: int,

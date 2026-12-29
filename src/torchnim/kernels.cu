@@ -289,6 +289,20 @@ __global__ void embeddingBwdKernel(const float* g, const int* idx,
 
 // Cross-entropy fundida: forward grava a loss média; backward grava
 // (softmax - onehot) / rows * gOut, acumulando no grad dos logits.
+// Gather plano (im2col do Conv2d): índice -1 vira zero (padding);
+// backward é scatter-add atômico, índice repetido acumula.
+__global__ void gatherFlatKernel(const float* a, const int* idx,
+                                 float* o, int n) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) o[i] = idx[i] >= 0 ? a[idx[i]] : 0.0f;
+}
+
+__global__ void gatherFlatBwdKernel(const float* g, const int* idx,
+                                    float* ga, int n) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n && idx[i] >= 0) atomicAdd(&ga[idx[i]], g[i]);
+}
+
 __global__ void crossEntropyKernel(const float* logits,
                                    const int* targets, float* out,
                                    int rows, int cols) {
@@ -500,6 +514,16 @@ void tnCudaEmbeddingBwd(const float* g, const int* idx, float* gradW,
   if (n > 0)
     embeddingBwdKernel<<<blocksFor(n * cols), 256>>>(g, idx, gradW, n,
                                                      cols);
+}
+
+void tnCudaGatherFlat(const float* a, const int* idx, float* o,
+                      int n) {
+  if (n > 0) gatherFlatKernel<<<blocksFor(n), 256>>>(a, idx, o, n);
+}
+
+void tnCudaGatherFlatBwd(const float* g, const int* idx, float* ga,
+                         int n) {
+  if (n > 0) gatherFlatBwdKernel<<<blocksFor(n), 256>>>(g, idx, ga, n);
 }
 
 void tnCudaCrossEntropy(const float* logits, const int* targets,

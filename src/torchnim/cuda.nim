@@ -269,6 +269,8 @@ type
                         pOffset: cint) {.cdecl.}
   EmbeddingFn = proc (w: ptr float32, idx: ptr int32, o: ptr float32,
                       n, cols: cint) {.cdecl.}
+  GatherFlatFn = proc (a: ptr float32, idx: ptr int32, o: ptr float32,
+                       n: cint) {.cdecl.}
   CrossEntropyFn = proc (logits: ptr float32, targets: ptr int32,
                          outp: ptr float32, rows, cols: cint) {.cdecl.}
   CrossEntropyBwdFn = proc (logits: ptr float32, targets: ptr int32,
@@ -311,6 +313,8 @@ var
   pViewScatter: ViewScatterFn
   pEmbedding: EmbeddingFn
   pEmbeddingBwd: EmbeddingFn
+  pGatherFlat: GatherFlatFn
+  pGatherFlatBwd: GatherFlatFn
   pCrossEntropy: CrossEntropyFn
   pCrossEntropyBwd: CrossEntropyBwdFn
   pAdam: AdamFn
@@ -357,6 +361,8 @@ proc requireKernels() =
   pViewScatter = sym[ViewScatterFn]("tnCudaViewScatterBwd")
   pEmbedding = sym[EmbeddingFn]("tnCudaEmbedding")
   pEmbeddingBwd = sym[EmbeddingFn]("tnCudaEmbeddingBwd")
+  pGatherFlat = sym[GatherFlatFn]("tnCudaGatherFlat")
+  pGatherFlatBwd = sym[GatherFlatFn]("tnCudaGatherFlatBwd")
   pCrossEntropy = sym[CrossEntropyFn]("tnCudaCrossEntropy")
   pCrossEntropyBwd = sym[CrossEntropyBwdFn]("tnCudaCrossEntropyBwd")
   pAdam = sym[AdamFn]("tnCudaAdam")
@@ -469,6 +475,14 @@ proc tnCudaEmbedding*(w: ptr float32, idx: ptr int32, o: ptr float32,
 proc tnCudaEmbeddingBwd*(g: ptr float32, idx: ptr int32,
                          gradW: ptr float32, n, cols: cint) =
   requireKernels(); pEmbeddingBwd(g, idx, gradW, n, cols)
+
+proc tnCudaGatherFlat*(a: ptr float32, idx: ptr int32, o: ptr float32,
+                       n: cint) =
+  requireKernels(); pGatherFlat(a, idx, o, n)
+
+proc tnCudaGatherFlatBwd*(g: ptr float32, idx: ptr int32,
+                          ga: ptr float32, n: cint) =
+  requireKernels(); pGatherFlatBwd(g, idx, ga, n)
 
 proc tnCudaCrossEntropy*(logits: ptr float32, targets: ptr int32,
                          outp: ptr float32, rows, cols: cint) =

@@ -142,3 +142,26 @@ suite "torchnim backend CUDA v1":
     let lossBit = train(true)
     echo &"  loss float32={lossFloat:.8f} bitlinear={lossBit:.8f} razao={lossBit/max(lossFloat,1e-12):.2f}x"
     check lossBit < 0.01
+
+  test "Conv2d GPU (im2col gatherFlat) forward+backward vs CPU":
+    var rng = initRand(7)
+    let x0 = randn[float32](@[2, 3, 8, 8], rng, 0.5, true)
+    let conv0 = initConv2d[float32](3, 5, 3, rng, stride = 1,
+                                    padding = 1)
+    let lossCpu = sum(relu(forward(conv0, x0)) *
+                      relu(forward(conv0, x0)))
+    lossCpu.backward()
+    let xg = tensor(x0.data, x0.shape, true).cuda()
+    let convG = conv0.cuda()
+    let outG = forward(convG, xg)
+    check outG.shape == @[2, 5, 8, 8]
+    let lossGpu = sum(relu(outG) * relu(outG))
+    echo &"  erro forward loss={abs(lossGpu.item - lossCpu.item):.2e}"
+    check abs(lossGpu.item - lossCpu.item) <= 1e-2
+    lossGpu.backward()
+    echo &"  erro max grad x={maxErr(xg.grad, x0.grad):.2e} " &
+         &"w={maxErr(convG.weight.grad, conv0.weight.grad):.2e} " &
+         &"b={maxErr(convG.bias.grad, conv0.bias.grad):.2e}"
+    check maxErr(xg.grad, x0.grad) <= 1e-2
+    check maxErr(convG.weight.grad, conv0.weight.grad) <= 1e-2
+    check maxErr(convG.bias.grad, conv0.bias.grad) <= 1e-2

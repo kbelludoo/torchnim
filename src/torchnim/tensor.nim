@@ -26,6 +26,19 @@
 import std/[math, random, sequtils, sets, strformat, strutils]
 import ./cuda as cudabackend
 
+# Fase 4 (performance CPU): kernels em C emitido com OpenMP (threads)
+# e AVX2/FMA em x86_64. Compilar com -d:torchnimNoThreads desliga o
+# OpenMP; -d:torchnimNoAvx2 desliga AVX2/FMA (CPU anterior a ~2013).
+# Sem as flags os pragmas são ignorados e o código continua correto,
+# só mais lento. macOS fica fora do OpenMP (clang sem libomp padrão).
+when not defined(vcc) and not defined(macosx) and
+     not defined(torchnimNoThreads):
+  {.passC: "-fopenmp".}
+  {.passL: "-fopenmp".}
+when (defined(amd64) or defined(i386)) and not defined(vcc) and
+     not defined(torchnimNoAvx2):
+  {.passC: "-mavx2 -mfma".}
+
 type
   Device* = enum
     devCpu = "cpu"
@@ -691,23 +704,28 @@ static void NAME(int op, int mode, const T* __restrict__ a, \
                  const T* __restrict__ b, T* __restrict__ o, \
                  int n, int mod) { \
   if (mode == 0) { \
+    _Pragma("omp parallel for schedule(static) if(n >= 262144)") \
     for (int i = 0; i < n; i++) o[i] = TN_BINOP(op, a[i], b[i]); \
   } else if (mode == 1) { \
+    _Pragma("omp parallel for schedule(static) if(n >= 262144)") \
     for (int s = 0; s < n; s += mod) \
       for (int j = 0; j < mod; j++) \
         o[s+j] = TN_BINOP(op, a[s+j], b[j]); \
   } else if (mode == 2) { \
+    _Pragma("omp parallel for schedule(static) if(n >= 262144)") \
     for (int s = 0; s < n; s += mod) \
       for (int j = 0; j < mod; j++) \
         o[s+j] = TN_BINOP(op, a[j], b[s+j]); \
   } else if (mode == 3) { \
-    for (int r = 0; r * mod < n; r++) { \
+    _Pragma("omp parallel for schedule(static) if(n >= 262144)") \
+    for (int r = 0; r < n / mod; r++) { \
       T bv = b[r]; \
       for (int j = 0; j < mod; j++) \
         o[r*mod+j] = TN_BINOP(op, a[r*mod+j], bv); \
     } \
   } else { \
-    for (int r = 0; r * mod < n; r++) { \
+    _Pragma("omp parallel for schedule(static) if(n >= 262144)") \
+    for (int r = 0; r < n / mod; r++) { \
       T av = a[r]; \
       for (int j = 0; j < mod; j++) \
         o[r*mod+j] = TN_BINOP(op, av, b[r*mod+j]); \
@@ -719,6 +737,7 @@ static void NAME(int op, int mode, const T* __restrict__ a, \
                  const T* __restrict__ b, const T* __restrict__ g, \
                  T* __restrict__ ga, T* __restrict__ gb, \
                  int n, int mod, int doA, int doB) { \
+  _Pragma("omp parallel for schedule(static) if(mode == 0 && n >= 262144)") \
   for (int i = 0; i < n; i++) { \
     int ai = mode == 2 ? i % mod : mode == 4 ? i / mod : i; \
     int bi = mode == 1 ? i % mod : mode == 3 ? i / mod : i; \
@@ -770,16 +789,19 @@ static T NAME##_df(int op, T x, T s) { \
 } \
 static void NAME(int op, const T* __restrict__ a, T* __restrict__ o, \
                  int n, T s) { \
+  _Pragma("omp parallel for schedule(static) if(n >= 262144)") \
   for (int i = 0; i < n; i++) o[i] = NAME##_f(op, a[i], s); \
 } \
 static void NAME##_bwd(int op, const T* __restrict__ a, \
                        const T* __restrict__ g, T* __restrict__ ga, \
                        int n, T s) { \
+  _Pragma("omp parallel for schedule(static) if(n >= 262144)") \
   for (int i = 0; i < n; i++) ga[i] += g[i] * NAME##_df(op, a[i], s); \
 }
 #define TN_SOFTMAX(T, NAME, EXP) \
 static void NAME(const T* __restrict__ a, T* __restrict__ o, \
                  int rows, int last) { \
+  _Pragma("omp parallel for schedule(static) if(rows * last >= 262144)") \
   for (int r = 0; r < rows; r++) { \
     const T* arow = a + r * last; \
     T* orow = o + r * last; \
@@ -797,6 +819,7 @@ static void NAME(const T* __restrict__ a, T* __restrict__ o, \
 static void NAME##_bwd(const T* __restrict__ o, \
                        const T* __restrict__ g, T* __restrict__ ga, \
                        int rows, int last) { \
+  _Pragma("omp parallel for schedule(static) if(rows * last >= 262144)") \
   for (int r = 0; r < rows; r++) { \
     const T* orow = o + r * last; \
     const T* grow = g + r * last; \
@@ -1401,25 +1424,45 @@ proc batchGradBase[T](t: Tensor[T], batchIdx: seq[int],
 # que permite ao compilador vetorizar o loop interno (sem ele, o loop
 # equivalente em Nim fica ~7x mais lento por aliasing de ponteiros).
 # Continua zero dependência: é código gerado no backend C do Nim.
+# Fase 4: register blocking (4 linhas x W colunas em acumuladores
+# locais, W=16 float32 / 8 float64) + OpenMP por bloco de linhas
+# quando o trabalho passa de ~1M de multiplicações. A soma continua
+# acumulando em `o` (backward soma gradiente), por isso o bloco
+# descarrega com += no fim.
 {.emit: """
-#define TN_MM(T, NAME) \
+#define TN_MM(T, NAME, W) \
 static void NAME(const T* __restrict__ a, const T* __restrict__ b, \
                  T* __restrict__ o, int m, int k, int n) { \
-  for (int i = 0; i < m; i++) \
-    for (int kk = 0; kk < k; kk++) { \
-      T aik = a[i*k+kk]; \
-      const T* brow = b + kk*n; \
-      T* orow = o + i*n; \
-      for (int j = 0; j < n; j++) orow[j] += aik * brow[j]; \
+  _Pragma("omp parallel for schedule(static) if((long long)m * k * n >= 1048576)") \
+  for (int ii = 0; ii < m; ii += 4) { \
+    int rows = m - ii < 4 ? m - ii : 4; \
+    for (int jj = 0; jj < n; jj += W) { \
+      int cols = n - jj < W ? n - jj : W; \
+      T c[4][W]; \
+      for (int r = 0; r < 4; r++) \
+        for (int j = 0; j < W; j++) c[r][j] = 0; \
+      for (int kk = 0; kk < k; kk++) { \
+        const T* brow = b + kk * n + jj; \
+        for (int r = 0; r < rows; r++) { \
+          T aik = a[(ii + r) * k + kk]; \
+          for (int j = 0; j < cols; j++) c[r][j] += aik * brow[j]; \
+        } \
+      } \
+      for (int r = 0; r < rows; r++) { \
+        T* orow = o + (ii + r) * n + jj; \
+        for (int j = 0; j < cols; j++) orow[j] += c[r][j]; \
+      } \
     } \
+  } \
 }
 #define TN_MMTB(T, NAME) \
 static void NAME(const T* __restrict__ g, const T* __restrict__ b, \
                  T* __restrict__ o, int m, int k, int n) { \
+  _Pragma("omp parallel for schedule(static) if((long long)m * k * n >= 1048576)") \
   for (int i = 0; i < m; i++) \
     for (int kk = 0; kk < k; kk++) { \
-      const T* grow = g + i*n; \
-      const T* brow = b + kk*n; \
+      const T* grow = g + i * n; \
+      const T* brow = b + kk * n; \
       T s0 = 0, s1 = 0, s2 = 0, s3 = 0; \
       int j = 0; \
       for (; j + 3 < n; j += 4) { \
@@ -1432,23 +1475,37 @@ static void NAME(const T* __restrict__ g, const T* __restrict__ b, \
       o[i*k+kk] += (s0 + s1) + (s2 + s3); \
     } \
 }
-#define TN_MMTA(T, NAME) \
+#define TN_MMTA(T, NAME, W) \
 static void NAME(const T* __restrict__ a, const T* __restrict__ g, \
                  T* __restrict__ o, int m, int k, int n) { \
-  for (int kk = 0; kk < k; kk++) \
-    for (int i = 0; i < m; i++) { \
-      T aik = a[i*k+kk]; \
-      const T* grow = g + i*n; \
-      T* orow = o + kk*n; \
-      for (int j = 0; j < n; j++) orow[j] += aik * grow[j]; \
+  _Pragma("omp parallel for schedule(static) if((long long)m * k * n >= 1048576)") \
+  for (int kk0 = 0; kk0 < k; kk0 += 4) { \
+    int rows = k - kk0 < 4 ? k - kk0 : 4; \
+    for (int jj = 0; jj < n; jj += W) { \
+      int cols = n - jj < W ? n - jj : W; \
+      T c[4][W]; \
+      for (int r = 0; r < 4; r++) \
+        for (int j = 0; j < W; j++) c[r][j] = 0; \
+      for (int i = 0; i < m; i++) { \
+        const T* grow = g + i * n + jj; \
+        for (int r = 0; r < rows; r++) { \
+          T aik = a[i * k + kk0 + r]; \
+          for (int j = 0; j < cols; j++) c[r][j] += aik * grow[j]; \
+        } \
+      } \
+      for (int r = 0; r < rows; r++) { \
+        T* orow = o + (kk0 + r) * n + jj; \
+        for (int j = 0; j < cols; j++) orow[j] += c[r][j]; \
+      } \
     } \
+  } \
 }
-TN_MM(float, tn_mm_f32)
-TN_MM(double, tn_mm_f64)
+TN_MM(float, tn_mm_f32, 16)
+TN_MM(double, tn_mm_f64, 8)
 TN_MMTB(float, tn_mmtb_f32)
 TN_MMTB(double, tn_mmtb_f64)
-TN_MMTA(float, tn_mmta_f32)
-TN_MMTA(double, tn_mmta_f64)
+TN_MMTA(float, tn_mmta_f32, 16)
+TN_MMTA(double, tn_mmta_f64, 8)
 """.}
 
 proc tnMmF32(a, b, o: ptr UncheckedArray[float32], m, k, n: cint)
@@ -1726,9 +1783,28 @@ proc gatherFlat*[T](t: Tensor[T], indices: openArray[int],
                     outShape: openArray[int]): Tensor[T] =
   ## Coleta elementos pelas posições lógicas planas; índice -1 vira zero
   ## (é assim que o padding do Conv2d entra). Backward é scatter-add,
-  ## então índices repetidos acumulam gradiente.
-  doAssert t.device == devCpu, "gatherFlat é CPU na v1"
+  ## então índices repetidos acumulam gradiente. Na GPU é o im2col
+  ## do Conv2d: índices sobem por chamada, scatter atômico no backward.
   doAssert indices.len == numel(outShape)
+  if t.device == devCuda:
+    let src = contiguous(t)
+    for idx in indices:
+      doAssert idx >= -1 and idx < src.numel,
+        &"gatherFlat CUDA: índice {idx} fora de [0, {src.numel})"
+    let idxDev = cudabackend.devUploadI32(indices)
+    let outDev = cudabackend.devAlloc(indices.len)
+    cudabackend.tnCudaGatherFlat(devPtr(src), idxDev, outDev,
+                                 indices.len.cint)
+    result = fromDevData[T](@outShape, outDev, src.requiresGrad)
+    result.parents = @[src]
+    result.devScratch.add (cast[ptr float32](idxDev), indices.len)
+    let outT = result
+    let nIdx = indices.len
+    result.backwardFn = proc () =
+      if src.requiresGrad:
+        cudabackend.tnCudaGatherFlatBwd(ensureGradDev(outT), idxDev,
+                                        ensureGradDev(src), nIdx.cint)
+    return result
   var data = newSeq[T](indices.len)
   for i, idx in indices:
     if idx >= 0:
