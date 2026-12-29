@@ -69,7 +69,10 @@ Depois, no seu código: `import torchnim`.
   sem threads vs ~117 ms com 4, limitado por memória), então threads
   ficam só no matmul. Sem PyTorch nesta máquina para comparar —
   baseline é o próprio torchnim anterior, declarado. Na GPU (Tesla T4) matmul 1024×1024
-  entre **279 e 439 GFLOPS** nas rodadas medidas.
+  entre **279 e 439 GFLOPS** nas rodadas medidas; protótipo WMMA
+  (tensor cores FP16, `examples/wmma_bench.cu`) mediu **4.276,9 GFLOPS**
+  no matmul 1024×1024 na mesma T4 — integração no megakernel é a
+  próxima fatia GPU.
 - **GPT decoder-only** (`torchnim/transformer`, estilo nanoGPT) treinando
   Dom Casmurro em nível de caractere (381.456 caracteres, vocabulário 95,
   821.888 parâmetros): na GPU, validação 4,50 → **2,50 em 400 steps**
@@ -211,7 +214,7 @@ equipe grande — prometer isso seria mentira. O projeto viável e útil é o
 | 2 ✅ | `nn` de verdade: Conv2d, pooling, Embedding, LayerNorm, Dropout, CrossEntropy, Adam/AdamW, DataLoader, salvar/carregar pesos | MNIST: MLP 97,41% teste em 5 epochs; CNN 90,40% em subconjunto |
 | 3 ✅ | Transformer: atenção multi-head, bloco GPT | GPT minúsculo em Dom Casmurro (CPU e GPU), geração de texto |
 | 4 ✅ | Performance: matmul register blocking + OpenMP + AVX2/FMA, elementwise medido sem threads | bench antes/depois na mesma máquina (512 f32: 8,6 → 16,4 GFLOPS); sem PyTorch na máquina, baseline declarada |
-| 5 ✅ | Interop: safetensors (F32/F64) + ONNX MLP exportar/importar | safetensors 6 testes; ONNX 11 testes ida-e-volta erro 0,0 |
+| 5 ✅ | Interop: safetensors (F32/F64) + ONNX MLP exportar/importar | safetensors 6 testes; ONNX 11 testes ida-e-volta erro 0,0 + validado no onnxruntime oficial 1.32.0, erro máx 3,7e-09 |
 | 3.5 ✅ | Backend CUDA v1 + BitLinear 1,58-bit | 6 testes GPU na T4, matmul 347–439 GFLOPS, MLP GPU, ternário 7,8% da memória |
 
 ## Como isso se diferencia do que já existe em Nim

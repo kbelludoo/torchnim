@@ -232,10 +232,12 @@ proc exportOnnxBytes*(m: OnnxMlp, useGemm = false): string =
     m.outputName, m.layers[^1].outFeatures))
   # OperatorSetIdProto: 1 domain ("" = ai.onnx, omitido), 2 version.
   let opset = varintField(2, int64(OnnxOpsetVersion))
-  # ModelProto: 1 ir_version, 2 opset_import, 3 producer_name, 7 graph.
+  # ModelProto: 1 ir_version, 2 producer_name, 7 graph, 8 opset_import.
+  # (campo 2 como opset era recusado pelo onnxruntime oficial:
+  # "Missing opset in the model" — achado validando no Kaggle)
   result.add varintField(1, int64(OnnxIrVersion))
-  result.add bytesField(2, opset)
-  result.add stringField(3, "torchnim")
+  result.add stringField(2, "torchnim")
+  result.add bytesField(8, opset)
   result.add bytesField(7, graph)
 
 proc exportOnnx*(path: string, m: OnnxMlp, useGemm = false) =
@@ -529,7 +531,11 @@ proc importOnnxBytes*(data: string): OnnxMlp =
   var opsetVersion = 0
   for f in parseFields(data, "ModelProto"):
     case f.num
-    of 2:  # opset_import
+    of 8, 2:  # opset_import (8 oficial; 2 = export antigo do torchnim,
+              # mas 2 também é producer_name: só é opset se o payload
+              # começa com tag de campo 2 varint, não com texto)
+      if f.num == 2 and (f.bytes.len == 0 or f.bytes[0] != '\x10'):
+        continue
       var domain = ""
       var version = 0'i64
       for of2 in parseFields(f.bytes, "OperatorSetIdProto"):
