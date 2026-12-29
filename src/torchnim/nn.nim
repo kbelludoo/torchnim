@@ -270,11 +270,21 @@ proc ternaryQuantize*[T](w: Tensor[T]): Tensor[T] =
   if w.device == devCuda: qt.cuda() else: qt
 
 proc forward*[T](l: BitLinear[T], x: Tensor[T]): Tensor[T] =
-  ## x: [batch, inFeatures] -> [batch, outFeatures], STE no peso.
-  doAssert x.ndim == 2
+  ## x: [..., inFeatures] -> [..., outFeatures], STE no peso.
   let wq = ternaryQuantize(l.weight)
   let wSte = wq + (l.weight - detach(l.weight))
-  matmul(x, contiguous(wSte.t)) + l.bias
+  let lin = Linear[T](weight: contiguous(wSte.t), bias: l.bias)
+  lin.forward(x)
+
+proc forwardBit*[T](l: Linear[T], x: Tensor[T]): Tensor[T] =
+  ## Linear comum rodando como BitLinear 1,58-bit: peso [in, out]
+  ## ternarizado por coluna de saída (escala = média |w| da coluna),
+  ## STE no backward. É o caminho do transformer BitNet: mesmos
+  ## parâmetros, forward com peso ternário.
+  let wT = contiguous(l.weight.t)          # [out, in]
+  let wq = ternaryQuantize(wT)
+  let wSte = contiguous((wq + (wT - detach(wT))).t)
+  Linear[T](weight: wSte, bias: l.bias).forward(x)
 
 proc parameters*[T](l: BitLinear[T]): seq[Tensor[T]] =
   @[l.weight, l.bias]

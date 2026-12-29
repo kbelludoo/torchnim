@@ -14,7 +14,7 @@ if not cudaAvailable():
   echo "SKIP: CUDA não disponível nesta máquina (sem GPU/libcudart)"
   quit(0)
 
-proc maxErr(a, b: seq[float32]): float32 =
+proc maxErr[T](a, b: seq[T]): T =
   doAssert a.len == b.len
   for i in 0 ..< a.len:
     result = max(result, abs(a[i] - b[i]))
@@ -165,3 +165,28 @@ suite "torchnim backend CUDA v1":
     check maxErr(xg.grad, x0.grad) <= 1e-2
     check maxErr(convG.weight.grad, conv0.weight.grad) <= 1e-2
     check maxErr(convG.bias.grad, conv0.bias.grad) <= 1e-2
+
+  test "float64 GPU forward+backward vs CPU (erro <= 1e-9)":
+    var rng = initRand(11)
+    let a0 = randn[float64](@[16, 24], rng, 0.5, true)
+    let b0 = randn[float64](@[24, 8], rng, 0.5, true)
+    let lossCpu = sum(softmax(matmul(a0, b0), -1) *
+                      matmul(a0, b0)) + sum(relu(a0) * relu(a0))
+    lossCpu.backward()
+    let ag = tensor(a0.data, a0.shape, true).cuda()
+    let bg = tensor(b0.data, b0.shape, true).cuda()
+    let lossGpu = sum(softmax(matmul(ag, bg), -1) *
+                      matmul(ag, bg)) + sum(relu(ag) * relu(ag))
+    echo &"  f64 erro loss={abs(lossGpu.item - lossCpu.item):.2e}"
+    check abs(lossGpu.item - lossCpu.item) <= 1e-9
+    lossGpu.backward()
+    echo &"  f64 erro grad a={maxErr(ag.grad, a0.grad):.2e} " &
+         &"b={maxErr(bg.grad, b0.grad):.2e}"
+    check maxErr(ag.grad, a0.grad) <= 1e-9
+    check maxErr(bg.grad, b0.grad) <= 1e-9
+    # Adam f64 na GPU roda e move o parâmetro
+    var p = tensor(@[@[1.0, 2.0]], true).cudaLeaf()
+    var opt = initAdamW(@[p], lr = 0.01)
+    let l2 = sum(p * p)
+    zeroGrad(@[p]); l2.backward(); opt.step()
+    check abs(p.data[0] - 1.0) > 1e-6

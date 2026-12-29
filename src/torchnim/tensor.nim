@@ -11,7 +11,7 @@
 ##   let loss = mseLoss(model.forward(x), y)
 ##   zeroGrad(params); loss.backward(); sgdStep(params, lr)
 ##
-## Backend CUDA (float32): `t.cuda()` / `t.cpu()` / `t.device`, com
+## Backend CUDA (float32/float64): `t.cuda()` / `t.cpu()` / `t.device`, com
 ## dispatch GPU em unary/binary (mesmo shape e bias), matmul 2D e em
 ## lote, softmax na última dim, sum/mean, mseLoss, embedding
 ## (indexSelect dim 0), cross-entropy fundida e views/contiguous
@@ -47,7 +47,7 @@ type
 
   Storage[T] = ref object
     data: seq[T]           ## CPU; vazio quando o tensor mora na GPU
-    dev: ptr float32       ## GPU (só float32); nil na CPU
+    dev: ptr T             ## GPU; nil na CPU
     n: int                 ## elementos no storage
     temp: bool             ## intermediário GPU: liberado p/ o cache no
                            ## fim do backward/freeGraph
@@ -59,7 +59,7 @@ type
     offset*: int
     storage: Storage[T]
     grad*: seq[T]          ## sempre contíguo, na ordem lógica do tensor
-    gradDev: ptr float32   ## gradiente na GPU (nil até o 1º uso)
+    gradDev: ptr T   ## gradiente na GPU (nil até o 1º uso)
     device*: Device
     requiresGrad*: bool
     parents: seq[Tensor[T]]
@@ -148,22 +148,21 @@ proc fromData[T](shape: seq[int], data: seq[T],
 
 proc isCuda*[T](t: Tensor[T]): bool = t.device == devCuda
 
-proc devPtr[T](t: Tensor[T]): ptr float32 =
+proc devPtr[T](t: Tensor[T]): ptr T =
   doAssert t.device == devCuda and t.isContiguous
   cudabackend.devOffset(t.storage.dev, t.offset)
 
-proc fromDevData[T: float32 | float64](shape: seq[int], dev: ptr float32,
+proc fromDevData[T: float32 | float64](shape: seq[int], dev: ptr T,
                     requiresGrad = false, temp = true): Tensor[T] =
-  ## Só chamado com T=float32 (device cuda); genérico p/ compilar f64.
   ## `temp`: intermediário de op, liberado no fim do backward/freeGraph.
   ## Parâmetros e cópias do usuário usam temp=false.
   newTensor[T](shape, Storage[T](dev: dev, n: numel(shape), temp: temp),
             contiguousStrides(shape), 0, requiresGrad, devCuda)
 
-proc ensureGradDev[T](t: Tensor[T]): ptr float32 =
+proc ensureGradDev[T](t: Tensor[T]): ptr T =
   doAssert t.device == devCuda
   if t.gradDev == nil:
-    t.gradDev = cudabackend.devAlloc(t.numel)
+    t.gradDev = cudabackend.devAlloc[T](t.numel)
     cudabackend.devZero(t.gradDev, t.numel)
   t.gradDev
 
@@ -176,35 +175,29 @@ proc data*[T](t: Tensor[T]): seq[T]  ## declaração antecipada
 proc contiguous*[T](t: Tensor[T]): Tensor[T]  ## declaração antecipada
 
 proc cuda*[T](t: Tensor[T]): Tensor[T] =
-  ## Cópia diferenciável para a GPU (float32). Já na GPU: devolve `t`.
-  when T is float64:
-    raise newException(ValueError, "backend CUDA é só float32")
-  else:
-    if t.device == devCuda:
-      return t
-    let src = contiguous(t)
-    result = fromDevData[T](src.shape, cudabackend.devUpload(src.data),
-                         src.requiresGrad, temp = false)
-    result.parents = @[src]
-    let outT = result
-    result.backwardFn = proc () =
-      if src.requiresGrad:
-        let g = cudabackend.devDownload(ensureGradDev(outT), outT.numel)
-        for i in 0 ..< g.len:
-          src.grad[i] += g[i]
+  ## Cópia diferenciável para a GPU. Já na GPU: devolve `t`.
+  if t.device == devCuda:
+    return t
+  let src = contiguous(t)
+  result = fromDevData[T](src.shape, cudabackend.devUpload(src.data),
+                       src.requiresGrad, temp = false)
+  result.parents = @[src]
+  let outT = result
+  result.backwardFn = proc () =
+    if src.requiresGrad:
+      let g = cudabackend.devDownload(ensureGradDev(outT), outT.numel)
+      for i in 0 ..< g.len:
+        src.grad[i] += g[i]
 
 proc cudaLeaf*[T](t: Tensor[T]): Tensor[T] =
   ## Como `cuda()`, mas folha persistente sem grafo: é o caminho dos
   ## parâmetros de um modelo (sem baixar gradiente p/ a cópia CPU a
   ## cada backward). Já na GPU: devolve `t`.
-  when T is float64:
-    raise newException(ValueError, "backend CUDA é só float32")
-  else:
-    if t.device == devCuda:
-      return t
-    let src = contiguous(t)
-    fromDevData[T](src.shape, cudabackend.devUpload(src.data),
-                   src.requiresGrad, temp = false)
+  if t.device == devCuda:
+    return t
+  let src = contiguous(t)
+  fromDevData[T](src.shape, cudabackend.devUpload(src.data),
+                 src.requiresGrad, temp = false)
 
 proc cpu*[T](t: Tensor[T]): Tensor[T] =
   ## Cópia diferenciável para a CPU. Já na CPU: devolve `t`.
@@ -215,15 +208,15 @@ proc cpu*[T](t: Tensor[T]): Tensor[T] =
   let outT = result
   result.backwardFn = proc () =
     if t.requiresGrad:
-      let g = cudabackend.devUpload(outT.grad.mapIt(float32(it)))
-      cudabackend.tnCudaAxpy(1.0'f32, g, ensureGradDev(t), t.numel.cint)
+      let g = cudabackend.devUpload(outT.grad)
+      cudabackend.tnCudaAxpy(T(1), g, ensureGradDev(t), t.numel.cint)
       cudabackend.devFree(g, outT.numel)
 
 proc detach*[T](t: Tensor[T]): Tensor[T] =
   ## Cópia sem grafo (como `tensor.detach()`), no mesmo device.
   if t.device == devCuda:
     let src = contiguous(t)
-    let dev = cudabackend.devAlloc(src.numel)
+    let dev = cudabackend.devAlloc[T](src.numel)
     cudabackend.devCopy(dev, devPtr(src), src.numel)
     return fromDevData[T](src.shape, dev, false, temp = false)
   fromData(t.shape, t.data, false)
@@ -319,7 +312,7 @@ proc setFlat*[T](t: Tensor[T], flat: int, v: T) =
   if t.device == devCuda:
     let idx = if t.isContiguous: t.offset + flat
               else: t.storageIndex(unravel(flat, t.shape))
-    cudabackend.devUploadAt(t.storage.dev, idx, float32(v))
+    cudabackend.devUploadAt(t.storage.dev, idx, v)
     return
   if t.isContiguous:
     t.storage.data[t.offset + flat] = v
@@ -332,13 +325,10 @@ proc data*[T](t: Tensor[T]): seq[T] =
   if t.numel == 0:
     return result
   var srcData: seq[T]
-  when T is float32:
-    srcData = if t.device == devCuda:
-                cudabackend.devDownload(t.storage.dev, t.storage.n)
-              else:
-                t.storage.data
-  else:
-    srcData = t.storage.data
+  srcData = if t.device == devCuda:
+              cudabackend.devDownload(t.storage.dev, t.storage.n)
+            else:
+              t.storage.data
   if t.isContiguous:
     copyMem(addr result[0], addr srcData[t.offset],
             t.numel * sizeof(T))
@@ -445,9 +435,9 @@ proc backward*[T](loss: Tensor[T]) =
     topo.add t
   visit(loss)
   if loss.device == devCuda:
-    let ones = cudabackend.devAlloc(loss.numel)
-    cudabackend.tnCudaFill(ones, loss.numel.cint, 1.0'f32)
-    cudabackend.tnCudaAxpy(1.0'f32, ones, ensureGradDev(loss),
+    let ones = cudabackend.devAlloc[T](loss.numel)
+    cudabackend.tnCudaFill(ones, loss.numel.cint, T(1))
+    cudabackend.tnCudaAxpy(T(1), ones, ensureGradDev(loss),
                            loss.numel.cint)
     cudabackend.devFree(ones, loss.numel)
   else:
@@ -481,7 +471,7 @@ proc zeroGrad*[T](params: openArray[Tensor[T]]) =
 proc sgdStep*[T](params: openArray[Tensor[T]], lr: float64) =
   for p in params:
     if p.device == devCuda:
-      cudabackend.tnCudaAxpy(float32(-lr), ensureGradDev(p), devPtr(p),
+      cudabackend.tnCudaAxpy(T(-lr), ensureGradDev(p), devPtr(p),
                              p.numel.cint)
     else:
       for i in 0 ..< p.numel:
@@ -506,7 +496,7 @@ proc view[T](parent: Tensor[T], shape, strides: seq[int], offset: int,
          strides == contiguousStrides(shape) and
          offset == parent.offset:
         # reshape identidade: grad lógico é o mesmo dos dois lados
-        cudabackend.tnCudaAxpy(1.0'f32, ensureGradDev(outT),
+        cudabackend.tnCudaAxpy(T(1), ensureGradDev(outT),
                                ensureGradDev(parent), outT.numel.cint)
       else:
         doAssert shape.len <= 4 and parent.ndim <= 4,
@@ -564,10 +554,10 @@ proc contiguous*[T](t: Tensor[T]): Tensor[T] =
     if t.ndim > 4:
       # fora do kernel strided: materializa via CPU
       result = fromDevData[T](t.shape,
-                           cudabackend.devUpload(t.data.mapIt(float32(it))),
+                           cudabackend.devUpload(t.data),
                            t.requiresGrad)
     else:
-      let outDev = cudabackend.devAlloc(t.numel)
+      let outDev = cudabackend.devAlloc[T](t.numel)
       cudabackend.tnCudaStridedCopy(t.storage.dev, outDev, t.numel,
                                     t.shape, t.strides, t.offset)
       result = fromDevData[T](t.shape, outDev, t.requiresGrad)
@@ -575,7 +565,7 @@ proc contiguous*[T](t: Tensor[T]): Tensor[T] =
     let outT = result
     result.backwardFn = proc () =
       if t.requiresGrad:
-        cudabackend.tnCudaAxpy(1.0'f32, ensureGradDev(outT),
+        cudabackend.tnCudaAxpy(T(1), ensureGradDev(outT),
                                ensureGradDev(t), t.numel.cint)
     return result
   result = fromData(t.shape, t.data, t.requiresGrad)
@@ -922,9 +912,9 @@ proc unary[T](a: Tensor[T], f, df: proc (x: T): T): Tensor[T] =
 proc unaryOp[T](a: Tensor[T], op: int, scalar = 0.0): Tensor[T] =
   let src = if a.isContiguous: a else: contiguous(a)
   if src.device == devCuda:
-    let outDev = cudabackend.devAlloc(src.numel)
+    let outDev = cudabackend.devAlloc[T](src.numel)
     cudabackend.tnCudaUnary(op.cint, devPtr(src), outDev,
-                            src.numel.cint, float32(scalar))
+                            src.numel.cint, T(scalar))
     result = fromDevData[T](src.shape, outDev, src.requiresGrad)
     result.parents = @[src]
     let outT = result
@@ -933,7 +923,7 @@ proc unaryOp[T](a: Tensor[T], op: int, scalar = 0.0): Tensor[T] =
         cudabackend.tnCudaUnaryBwd(op.cint, devPtr(src),
                                    ensureGradDev(outT),
                                    ensureGradDev(src),
-                                   src.numel.cint, float32(scalar))
+                                   src.numel.cint, T(scalar))
     return result
   var data = newSeq[T](src.numel)
   if src.numel > 0:
@@ -1026,7 +1016,7 @@ proc binary[T](a, b: Tensor[T], f, da, db: proc (x, y: T): T,
         "binary entre CPU e CUDA: mova os dois para o mesmo device"
       let ac = contiguous(a)
       let bc = contiguous(b)
-      let outDev = cudabackend.devAlloc(data.len)
+      let outDev = cudabackend.devAlloc[T](data.len)
       cudabackend.tnCudaBinary(op.cint, mode.cint, devPtr(ac),
                                devPtr(bc), outDev, data.len.cint,
                                modv.cint)
@@ -1124,9 +1114,9 @@ proc reduce[T](a: Tensor[T], dim: int, keepdim: bool,
       var outShape: seq[int]
       if keepdim:
         for _ in src.shape: outShape.add 1
-      let outDev = cudabackend.devAlloc(1)
+      let outDev = cudabackend.devAlloc[T](1)
       cudabackend.tnCudaReduceAll(devPtr(src), outDev, src.numel.cint,
-                                  float32(scale))
+                                  T(scale))
       result = fromDevData[T](outShape, outDev, src.requiresGrad)
       result.parents = @[src]
       let outT = result
@@ -1135,7 +1125,7 @@ proc reduce[T](a: Tensor[T], dim: int, keepdim: bool,
           cudabackend.tnCudaBroadcastGradAll(ensureGradDev(outT),
                                              ensureGradDev(src),
                                              src.numel.cint,
-                                             float32(scale))
+                                             T(scale))
       return result
     doAssert normalizeDim(dim, src.ndim) == src.ndim - 1,
       "reduce CUDA v1: só última dim ou total"
@@ -1143,9 +1133,9 @@ proc reduce[T](a: Tensor[T], dim: int, keepdim: bool,
     let rows = src.numel div last
     var outShape = src.shape[0 ..< src.ndim - 1]
     if keepdim: outShape.add 1
-    let outDev = cudabackend.devAlloc(rows)
+    let outDev = cudabackend.devAlloc[T](rows)
     cudabackend.tnCudaReduceLast(devPtr(src), outDev, rows.cint,
-                                 last.cint, float32(scale))
+                                 last.cint, T(scale))
     result = fromDevData[T](outShape, outDev, src.requiresGrad)
     result.parents = @[src]
     let outT = result
@@ -1154,7 +1144,7 @@ proc reduce[T](a: Tensor[T], dim: int, keepdim: bool,
         cudabackend.tnCudaBroadcastGradLast(ensureGradDev(outT),
                                             ensureGradDev(src),
                                             rows.cint, last.cint,
-                                            float32(scale))
+                                            T(scale))
     return result
   if dim != -999 and a.ndim > 0 and
      normalizeDim(dim, a.ndim) == a.ndim - 1 and a.isContiguous:
@@ -1280,7 +1270,7 @@ proc softmax*[T](a: Tensor[T], dim = -1): Tensor[T] =
     let src = contiguous(a)
     let last = src.shape[^1]
     let rows = src.numel div last
-    let outDev = cudabackend.devAlloc(src.numel)
+    let outDev = cudabackend.devAlloc[T](src.numel)
     cudabackend.tnCudaSoftmax(devPtr(src), outDev, rows.cint, last.cint)
     result = fromDevData[T](src.shape, outDev, src.requiresGrad)
     result.parents = @[src]
@@ -1556,7 +1546,7 @@ proc matmul*[T](a, b: Tensor[T]): Tensor[T] =
     doAssert aStride >= 0 and bStride >= 0,
       "matmul CUDA: broadcast de lote parcial não suportado"
     let outShape = batchShape & @[m, n]
-    let outDev = cudabackend.devAlloc(batch * m * n)
+    let outDev = cudabackend.devAlloc[T](batch * m * n)
     if batch == 1:
       cudabackend.tnCudaMatmul(devPtr(ac), devPtr(bc), outDev, m.cint,
                                k.cint, n.cint)
@@ -1783,7 +1773,7 @@ proc gatherFlat*[T](t: Tensor[T], indices: openArray[int],
       doAssert idx >= -1 and idx < src.numel,
         &"gatherFlat CUDA: índice {idx} fora de [0, {src.numel})"
     let idxDev = cudabackend.devUploadI32(indices)
-    let outDev = cudabackend.devAlloc(indices.len)
+    let outDev = cudabackend.devAlloc[T](indices.len)
     cudabackend.tnCudaGatherFlat(devPtr(src), idxDev, outDev,
                                  indices.len.cint)
     result = fromDevData[T](@outShape, outDev, src.requiresGrad)
@@ -1823,7 +1813,7 @@ proc indexSelect*[T](t: Tensor[T], dim: int,
     for idx in indices:
       doAssert idx >= 0 and idx < src.shape[0]
     let idxDev = cudabackend.devUploadI32(indices)
-    let outDev = cudabackend.devAlloc(indices.len * cols)
+    let outDev = cudabackend.devAlloc[T](indices.len * cols)
     cudabackend.tnCudaEmbedding(devPtr(src), idxDev, outDev,
                                 indices.len.cint, cols.cint)
     result = fromDevData[T](outShape, outDev, src.requiresGrad)
@@ -1872,7 +1862,7 @@ proc crossEntropyLossCuda*[T](logits: Tensor[T],
   for t in targets:
     doAssert t >= 0 and t < cols
   let tgtDev = cudabackend.devUploadI32(targets)
-  let outDev = cudabackend.devAlloc(1)
+  let outDev = cudabackend.devAlloc[T](1)
   cudabackend.tnCudaCrossEntropy(devPtr(src), tgtDev, outDev,
                                  rows.cint, cols.cint)
   result = fromDevData[T](newSeq[int](), outDev, src.requiresGrad)
@@ -1919,10 +1909,10 @@ proc gradPtr*[T](t: Tensor[T]): ptr UncheckedArray[T] =
     syncGrad(t)
   cast[ptr UncheckedArray[T]](addr t.grad[0])
 
-proc dataPtrCuda*[T](t: Tensor[T]): ptr float32 =
+proc dataPtrCuda*[T](t: Tensor[T]): ptr T =
   ## Ponteiro cru pros dados na GPU (tensor contíguo). P/ otimizadores.
   devPtr(t)
 
-proc gradDevPtr*[T](t: Tensor[T]): ptr float32 =
+proc gradDevPtr*[T](t: Tensor[T]): ptr T =
   ## Ponteiro cru pro gradiente na GPU (aloca zerado se preciso).
   ensureGradDev(t)

@@ -21,7 +21,7 @@ type
     weightDecay*: float64
     adamw*: bool  ## true: decay desacoplado (AdamW); false: L2 no grad
     m, v: seq[seq[T]]
-    mDev, vDev: seq[ptr float32]  ## estado na GPU (nil até o 1º step)
+    mDev, vDev: seq[ptr T]  ## estado na GPU (nil até o 1º step)
     t: int
 
 proc initSGD*[T](params: openArray[Tensor[T]], lr: float64,
@@ -73,22 +73,19 @@ proc step*[T](opt: var Adam[T]) =
   for pi, p in opt.params:
     doAssert p.isContiguous
     if p.device == devCuda:
-      when T is float32:
-        if opt.mDev[pi] == nil:
-          opt.mDev[pi] = cudabackend.devAlloc(p.numel)
-          cudabackend.devZero(opt.mDev[pi], p.numel)
-          opt.vDev[pi] = cudabackend.devAlloc(p.numel)
-          cudabackend.devZero(opt.vDev[pi], p.numel)
-        cudabackend.tnCudaAdam(
-          cast[ptr float32](p.dataPtrCuda), p.gradDevPtr,
-          opt.mDev[pi], opt.vDev[pi], p.numel.cint,
-          float32(opt.lr), float32(opt.beta1), float32(opt.beta2),
-          float32(opt.eps), float32(opt.weightDecay),
-          float32(biasCorr1), float32(biasCorr2),
-          opt.adamw.cint)
-        continue
-      else:
-        doAssert false, "Adam CUDA é só float32"
+      if opt.mDev[pi] == nil:
+        opt.mDev[pi] = cudabackend.devAlloc[T](p.numel)
+        cudabackend.devZero(opt.mDev[pi], p.numel)
+        opt.vDev[pi] = cudabackend.devAlloc[T](p.numel)
+        cudabackend.devZero(opt.vDev[pi], p.numel)
+      cudabackend.tnCudaAdam(
+        p.dataPtrCuda, p.gradDevPtr,
+        opt.mDev[pi], opt.vDev[pi], p.numel.cint,
+        T(opt.lr), T(opt.beta1), T(opt.beta2),
+        T(opt.eps), T(opt.weightDecay),
+        T(biasCorr1), T(biasCorr2),
+        opt.adamw.cint)
+      continue
     let data = p.dataPtr
     let grad = p.gradPtr
     let m = cast[ptr UncheckedArray[T]](addr opt.m[pi][0])

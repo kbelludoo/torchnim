@@ -1,4 +1,4 @@
-// Kernels CUDA do torchnim (float32). Launchers extern "C" chamados
+// Kernels CUDA do torchnim (float32 e float64). Launchers extern "C" chamados
 // pelo Nim via dynlib (ver cuda.nim). op/mode = mesma numeração dos
 // kernels CPU em tensor.nim:
 //   binary op: 0 add, 1 sub, 2 mul, 3 div
@@ -9,6 +9,7 @@
 //             11 pow escalar (x^s, p/ LayerNorm)
 // Backward sempre acumula (+=) no gradiente de destino.
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 #include <cooperative_groups.h>
 #include <math.h>
 #include <stdlib.h>
@@ -16,12 +17,14 @@
 
 namespace {
 
-__device__ __forceinline__ float binop(int op, float x, float y) {
+template <typename T>
+__device__ __forceinline__ T binop(int op, T x, T y) {
   return op == 0 ? x + y : op == 1 ? x - y : op == 2 ? x * y : x / y;
 }
 
-__global__ void binaryKernel(int op, int mode, const float* a,
-                             const float* b, float* o, int n, int mod) {
+template <typename T>
+__global__ void binaryKernel(int op, int mode, const T* a,
+                             const T* b, T* o, int n, int mod) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
   int ai = mode == 2 ? i % mod : mode == 4 ? i / mod : i;
@@ -29,104 +32,111 @@ __global__ void binaryKernel(int op, int mode, const float* a,
   o[i] = binop(op, a[ai], b[bi]);
 }
 
-__global__ void binaryBwdKernel(int op, int mode, const float* a,
-                                const float* b, const float* g,
-                                float* ga, float* gb, int n, int mod,
+template <typename T>
+__global__ void binaryBwdKernel(int op, int mode, const T* a,
+                                const T* b, const T* g,
+                                T* ga, T* gb, int n, int mod,
                                 int needA, int needB) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
   int ai = mode == 2 ? i % mod : mode == 4 ? i / mod : i;
   int bi = mode == 1 ? i % mod : mode == 3 ? i / mod : i;
-  float x = a[ai], y = b[bi], gv = g[i];
+  T x = a[ai], y = b[bi], gv = g[i];
   // atomicAdd: no broadcast várias saídas acumulam no mesmo gradiente
   if (needA) {
-    float d = (op == 0 || op == 1) ? 1.0f : op == 2 ? y : 1.0f / y;
+    T d = (op == 0 || op == 1) ? T(1.0) : op == 2 ? y : T(1.0) / y;
     atomicAdd(&ga[ai], gv * d);
   }
   if (needB) {
-    float d = op == 0 ? 1.0f : op == 1 ? -1.0f : op == 2 ? x
+    T d = op == 0 ? T(1.0) : op == 1 ? -T(1.0) : op == 2 ? x
                                                         : -x / (y * y);
     atomicAdd(&gb[bi], gv * d);
   }
 }
 
-__device__ __forceinline__ float unaryF(int op, float x, float s) {
+template <typename T>
+__device__ __forceinline__ T unaryF(int op, T x, T s) {
   switch (op) {
-    case 0: return x > 0 ? x : 0.0f;
-    case 1: return 0.5f * x * (1.0f + tanhf(0.7978845608028654f *
-                        (x + 0.044715f * x * x * x)));
-    case 2: return tanhf(x);
-    case 3: return 1.0f / (1.0f + expf(-x));
-    case 4: return expf(x);
-    case 5: return logf(x);
-    case 6: return sqrtf(x);
-    case 7: return fabsf(x);
+    case 0: return x > 0 ? x : T(0.0);
+    case 1: return T(0.5) * x * (T(1.0) + tanh((T)T(0.7978845608028654) *
+                        (x + T(0.044715) * x * x * x)));
+    case 2: return tanh((T)x);
+    case 3: return T(1.0) / (T(1.0) + exp((T)-x));
+    case 4: return exp((T)x);
+    case 5: return log((T)x);
+    case 6: return sqrt((T)x);
+    case 7: return fabs((T)x);
     case 8: return -x;
     case 9: return x + s;
-    case 11: return powf(x, s);
+    case 11: return pow((T)x, s);
     default: return x * s;
   }
 }
 
-__device__ __forceinline__ float unaryDf(int op, float x, float s) {
+template <typename T>
+__device__ __forceinline__ T unaryDf(int op, T x, T s) {
   switch (op) {
-    case 0: return x > 0 ? 1.0f : 0.0f;
+    case 0: return x > 0 ? T(1.0) : T(0.0);
     case 1: {
-      float u = 0.7978845608028654f * (x + 0.044715f * x * x * x);
-      float th = tanhf(u);
-      float du = 0.7978845608028654f * (1.0f + 3.0f * 0.044715f * x * x);
-      return 0.5f * (1.0f + th) + 0.5f * x * (1.0f - th * th) * du;
+      T u = T(0.7978845608028654) * (x + T(0.044715) * x * x * x);
+      T th = tanh((T)u);
+      T du = T(0.7978845608028654) * (T(1.0) + T(3.0) * T(0.044715) * x * x);
+      return T(0.5) * (T(1.0) + th) + T(0.5) * x * (T(1.0) - th * th) * du;
     }
-    case 2: { float t = tanhf(x); return 1.0f - t * t; }
-    case 3: { float v = 1.0f / (1.0f + expf(-x)); return v * (1.0f - v); }
-    case 4: return expf(x);
-    case 5: return 1.0f / x;
-    case 6: return 0.5f / sqrtf(x);
-    case 7: return x > 0 ? 1.0f : x < 0 ? -1.0f : 0.0f;
-    case 8: return -1.0f;
-    case 9: return 1.0f;
-    case 11: return s * powf(x, s - 1.0f);
+    case 2: { T t = tanh((T)x); return T(1.0) - t * t; }
+    case 3: { T v = T(1.0) / (T(1.0) + exp((T)-x)); return v * (T(1.0) - v); }
+    case 4: return exp((T)x);
+    case 5: return T(1.0) / x;
+    case 6: return T(0.5) / sqrt((T)x);
+    case 7: return x > 0 ? T(1.0) : x < 0 ? -T(1.0) : T(0.0);
+    case 8: return -T(1.0);
+    case 9: return T(1.0);
+    case 11: return s * pow((T)x, s - T(1.0));
     default: return s;
   }
 }
 
-__global__ void unaryKernel(int op, const float* a, float* o, int n,
-                            float s) {
+template <typename T>
+__global__ void unaryKernel(int op, const T* a, T* o, int n,
+                            T s) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) o[i] = unaryF(op, a[i], s);
 }
 
-__global__ void unaryBwdKernel(int op, const float* a, const float* g,
-                               float* ga, int n, float s) {
+template <typename T>
+__global__ void unaryBwdKernel(int op, const T* a, const T* g,
+                               T* ga, int n, T s) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) ga[i] += g[i] * unaryDf(op, a[i], s);
 }
 
-__global__ void softmaxKernel(const float* a, float* o, int rows,
+template <typename T>
+__global__ void softmaxKernel(const T* a, T* o, int rows,
                               int last) {
   int r = blockIdx.x * blockDim.x + threadIdx.x;
   if (r >= rows) return;
-  const float* arow = a + r * last;
-  float* orow = o + r * last;
-  float mx = arow[0];
-  for (int j = 1; j < last; j++) mx = fmaxf(mx, arow[j]);
-  float total = 0.0f;
+  const T* arow = a + r * last;
+  T* orow = o + r * last;
+  T mx = arow[0];
+  for (int j = 1; j < last; j++) mx = fmax((T)mx, arow[j]);
+  T total = T(0.0);
   for (int j = 0; j < last; j++) {
-    orow[j] = expf(arow[j] - mx);
+    orow[j] = exp((T)arow[j] - mx);
     total += orow[j];
   }
-  float inv = 1.0f / total;
+  T inv = T(1.0) / total;
   for (int j = 0; j < last; j++) orow[j] *= inv;
 }
 
-__global__ void softmaxBwdKernel(const float* o, const float* g,
-                                 float* ga, int rows, int last) {
+template <typename T>
+__global__ void softmaxBwdKernel(const T* o, const T* g,
+                                 T* ga, int rows, int last) {
   int r = blockIdx.x * blockDim.x + threadIdx.x;
   if (r >= rows) return;
-  const float* orow = o + r * last;
-  const float* grow = g + r * last;
-  float* garow = ga + r * last;
-  float dot = 0.0f;
+  const T* orow = o + r * last;
+  const T* grow = g + r * last;
+  T* garow = ga + r * last;
+  T dot = T(0.0);
   for (int j = 0; j < last; j++) dot += grow[j] * orow[j];
   for (int j = 0; j < last; j++) garow[j] += orow[j] * (grow[j] - dot);
 }
@@ -137,18 +147,19 @@ __global__ void softmaxBwdKernel(const float* o, const float* g,
 //   Ta:  GB[k,n] += A[m,k]^T @ G[m,n]   (A lido transposto)
 constexpr int TILE = 16;
 
-__global__ void matmulKernel(const float* A, const float* B, float* C,
+template <typename T>
+__global__ void matmulKernel(const T* A, const T* B, T* C,
                              int M, int K, int N, int transA, int transB,
                              int accumulate, int aBatchStride = 0,
                              int bBatchStride = 0, int cBatchStride = 0) {
   A += blockIdx.z * aBatchStride;
   B += blockIdx.z * bBatchStride;
   C += blockIdx.z * cBatchStride;
-  __shared__ float As[TILE][TILE + 1];
-  __shared__ float Bs[TILE][TILE + 1];
+  __shared__ T As[TILE][TILE + 1];
+  __shared__ T Bs[TILE][TILE + 1];
   int row = blockIdx.y * TILE + threadIdx.y;
   int col = blockIdx.x * TILE + threadIdx.x;
-  float acc = 0.0f;
+  T acc = T(0.0);
   for (int t = 0; t < (K + TILE - 1) / TILE; t++) {
     int aCol = t * TILE + threadIdx.x;
     int bRow = t * TILE + threadIdx.y;
@@ -156,12 +167,12 @@ __global__ void matmulKernel(const float* A, const float* B, float* C,
     As[threadIdx.y][threadIdx.x] =
         (row < M && aCol < K)
             ? (transA ? A[aCol * M + row] : A[row * K + aCol])
-            : 0.0f;
+            : T(0.0);
     // B lógica é [K,N]; se transB, o buffer físico é [N,K]
     Bs[threadIdx.y][threadIdx.x] =
         (bRow < K && col < N)
             ? (transB ? B[col * K + bRow] : B[bRow * N + col])
-            : 0.0f;
+            : T(0.0);
     __syncthreads();
     #pragma unroll
     for (int j = 0; j < TILE; j++) acc += As[threadIdx.y][j] * Bs[j][threadIdx.x];
@@ -173,21 +184,23 @@ __global__ void matmulKernel(const float* A, const float* B, float* C,
   }
 }
 
-__global__ void reduceLastKernel(const float* a, float* o, int rows,
-                                 int last, float scale) {
+template <typename T>
+__global__ void reduceLastKernel(const T* a, T* o, int rows,
+                                 int last, T scale) {
   int r = blockIdx.x * blockDim.x + threadIdx.x;
   if (r >= rows) return;
-  float s = 0.0f;
-  const float* arow = a + r * last;
+  T s = T(0.0);
+  const T* arow = a + r * last;
   for (int j = 0; j < last; j++) s += arow[j];
   o[r] = s * scale;
 }
 
-__global__ void reduceAllKernel(const float* a, float* o, int n,
-                                float scale) {
-  __shared__ float partial[1024];
+template <typename T>
+__global__ void reduceAllKernel(const T* a, T* o, int n,
+                                T scale) {
+  __shared__ T partial[1024];
   int tid = threadIdx.x;
-  float s = 0.0f;
+  T s = T(0.0);
   for (int i = tid; i < n; i += blockDim.x) s += a[i];
   partial[tid] = s;
   __syncthreads();
@@ -198,31 +211,36 @@ __global__ void reduceAllKernel(const float* a, float* o, int n,
   if (tid == 0) o[0] = partial[0] * scale;
 }
 
-__global__ void broadcastGradLastKernel(const float* g, float* ga,
-                                        int rows, int last, float scale) {
+template <typename T>
+__global__ void broadcastGradLastKernel(const T* g, T* ga,
+                                        int rows, int last, T scale) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < rows * last) ga[i] += g[i / last] * scale;
 }
 
-__global__ void broadcastGradAllKernel(const float* g, float* ga, int n,
-                                       float scale) {
+template <typename T>
+__global__ void broadcastGradAllKernel(const T* g, T* ga, int n,
+                                       T scale) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) ga[i] += g[0] * scale;
 }
 
-__global__ void fillKernel(float* o, int n, float v) {
+template <typename T>
+__global__ void fillKernel(T* o, int n, T v) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) o[i] = v;
 }
 
-__global__ void axpyKernel(float a, const float* x, float* y, int n) {
+template <typename T>
+__global__ void axpyKernel(T a, const T* x, T* y, int n) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) y[i] += a * x[i];
 }
 
 // Cópia strided (contiguous de view na GPU): out[flat] =
 // src[offset + soma idx_d * stride_d], até 4 dims.
-__global__ void stridedCopyKernel(const float* src, float* dst, int n,
+template <typename T>
+__global__ void stridedCopyKernel(const T* src, T* dst, int n,
                                   int ndim, int s0, int s1, int s2, int s3,
                                   int st0, int st1, int st2, int st3,
                                   int offset) {
@@ -244,8 +262,9 @@ __global__ void stridedCopyKernel(const float* src, float* dst, int n,
 // grad do pai (ordem lógica do pai). A posição no storage é convertida
 // de volta p/ índice lógico do pai pelos strides do pai (vale p/ pai
 // contíguo ou fatia de contíguo, os casos do transformer).
+template <typename T>
 __global__ void viewScatterBwdKernel(
-    const float* g, float* parentGrad, int n, int vNdim, int vs0, int vs1,
+    const T* g, T* parentGrad, int n, int vNdim, int vs0, int vs1,
     int vs2, int vs3, int vst0, int vst1, int vst2, int vst3, int vOffset,
     int pNdim, int ps0, int ps1, int ps2, int ps3, int pst0, int pst1,
     int pst2, int pst3, int pOffset) {
@@ -274,14 +293,16 @@ __global__ void viewScatterBwdKernel(
   atomicAdd(&parentGrad[logical], g[flat]);
 }
 
-__global__ void embeddingKernel(const float* w, const int* idx, float* o,
+template <typename T>
+__global__ void embeddingKernel(const T* w, const int* idx, T* o,
                                 int n, int cols) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n * cols) o[i] = w[idx[i / cols] * cols + i % cols];
 }
 
-__global__ void embeddingBwdKernel(const float* g, const int* idx,
-                                   float* gradW, int n, int cols) {
+template <typename T>
+__global__ void embeddingBwdKernel(const T* g, const int* idx,
+                                   T* gradW, int n, int cols) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n * cols)
     atomicAdd(&gradW[idx[i / cols] * cols + i % cols], g[i]);
@@ -291,31 +312,34 @@ __global__ void embeddingBwdKernel(const float* g, const int* idx,
 // (softmax - onehot) / rows * gOut, acumulando no grad dos logits.
 // Gather plano (im2col do Conv2d): índice -1 vira zero (padding);
 // backward é scatter-add atômico, índice repetido acumula.
-__global__ void gatherFlatKernel(const float* a, const int* idx,
-                                 float* o, int n) {
+template <typename T>
+__global__ void gatherFlatKernel(const T* a, const int* idx,
+                                 T* o, int n) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) o[i] = idx[i] >= 0 ? a[idx[i]] : 0.0f;
+  if (i < n) o[i] = idx[i] >= 0 ? a[idx[i]] : T(0.0);
 }
 
-__global__ void gatherFlatBwdKernel(const float* g, const int* idx,
-                                    float* ga, int n) {
+template <typename T>
+__global__ void gatherFlatBwdKernel(const T* g, const int* idx,
+                                    T* ga, int n) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n && idx[i] >= 0) atomicAdd(&ga[idx[i]], g[i]);
 }
 
-__global__ void crossEntropyKernel(const float* logits,
-                                   const int* targets, float* out,
+template <typename T>
+__global__ void crossEntropyKernel(const T* logits,
+                                   const int* targets, T* out,
                                    int rows, int cols) {
-  __shared__ float partial[256];
+  __shared__ T partial[256];
   int tid = threadIdx.x;
-  float s = 0.0f;
+  T s = T(0.0);
   for (int r = tid; r < rows; r += blockDim.x) {
-    const float* row = logits + r * cols;
-    float mx = row[0];
-    for (int j = 1; j < cols; j++) mx = fmaxf(mx, row[j]);
-    float total = 0.0f;
-    for (int j = 0; j < cols; j++) total += expf(row[j] - mx);
-    s += (mx + logf(total)) - row[targets[r]];
+    const T* row = logits + r * cols;
+    T mx = row[0];
+    for (int j = 1; j < cols; j++) mx = fmax((T)mx, row[j]);
+    T total = T(0.0);
+    for (int j = 0; j < cols; j++) total += exp((T)row[j] - mx);
+    s += (mx + log((T)total)) - row[targets[r]];
   }
   partial[tid] = s;
   __syncthreads();
@@ -326,42 +350,44 @@ __global__ void crossEntropyKernel(const float* logits,
   if (tid == 0) out[0] = partial[0] / rows;
 }
 
-__global__ void crossEntropyBwdKernel(const float* logits,
+template <typename T>
+__global__ void crossEntropyBwdKernel(const T* logits,
                                       const int* targets,
-                                      const float* gOut, float* grad,
+                                      const T* gOut, T* grad,
                                       int rows, int cols) {
   int r = blockIdx.x * blockDim.x + threadIdx.x;
   if (r >= rows) return;
-  const float* row = logits + r * cols;
-  float* grow = grad + r * cols;
-  float mx = row[0];
-  for (int j = 1; j < cols; j++) mx = fmaxf(mx, row[j]);
-  float total = 0.0f;
-  for (int j = 0; j < cols; j++) total += expf(row[j] - mx);
-  float scale = gOut[0] / rows;
+  const T* row = logits + r * cols;
+  T* grow = grad + r * cols;
+  T mx = row[0];
+  for (int j = 1; j < cols; j++) mx = fmax((T)mx, row[j]);
+  T total = T(0.0);
+  for (int j = 0; j < cols; j++) total += exp((T)row[j] - mx);
+  T scale = gOut[0] / rows;
   for (int j = 0; j < cols; j++) {
-    float p = expf(row[j] - mx) / total;
-    grow[j] += scale * (p - (j == targets[r] ? 1.0f : 0.0f));
+    T p = exp((T)row[j] - mx) / total;
+    grow[j] += scale * (p - (j == targets[r] ? T(1.0) : T(0.0)));
   }
 }
 
-__global__ void adamKernel(float* p, const float* g, float* m, float* v,
-                           int n, float lr, float beta1, float beta2,
-                           float eps, float weightDecay, float bc1,
-                           float bc2, int adamw) {
+template <typename T>
+__global__ void adamKernel(T* p, const T* g, T* m, T* v,
+                           int n, T lr, T beta1, T beta2,
+                           T eps, T weightDecay, T bc1,
+                           T bc2, int adamw) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
-  float pv = p[i];
-  if (adamw && weightDecay != 0.0f) pv -= lr * weightDecay * pv;
-  float gv = g[i];
-  if (!adamw && weightDecay != 0.0f) gv += weightDecay * pv;
-  float mv = beta1 * m[i] + (1.0f - beta1) * gv;
-  float vv = beta2 * v[i] + (1.0f - beta2) * gv * gv;
+  T pv = p[i];
+  if (adamw && weightDecay != T(0.0)) pv -= lr * weightDecay * pv;
+  T gv = g[i];
+  if (!adamw && weightDecay != T(0.0)) gv += weightDecay * pv;
+  T mv = beta1 * m[i] + (T(1.0) - beta1) * gv;
+  T vv = beta2 * v[i] + (T(1.0) - beta2) * gv * gv;
   m[i] = mv;
   v[i] = vv;
-  float mHat = mv / bc1;
-  float vHat = vv / bc2;
-  p[i] = pv - lr * mHat / (sqrtf(vHat) + eps);
+  T mHat = mv / bc1;
+  T vHat = vv / bc2;
+  p[i] = pv - lr * mHat / (sqrt((T)vHat) + eps);
 }
 
 int blocksFor(int n) { return (n + 255) / 256; }
@@ -547,6 +573,185 @@ void tnCudaAdam(float* p, const float* g, float* m, float* v, int n,
                                       weightDecay, bc1, bc2, adamw);
 }
 
+// ---- launchers float64 (mesmos kernels, T=double)
+
+void tnCudaBinaryF64(int op, int mode, const double* a, const double* b,
+                  double* o, int n, int mod) {
+  if (n > 0) binaryKernel<double><<<blocksFor(n), 256>>>(op, mode, a, b, o, n, mod);
+}
+
+void tnCudaBinaryBwdF64(int op, int mode, const double* a, const double* b,
+                     const double* g, double* ga, double* gb, int n, int mod,
+                     int needA, int needB) {
+  if (n > 0)
+    binaryBwdKernel<double><<<blocksFor(n), 256>>>(op, mode, a, b, g, ga, gb, n,
+                                           mod, needA, needB);
+}
+
+void tnCudaUnaryF64(int op, const double* a, double* o, int n, double s) {
+  if (n > 0) unaryKernel<double><<<blocksFor(n), 256>>>(op, a, o, n, s);
+}
+
+void tnCudaUnaryBwdF64(int op, const double* a, const double* g, double* ga,
+                    int n, double s) {
+  if (n > 0) unaryBwdKernel<double><<<blocksFor(n), 256>>>(op, a, g, ga, n, s);
+}
+
+void tnCudaSoftmaxF64(const double* a, double* o, int rows, int last) {
+  if (rows > 0) softmaxKernel<double><<<blocksFor(rows), 256>>>(a, o, rows, last);
+}
+
+void tnCudaSoftmaxBwdF64(const double* o, const double* g, double* ga, int rows,
+                      int last) {
+  if (rows > 0)
+    softmaxBwdKernel<double><<<blocksFor(rows), 256>>>(o, g, ga, rows, last);
+}
+
+void tnCudaMatmulF64(const double* a, const double* b, double* o, int m, int k,
+                  int n) {
+  dim3 threads(TILE, TILE);
+  dim3 blocks((n + TILE - 1) / TILE, (m + TILE - 1) / TILE);
+  matmulKernel<double><<<blocks, threads>>>(a, b, o, m, k, n, 0, 0, 0);
+}
+
+void tnCudaMatmulTbF64(const double* g, const double* b, double* ga, int m,
+                    int k, int n) {
+  // GA[m,k] += G[m,n] @ B[k,n]^T
+  dim3 threads(TILE, TILE);
+  dim3 blocks((k + TILE - 1) / TILE, (m + TILE - 1) / TILE);
+  matmulKernel<double><<<blocks, threads>>>(g, b, ga, m, n, k, 0, 1, 1);
+}
+
+void tnCudaMatmulTaF64(const double* a, const double* g, double* gb, int m,
+                    int k, int n) {
+  // GB[k,n] += A[m,k]^T @ G[m,n]
+  dim3 threads(TILE, TILE);
+  dim3 blocks((n + TILE - 1) / TILE, (k + TILE - 1) / TILE);
+  matmulKernel<double><<<blocks, threads>>>(a, g, gb, k, m, n, 1, 0, 1);
+}
+
+void tnCudaReduceLastF64(const double* a, double* o, int rows, int last,
+                      double scale) {
+  if (rows > 0)
+    reduceLastKernel<double><<<blocksFor(rows), 256>>>(a, o, rows, last, scale);
+}
+
+void tnCudaReduceAllF64(const double* a, double* o, int n, double scale) {
+  if (n > 0) reduceAllKernel<double><<<1, 1024>>>(a, o, n, scale);
+}
+
+void tnCudaBroadcastGradLastF64(const double* g, double* ga, int rows, int last,
+                             double scale) {
+  int n = rows * last;
+  if (n > 0)
+    broadcastGradLastKernel<double><<<blocksFor(n), 256>>>(g, ga, rows, last, scale);
+}
+
+void tnCudaBroadcastGradAllF64(const double* g, double* ga, int n, double scale) {
+  if (n > 0) broadcastGradAllKernel<double><<<blocksFor(n), 256>>>(g, ga, n, scale);
+}
+
+void tnCudaFillF64(double* o, int n, double v) {
+  if (n > 0) fillKernel<double><<<blocksFor(n), 256>>>(o, n, v);
+}
+
+void tnCudaAxpyF64(double a, const double* x, double* y, int n) {
+  if (n > 0) axpyKernel<double><<<blocksFor(n), 256>>>(a, x, y, n);
+}
+
+void tnCudaMatmulBatchF64(const double* a, const double* b, double* o,
+                       int batch, int m, int k, int n, int aStride,
+                       int bStride) {
+  dim3 threads(TILE, TILE);
+  dim3 blocks((n + TILE - 1) / TILE, (m + TILE - 1) / TILE, batch);
+  matmulKernel<double><<<blocks, threads>>>(a, b, o, m, k, n, 0, 0, 0, aStride,
+                                    bStride, m * n);
+}
+
+void tnCudaMatmulBatchTbF64(const double* g, const double* b, double* ga,
+                         int batch, int m, int k, int n, int bStride,
+                         int gaStride) {
+  dim3 threads(TILE, TILE);
+  dim3 blocks((k + TILE - 1) / TILE, (m + TILE - 1) / TILE, batch);
+  matmulKernel<double><<<blocks, threads>>>(g, b, ga, m, n, k, 0, 1, 1, m * n,
+                                    bStride, gaStride);
+}
+
+void tnCudaMatmulBatchTaF64(const double* a, const double* g, double* gb,
+                         int batch, int m, int k, int n, int aStride,
+                         int gbStride) {
+  dim3 threads(TILE, TILE);
+  dim3 blocks((n + TILE - 1) / TILE, (k + TILE - 1) / TILE, batch);
+  matmulKernel<double><<<blocks, threads>>>(a, g, gb, k, m, n, 1, 0, 1, aStride,
+                                    m * n, gbStride);
+}
+
+void tnCudaStridedCopyF64(const double* src, double* dst, int n, int ndim,
+                       int s0, int s1, int s2, int s3, int st0, int st1,
+                       int st2, int st3, int offset) {
+  if (n > 0)
+    stridedCopyKernel<double><<<blocksFor(n), 256>>>(src, dst, n, ndim, s0, s1, s2,
+                                             s3, st0, st1, st2, st3,
+                                             offset);
+}
+
+void tnCudaViewScatterBwdF64(const double* g, double* parentGrad, int n,
+                          int vNdim, int vs0, int vs1, int vs2, int vs3,
+                          int vst0, int vst1, int vst2, int vst3,
+                          int vOffset, int pNdim, int ps0, int ps1,
+                          int ps2, int ps3, int pst0, int pst1, int pst2,
+                          int pst3, int pOffset) {
+  if (n > 0)
+    viewScatterBwdKernel<double><<<blocksFor(n), 256>>>(
+        g, parentGrad, n, vNdim, vs0, vs1, vs2, vs3, vst0, vst1, vst2,
+        vst3, vOffset, pNdim, ps0, ps1, ps2, ps3, pst0, pst1, pst2, pst3,
+        pOffset);
+}
+
+void tnCudaEmbeddingF64(const double* w, const int* idx, double* o, int n,
+                     int cols) {
+  if (n > 0)
+    embeddingKernel<double><<<blocksFor(n * cols), 256>>>(w, idx, o, n, cols);
+}
+
+void tnCudaEmbeddingBwdF64(const double* g, const int* idx, double* gradW,
+                        int n, int cols) {
+  if (n > 0)
+    embeddingBwdKernel<double><<<blocksFor(n * cols), 256>>>(g, idx, gradW, n,
+                                                     cols);
+}
+
+void tnCudaGatherFlatF64(const double* a, const int* idx, double* o,
+                      int n) {
+  if (n > 0) gatherFlatKernel<double><<<blocksFor(n), 256>>>(a, idx, o, n);
+}
+
+void tnCudaGatherFlatBwdF64(const double* g, const int* idx, double* ga,
+                         int n) {
+  if (n > 0) gatherFlatBwdKernel<double><<<blocksFor(n), 256>>>(g, idx, ga, n);
+}
+
+void tnCudaCrossEntropyF64(const double* logits, const int* targets,
+                        double* out, int rows, int cols) {
+  if (rows > 0) crossEntropyKernel<double><<<1, 256>>>(logits, targets, out, rows, cols);
+}
+
+void tnCudaCrossEntropyBwdF64(const double* logits, const int* targets,
+                           const double* gOut, double* grad, int rows,
+                           int cols) {
+  if (rows > 0)
+    crossEntropyBwdKernel<double><<<blocksFor(rows), 256>>>(logits, targets, gOut,
+                                                    grad, rows, cols);
+}
+
+void tnCudaAdamF64(double* p, const double* g, double* m, double* v, int n,
+                double lr, double beta1, double beta2, double eps,
+                double weightDecay, double bc1, double bc2, int adamw) {
+  if (n > 0)
+    adamKernel<double><<<blocksFor(n), 256>>>(p, g, m, v, n, lr, beta1, beta2, eps,
+                                      weightDecay, bc1, bc2, adamw);
+}
+
 }  // extern "C"
 
 // ============================================================ megakernel
@@ -588,7 +793,7 @@ __host__ __device__ __forceinline__ int totalParams(Cfg c) {
 // offsets de ativações de uma camada (em floats)
 __host__ __device__ __forceinline__ int actLayerFloats(Cfg c) {
   int btc = c.B * c.T * c.C;
-  int probs = c.B * c.H * c.T * c.T;
+  int probs = 2 * c.B * c.H * c.T;  // flash: (max, soma) por linha
   // X,LN1,XH1,QKV(3),Q,K,V,Y,MID,LN2,XH2,PRE(4),GELU(4) = 21*BTC
   return 21 * btc + probs + 2 * c.B * c.T;
 }
@@ -600,10 +805,9 @@ __host__ __device__ __forceinline__ int actTotalFloats(Cfg c) {
 }
 __host__ __device__ __forceinline__ int scratchTotalFloats(Cfg c) {
   int btc = c.B * c.T * c.C;
-  int probs = c.B * c.H * c.T * c.T;
-  // DX,TMP,DMLP(4),DPROBS,DQKV(3),DQ,DK,DV,DYH = 13*BTC+PROBS
+  // DX,TMP,DMLP(4),DQKV(3),DQ,DK,DV,DYH = 13*BTC (flash: sem DPROBS)
   // + dlogits [BT,V] + lossAcc [1]
-  return 13 * btc + probs + c.B * c.T * c.V + 1;
+  return 13 * btc + c.B * c.T * c.V + 1;
 }
 
 __device__ __forceinline__ unsigned xorshift32(unsigned x) {
@@ -611,7 +815,8 @@ __device__ __forceinline__ unsigned xorshift32(unsigned x) {
   return x;
 }
 
-// Matmul tiled 64x64 com register blocking 4x4 por thread (256
+// Matmul tiled 64x64 FP16 (tiles half, FMA half2, acumulador
+// float32) com register blocking 4x4 por thread (256
 // threads, tile K=16): 16 acumuladores em registrador, 8 loads de
 // shared por 16 FMA (antes: tile 16x16, 1 acumulador, 2 loads/FMA).
 // Loads globais vetorizadas float4 quando a orientação é contígua
@@ -624,8 +829,8 @@ __device__ void matmul(const float* A, const float* Bm, float* Cm,
                        int M, int K, int N, int transA, int transB,
                        int accumulate, const float* bias, int batch,
                        int aStride, int bStride, int cStride) {
-  __shared__ float As[64][20];
-  __shared__ float Bs[16][68];
+  __shared__ __half As[64][20];
+  __shared__ __half Bs[16][68];
   const int tx = threadIdx.x;
   const int ty = threadIdx.y;
   const int tid256 = ty * 16 + tx;
@@ -663,7 +868,8 @@ __device__ void matmul(const float* A, const float* Bm, float* Cm,
               if (col + j < K) vp[j] = a[row * K + col + j];
           }
         }
-        *(float4*)&As[m][k4] = v;
+        As[m][k4] = __float2half(v.x); As[m][k4+1] = __float2half(v.y);
+        As[m][k4+2] = __float2half(v.z); As[m][k4+3] = __float2half(v.w);
       } else {
         #pragma unroll
         for (int j = 0; j < 4; j++) {
@@ -673,9 +879,9 @@ __device__ void matmul(const float* A, const float* Bm, float* Cm,
           else { m = idx >> 4; k = idx & 15; }
           int row = tm * 64 + m;
           int col = k0 + k;
-          As[m][k] = (row < M && col < K)
+          As[m][k] = __float2half((row < M && col < K)
               ? (transA ? a[col * M + row] : a[row * K + col])
-              : 0.0f;
+              : 0.0f);
         }
       }
       // ---- load B tile [16][64]
@@ -694,7 +900,8 @@ __device__ void matmul(const float* A, const float* Bm, float* Cm,
               if (gn + j < N) vp[j] = b[gk * N + gn + j];
           }
         }
-        *(float4*)&Bs[k][n4] = v;
+        Bs[k][n4] = __float2half(v.x); Bs[k][n4+1] = __float2half(v.y);
+        Bs[k][n4+2] = __float2half(v.z); Bs[k][n4+3] = __float2half(v.w);
       } else {
         #pragma unroll
         for (int j = 0; j < 4; j++) {
@@ -704,24 +911,28 @@ __device__ void matmul(const float* A, const float* Bm, float* Cm,
           else { k = idx >> 6; n = idx & 63; }
           int gk = k0 + k;
           int gn = tn * 64 + n;
-          Bs[k][n] = (gk < K && gn < N)
+          Bs[k][n] = __float2half((gk < K && gn < N)
               ? (transB ? b[gn * K + gk] : b[gk * N + gn])
-              : 0.0f;
+              : 0.0f);
         }
       }
       __syncthreads();
       #pragma unroll
-      for (int k = 0; k < 16; k++) {
-        float ar[4], br[4];
+      for (int k = 0; k < 16; k += 2) {
+        __half2 ar[4], br[4];
         #pragma unroll
-        for (int r = 0; r < 4; r++) ar[r] = As[ty + r * 16][k];
+        for (int r = 0; r < 4; r++)
+          ar[r] = __halves2half2(As[ty + r * 16][k], As[ty + r * 16][k + 1]);
         #pragma unroll
-        for (int cc = 0; cc < 4; cc++) br[cc] = Bs[k][tx + cc * 16];
+        for (int cc = 0; cc < 4; cc++)
+          br[cc] = __halves2half2(Bs[k][tx + cc * 16], Bs[k + 1][tx + cc * 16]);
         #pragma unroll
         for (int r = 0; r < 4; r++)
           #pragma unroll
-          for (int cc = 0; cc < 4; cc++)
-            acc[r][cc] = fmaf(ar[r], br[cc], acc[r][cc]);
+          for (int cc = 0; cc < 4; cc++) {
+            __half2 prod = __hmul2(ar[r], br[cc]);
+            acc[r][cc] += __half2float(prod.x) + __half2float(prod.y);
+          }
       }
       __syncthreads();
     }
@@ -863,7 +1074,7 @@ __global__ void __launch_bounds__(256) megaTrainKernel(const int* corpus, int co
   const int BT = B * T;
   const int MLP = 4 * C;
   const int BTC = BT * C;
-  const int PROBS = B * H * T * T;
+  const int PROBS = 2 * B * H * T;  // flash (max,soma)/linha
   const int nParams = totalParams(cfg);
   const float attnScale = rsqrtf((float)HS);
   // offsets de parâmetros
@@ -906,8 +1117,7 @@ __global__ void __launch_bounds__(256) megaTrainKernel(const int* corpus, int co
   const int S_DX = 0;
   const int S_TMP = BTC;
   const int S_DMLP = 2 * BTC;
-  const int S_DPROBS = 6 * BTC;
-  const int S_DQKV = S_DPROBS + PROBS;
+  const int S_DQKV = 6 * BTC;
   const int S_DQ = S_DQKV + 3 * BTC;
   const int S_DK = S_DQ + BTC;
   const int S_DV = S_DK + BTC;
@@ -970,36 +1180,46 @@ __global__ void __launch_bounds__(256) megaTrainKernel(const int* corpus, int co
         act[A_V + i] = act[A_QKV + src + 2 * C];
       }
       grid.sync();
-      matmul(act + A_Q, act + A_K, act + A_PROBS, T, HS, T,
-             0, 1, 0, nullptr, B * H, T * HS, T * HS, T * T);
-      grid.sync();
-      // softmax causal com escala, in-place em PROBS,
-      // warp-por-linha (coalescido; probs é o maior tráfego
-      // elementwise: 64 MiB/camada no config maior)
+      // flash attention: softmax online warp-por-linha, sem
+      // materializar probs [B,H,T,T]; guarda só (max, soma) por
+      // linha p/ o backward recomputar p_j. HS<=128 (4 chunks/lane).
       {
         const int lane = tid & 31;
         const int warp = tid >> 5;
         const int nwarps = nthreads >> 5;
         for (int r = warp; r < B * H * T; r += nwarps) {
           int t = r % T;
-          float* row = act + A_PROBS + r * T;
+          int bh = r / T;
+          const float* q = act + A_Q + (bh * T + t) * HS;
+          float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
           float mx = -1e30f;
-          for (int j = lane; j <= t; j += 32)
-            mx = fmaxf(mx, row[j] * attnScale);
-          mx = warpMax(mx);
           float total = 0.0f;
-          for (int j = lane; j < T; j += 32) {
-            float e = j <= t ? expf(row[j] * attnScale - mx) : 0.0f;
-            row[j] = e;
-            total += e;
+          for (int j = 0; j <= t; j++) {
+            const float* k = act + A_K + (bh * T + j) * HS;
+            float dot = 0.0f;
+            for (int d = lane; d < HS; d += 32) dot += q[d] * k[d];
+            float score = warpSum(dot) * attnScale;
+            float newMx = fmaxf(mx, score);
+            float corr = expf(mx - newMx);
+            float e = expf(score - newMx);
+            total = total * corr + e;
+            const float* v = act + A_V + (bh * T + j) * HS;
+            for (int c = 0; c < 4; c++) {
+              int d = lane + c * 32;
+              acc[c] = acc[c] * corr + (d < HS ? e * v[d] : 0.0f);
+            }
+            mx = newMx;
           }
-          float inv = 1.0f / warpSum(total);
-          for (int j = lane; j < T; j += 32) row[j] *= inv;
+          act[A_PROBS + r * 2] = mx;
+          act[A_PROBS + r * 2 + 1] = total;
+          float inv = 1.0f / total;
+          float* y = scratch + S_DYH + (bh * T + t) * HS;
+          for (int c = 0; c < 4; c++) {
+            int d = lane + c * 32;
+            if (d < HS) y[d] = acc[c] * inv;
+          }
         }
       }
-      grid.sync();
-      matmul(act + A_PROBS, act + A_V, scratch + S_DYH, T, T, HS,
-             0, 0, 0, nullptr, B * H, T * T, T * HS, T * HS);
       grid.sync();
       // merge heads: [B,H,T,HS] -> Y [B,T,C]
       for (int i = tid; i < BT * C; i += nthreads) {
@@ -1136,37 +1356,66 @@ __global__ void __launch_bounds__(256) megaTrainKernel(const int* corpus, int co
             scratch[S_TMP + (b * T + t) * C + h * HS + d];
       }
       grid.sync();
-      matmul(scratch + S_DYH, act + A_V, scratch + S_DPROBS,
-             T, HS, T, 0, 1, 0, nullptr, B * H, T * HS, T * HS, T * T);
+      // flash backward: recomputa p_j de (max,soma) guardados;
+      // dV/dK acumulam atômico entre linhas, dQ é da própria linha.
+      for (int i = tid; i < BT * C; i += nthreads) {
+        scratch[S_DK + i] = 0.0f;
+        scratch[S_DV + i] = 0.0f;
+      }
       grid.sync();
-      matmul(act + A_PROBS, scratch + S_DYH, scratch + S_DV,
-             T, T, HS, 1, 0, 0, nullptr, B * H, T * T, T * HS, T * HS);
-      grid.sync();
-      // softmax backward causal com escala, in-place em
-      // DPROBS, warp-por-linha (coalescido)
       {
         const int lane = tid & 31;
         const int warp = tid >> 5;
         const int nwarps = nthreads >> 5;
         for (int r = warp; r < B * H * T; r += nwarps) {
           int t = r % T;
-          const float* prow = act + A_PROBS + r * T;
-          float* drow = scratch + S_DPROBS + r * T;
+          int bh = r / T;
+          const float* q = act + A_Q + (bh * T + t) * HS;
+          const float* dy = scratch + S_DYH + (bh * T + t) * HS;
+          float mx = act[A_PROBS + r * 2];
+          float invTotal = 1.0f / act[A_PROBS + r * 2 + 1];
+          // dot = soma_j p_j * (dy . v_j)
           float dot = 0.0f;
-          for (int j = lane; j <= t; j += 32)
-            dot += drow[j] * prow[j];
-          dot = warpSum(dot);
-          for (int j = lane; j < T; j += 32)
-            drow[j] = j <= t ? prow[j] * (drow[j] - dot) * attnScale
-                             : 0.0f;
+          for (int j = 0; j <= t; j++) {
+            const float* k = act + A_K + (bh * T + j) * HS;
+            const float* v = act + A_V + (bh * T + j) * HS;
+            float s1 = 0.0f, s2 = 0.0f;
+            for (int d = lane; d < HS; d += 32) {
+              s1 += q[d] * k[d];
+              s2 += dy[d] * v[d];
+            }
+            float p = expf(warpSum(s1) * attnScale - mx) * invTotal;
+            dot += p * warpSum(s2);
+          }
+          float dq[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+          for (int j = 0; j <= t; j++) {
+            const float* k = act + A_K + (bh * T + j) * HS;
+            const float* v = act + A_V + (bh * T + j) * HS;
+            float s1 = 0.0f, s2 = 0.0f;
+            for (int d = lane; d < HS; d += 32) {
+              s1 += q[d] * k[d];
+              s2 += dy[d] * v[d];
+            }
+            float p = expf(warpSum(s1) * attnScale - mx) * invTotal;
+            float ds = p * (warpSum(s2) - dot) * attnScale;
+            float* dk = scratch + S_DK + (bh * T + j) * HS;
+            float* dv = scratch + S_DV + (bh * T + j) * HS;
+            for (int c = 0; c < 4; c++) {
+              int d = lane + c * 32;
+              if (d < HS) {
+                dq[c] += ds * k[d];
+                atomicAdd(&dk[d], ds * q[d]);
+                atomicAdd(&dv[d], p * dy[d]);
+              }
+            }
+          }
+          float* dqOut = scratch + S_DQ + (bh * T + t) * HS;
+          for (int c = 0; c < 4; c++) {
+            int d = lane + c * 32;
+            if (d < HS) dqOut[d] = dq[c];
+          }
         }
       }
-      grid.sync();
-      matmul(scratch + S_DPROBS, act + A_K, scratch + S_DQ,
-             T, T, HS, 0, 0, 0, nullptr, B * H, T * T, T * HS, T * HS);
-      grid.sync();
-      matmul(scratch + S_DPROBS, act + A_Q, scratch + S_DK,
-             T, T, HS, 1, 0, 0, nullptr, B * H, T * T, T * HS, T * HS);
       grid.sync();
       // monta dqkv [B,T,3C] a partir de dq/dk/dv [B,H,T,HS]
       for (int i = tid; i < BT * C; i += nthreads) {

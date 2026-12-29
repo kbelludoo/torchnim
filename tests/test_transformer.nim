@@ -97,3 +97,28 @@ suite "torchnim fase 3: transformer":
       lastLoss = float64(loss.item)
     check lastLoss < firstLoss * 0.2
     check lastLoss < 0.1
+
+  test "GPT BitLinear 1,58-bit aprende padrão (loss <= 2x float)":
+    proc train(bit: bool): float64 =
+      var rng = initRand(67)
+      var corpus: seq[int]
+      for i in 0 ..< 3000: corpus.add i mod 3
+      let model = initGPT[float32](3, 16, 2, 2, 32, rng,
+                                   bitLinear = bit)
+      var opt = initAdam(model.parameters, lr = 3e-3)
+      for step in 1 .. 150:
+        var idx, targets: seq[seq[int]]
+        for _ in 0 ..< 16:
+          let start = rng.rand(corpus.len - 17)
+          idx.add corpus[start ..< start + 16]
+          targets.add corpus[start + 1 ..< start + 17]
+        opt.zeroGrad()
+        let loss = model.loss(idx, targets, rng)
+        loss.backward()
+        opt.step()
+        result = float64(loss.item)
+    let lossFloat = train(false)
+    let lossBit = train(true)
+    echo "  GPT loss float=", lossFloat, " bitlinear=", lossBit
+    check lossBit < 0.5
+    check lossBit <= max(2.0 * lossFloat, 0.1)

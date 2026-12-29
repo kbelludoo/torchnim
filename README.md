@@ -126,7 +126,7 @@ Nim dentro do runtime (rodados numa Tesla T4):
 ## Backend CUDA + BitLinear 1,58-bit + GPT na GPU
 
 `Tensor` ganhou device: `t.cuda()`, `t.cpu()`, `t.device` (`devCpu`/`devCuda`),
-no espírito do PyTorch. Na GPU (só **float32**, tensores contíguos) rodam:
+no espírito do PyTorch. Na GPU (**float32 e float64**, tensores contíguos) rodam:
 elementwise `+ - * /` (mesmo shape e bias/sufixo) e unárias
 (`relu`/`gelu`/`tanh`/`sigmoid`/`exp`/`log`/`sqrt`/`abs`/`neg`/escalar),
 `matmul` 2D (kernel com tiling em shared memory), `softmax` na última dim,
@@ -160,8 +160,27 @@ inferência empacotada em **2 bits/peso** (`packWeights`/`forwardPacked`;
 camada 128×128: 5.120 B vs 66.048 B float32, ~7,8%). Funciona na CPU e na
 GPU (dequant + matmul).
 
-Limitações honestas: float64 (backend CUDA é só float32, erro claro ao
-tentar), `cat`/`max`/`clamp`, pooling,
+**Float64 na GPU** (noite 2): kernels templados `T=float/double`,
+allocator em bytes, Adam f64 — erro vs CPU no teste T4: loss 0,00,
+gradiente máx **8,9e-16**. **ONNX** (`torchnim/onnx`): exportar/importar
+MLP (Linear+Relu/Tanh/Sigmoid, MatMul+Add ou Gemm, opset 13) com
+protobuf escrito à mão em Nim puro, 11 testes de ida-e-volta com erro
+0,0; grafo arbitrário fora do subconjunto falha com erro claro.
+**Megakernel flash**: atenção com softmax online e recompute no
+backward, sem materializar probs `[B,H,T,T]` — guarda só (max, soma)
+por linha; no config maior (B32/H8/T256) isso corta 64 MiB/camada de
+ativações para 0,5 MiB. Matmul do megakernel em FP16 (tiles half, FMA half2, acumulador f32): loss step50 1,1435 vs 1,1361 f32 (0,65%), 0,054 s/step na T4 — sem ganho de velocidade medido, ganho é memória de tile. WMMA tensor-core fica para depois.
+**BitLinear no transformer**: `initGPT(..., bitLinear = true)` roda os
+Linears dos blocos ternários 1,58-bit com STE; no teste de padrão,
+loss 0,0050 vs 0,0031 do float (150 steps).
+**Benchmark vs PyTorch CPU** (Kaggle, Xeon 4 threads, mesmo protocolo):
+matmul 512 fwd torchnim **19,1** vs PyTorch **253,6 GFLOPS** (BLAS
+otimizado ganha de lavada — nosso kernel CPU é ingênuo perto do MKL);
+MLP step 23,1 vs 85,5 GFLOPS; elementwise 8M 1,07 vs 8,08 GB/s.
+Número honesto: em CPU o torchnim não compete com BLAS; o valor é
+Nim puro/embutível e a GPU.
+
+Limitações honestas: `cat`/`max`/`clamp`, pooling,
 `indexSelect` fora da dim 0, broadcast de lote parcial no matmul e SGD com
 momentum ainda são CPU; views GPU de mais de 4 dims caem para cópia via CPU
 em `contiguous`; depois do `backward()`/`freeGraph` os dados dos
@@ -183,7 +202,7 @@ equipe grande — prometer isso seria mentira. O projeto viável e útil é o
 | 2 ✅ | `nn` de verdade: Conv2d, pooling, Embedding, LayerNorm, Dropout, CrossEntropy, Adam/AdamW, DataLoader, salvar/carregar pesos | MNIST: MLP 97,41% teste em 5 epochs; CNN 90,40% em subconjunto |
 | 3 ✅ | Transformer: atenção multi-head, bloco GPT | GPT minúsculo em Dom Casmurro (CPU e GPU), geração de texto |
 | 4 ✅ | Performance: matmul register blocking + OpenMP + AVX2/FMA, elementwise medido sem threads | bench antes/depois na mesma máquina (512 f32: 8,6 → 16,4 GFLOPS); sem PyTorch na máquina, baseline declarada |
-| 5 ✅ | Interop: safetensors ler/escrever (F32/F64), ONNX fica para depois | 6 testes de ida-e-volta, metadata, não contíguo, dtype errado e arquivo inválido |
+| 5 ✅ | Interop: safetensors (F32/F64) + ONNX MLP exportar/importar | safetensors 6 testes; ONNX 11 testes ida-e-volta erro 0,0 |
 | 3.5 ✅ | Backend CUDA v1 + BitLinear 1,58-bit | 6 testes GPU na T4, matmul 347–439 GFLOPS, MLP GPU, ternário 7,8% da memória |
 
 ## Como isso se diferencia do que já existe em Nim

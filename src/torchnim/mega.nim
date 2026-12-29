@@ -20,7 +20,7 @@
 ## configuráveis (beta1 0,9, beta2 0,999, eps 1e-8, como o
 ## caminho atual); dropout fora (o exemplo treina com dropout 0).
 ##
-## Memória: ativações por camada incluem probs de atenção
+## Memória: ativações por camada incluem só (max,soma) da atenção flash
 ## materializado [batch, heads, ctx, ctx] (64 MiB/camada em
 ## batch 32/ctx 256/heads 8). Modelo alvo embd 256, 6 camadas,
 ## 8 heads, ctx 256, batch 32 (~4,83M parâmetros): buffers fixos
@@ -78,7 +78,7 @@ proc megaActFloats*(batch, ctx, embd, layers, heads,
                     vocab: int): int =
   ## Espelho Nim de actTotalFloats em kernels.cu.
   let btc = batch * ctx * embd
-  let probs = batch * heads * ctx * ctx
+  let probs = 2 * batch * heads * ctx  # flash (max,soma)/linha
   let actLayer = 21 * btc + probs + 2 * batch * ctx
   layers * actLayer + 3 * btc + batch * ctx * vocab + batch * ctx
 
@@ -86,8 +86,7 @@ proc megaScratchFloats*(batch, ctx, embd, layers, heads,
                         vocab: int): int =
   ## Espelho Nim de scratchTotalFloats em kernels.cu.
   let btc = batch * ctx * embd
-  let probs = batch * heads * ctx * ctx
-  13 * btc + probs + batch * ctx * vocab + 1
+  13 * btc + batch * ctx * vocab + 1  # flash: sem dprobs
 
 proc megaBufferBytes*(batch, ctx, embd, layers, heads, vocab,
                       corpusLen, steps: int): int64 =
@@ -221,18 +220,17 @@ proc megaTrain*(model: var GPT[float32], corpus: openArray[int],
 
   let corpusDev = cudabackend.devUploadI32(corpus)
   let wDev = cudabackend.devUpload(packMegaParams(model))
-  let gDev = cudabackend.devAlloc(nParams)
-  let mDev = cudabackend.devAlloc(nParams)
-  let vDev = cudabackend.devAlloc(nParams)
+  let gDev = cudabackend.devAlloc[float32](nParams)
+  let mDev = cudabackend.devAlloc[float32](nParams)
+  let vDev = cudabackend.devAlloc[float32](nParams)
   cudabackend.devZero(mDev, nParams)
   cudabackend.devZero(vDev, nParams)
-  let actsDev = cudabackend.devAlloc(actFloats)
-  let scratchDev = cudabackend.devAlloc(scratchFloats)
-  let lossesDev = cudabackend.devAlloc(steps)
-  let idxDev = cast[ptr int32](cudabackend.devAlloc(batch * ctx))
-  let targetsDev = cast[ptr int32](
-    cudabackend.devAlloc(batch * ctx))
-  let startsDev = cast[ptr int32](cudabackend.devAlloc(batch))
+  let actsDev = cudabackend.devAlloc[float32](actFloats)
+  let scratchDev = cudabackend.devAlloc[float32](scratchFloats)
+  let lossesDev = cudabackend.devAlloc[float32](steps)
+  let idxDev = cudabackend.devAlloc[int32](batch * ctx)
+  let targetsDev = cudabackend.devAlloc[int32](batch * ctx)
+  let startsDev = cudabackend.devAlloc[int32](batch)
   defer:
     cudabackend.devFreeI32(corpusDev, corpus.len)
     cudabackend.devFree(wDev, nParams)

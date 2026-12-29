@@ -11,6 +11,7 @@ type
     cProj*: Linear[T]
     nHead*: int
     nEmbd*: int
+    bitLinear*: bool
     mask: Tensor[T]  ## [blockSize, blockSize], -1e9 acima da diagonal
 
   TransformerBlock*[T: float32 | float64] = object
@@ -18,6 +19,7 @@ type
     attn*: CausalSelfAttention[T]
     mlpFc*, mlpProj*: Linear[T]
     dropoutP*: float64
+    bitLinear*: bool  ## Linears do bloco como BitLinear 1,58-bit
 
   GPT*[T: float32 | float64] = object
     vocabSize*, blockSize*, nLayer*, nHead*, nEmbd*: int
@@ -25,9 +27,10 @@ type
     blocks*: seq[TransformerBlock[T]]
     lnF*: LayerNorm[T]
     dropoutP*: float64
+    bitLinear*: bool
 
 proc initAttention[T](nEmbd, nHead, blockSize: int,
-                      rng: var Rand): CausalSelfAttention[T] =
+                      rng: var Rand, bitLinear = false): CausalSelfAttention[T] =
   doAssert nEmbd mod nHead == 0
   var maskData = newSeq[T](blockSize * blockSize)
   for i in 0 ..< blockSize:
@@ -37,7 +40,7 @@ proc initAttention[T](nEmbd, nHead, blockSize: int,
   CausalSelfAttention[T](
     cAttn: initLinear[T](nEmbd, 3 * nEmbd, rng),
     cProj: initLinear[T](nEmbd, nEmbd, rng),
-    nHead: nHead, nEmbd: nEmbd,
+    nHead: nHead, nEmbd: nEmbd, bitLinear: bitLinear,
     mask: tensor(maskData, @[blockSize, blockSize]))
 
 proc forward*[T](attn: CausalSelfAttention[T], x: Tensor[T],
@@ -45,7 +48,8 @@ proc forward*[T](attn: CausalSelfAttention[T], x: Tensor[T],
   ## x: [B, T, C] -> [B, T, C]
   let (b, t, c) = (x.shape[0], x.shape[1], x.shape[2])
   let hs = c div attn.nHead
-  let qkv = attn.cAttn.forward(x)
+  let qkv = if attn.bitLinear: attn.cAttn.forwardBit(x)
+            else: attn.cAttn.forward(x)
   proc splitHeads(part: Tensor[T]): Tensor[T] =
     contiguous(permute(reshape(part, @[b, t, attn.nHead, hs]),
                        @[0, 2, 1, 3]))
@@ -58,27 +62,30 @@ proc forward*[T](attn: CausalSelfAttention[T], x: Tensor[T],
   att = softmax(att, dim = -1)
   let y = matmul(att, v)                       # [B, nh, T, hs]
   let merged = reshape(permute(y, @[0, 2, 1, 3]), @[b, t, c])
-  attn.cProj.forward(merged)
+  if attn.bitLinear: attn.cProj.forwardBit(merged)
+  else: attn.cProj.forward(merged)
 
 proc parameters*[T](attn: CausalSelfAttention[T]): seq[Tensor[T]] =
   attn.cAttn.parameters & attn.cProj.parameters
 
 proc initBlock[T](nEmbd, nHead, blockSize: int, rng: var Rand,
-                  dropoutP: float64): TransformerBlock[T] =
+                  dropoutP: float64, bitLinear = false): TransformerBlock[T] =
   TransformerBlock[T](
     ln1: initLayerNorm[T](nEmbd),
     ln2: initLayerNorm[T](nEmbd),
-    attn: initAttention[T](nEmbd, nHead, blockSize, rng),
+    attn: initAttention[T](nEmbd, nHead, blockSize, rng, bitLinear),
     mlpFc: initLinear[T](nEmbd, 4 * nEmbd, rng),
     mlpProj: initLinear[T](4 * nEmbd, nEmbd, rng),
-    dropoutP: dropoutP)
+    dropoutP: dropoutP, bitLinear: bitLinear)
 
 proc forward*[T](blk: TransformerBlock[T], x: Tensor[T],
                  rng: var Rand, training: bool): Tensor[T] =
   var h = x + dropout(blk.attn.forward(blk.ln1.forward(x), rng, training),
                       blk.dropoutP, rng, training)
-  h = h + dropout(blk.mlpProj.forward(gelu(blk.mlpFc.forward(
-                    blk.ln2.forward(h)))),
+  let mlpIn = gelu(if blk.bitLinear: blk.mlpFc.forwardBit(blk.ln2.forward(h))
+                   else: blk.mlpFc.forward(blk.ln2.forward(h)))
+  h = h + dropout(if blk.bitLinear: blk.mlpProj.forwardBit(mlpIn)
+                  else: blk.mlpProj.forward(mlpIn),
                   blk.dropoutP, rng, training)
   h
 
@@ -92,17 +99,20 @@ proc scaleDown[T](t: Tensor[T], factor: float64) =
 
 proc initGPT*[T: float32 | float64](vocabSize, blockSize, nLayer, nHead,
                                     nEmbd: int, rng: var Rand,
-                                    dropoutP = 0.0): GPT[T] =
+                                    dropoutP = 0.0,
+                                    bitLinear = false): GPT[T] =
   result = GPT[T](vocabSize: vocabSize, blockSize: blockSize,
                   nLayer: nLayer, nHead: nHead, nEmbd: nEmbd,
                   tokEmb: initEmbedding[T](vocabSize, nEmbd, rng),
                   posEmb: initEmbedding[T](blockSize, nEmbd, rng),
-                  lnF: initLayerNorm[T](nEmbd), dropoutP: dropoutP)
+                  lnF: initLayerNorm[T](nEmbd), dropoutP: dropoutP,
+                  bitLinear: bitLinear)
   # init estilo GPT-2: embeddings pequenos (0.02)
   scaleDown(result.tokEmb.weight, 0.02)
   scaleDown(result.posEmb.weight, 0.02)
   for _ in 0 ..< nLayer:
-    result.blocks.add initBlock[T](nEmbd, nHead, blockSize, rng, dropoutP)
+    result.blocks.add initBlock[T](nEmbd, nHead, blockSize, rng, dropoutP,
+                                   bitLinear)
 
 proc forward*[T](model: GPT[T], idx: seq[seq[int]],
                  rng: var Rand, training = false): Tensor[T] =

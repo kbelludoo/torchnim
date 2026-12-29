@@ -10,7 +10,7 @@
 ##     src/torchnim/kernels.cu -o libtorchnim_cuda.so
 ##   LD_LIBRARY_PATH=. ./seu_programa
 ##
-## Só float32 nas ops despachadas para GPU. Alocações passam por um
+## Float32 e float64 nas ops despachadas para GPU. Alocações passam por um
 ## cache com free-list por bucket potência de 2 (reuso só do bucket
 ## exato): `devFree` devolve o bloco ao cache em vez de `cudaFree`,
 ## então treino longo reusa a memória dos intermediários liberados
@@ -108,36 +108,36 @@ proc cudaAvailable*(): bool =
 # ativação reusa ativação, e o total de cudaMalloc estabiliza.
 
 var
-  freeList: seq[tuple[p: ptr float32, cap: int]]
+  freeList: seq[tuple[p: pointer, cap: int]]  ## cap em BYTES
   liveCaps: Table[uint, int]  ## ptr -> cap real, p/ blocos fora do cache
   liveBytesTotal: int
   mallocBlocksTotal: int      ## cudaMalloc de verdade, acumulado
   mallocBytesTotal: int
 
-proc bucketCap(n: int): int =
-  result = 256
-  while result < n:
+proc bucketCap(nBytes: int): int =
+  result = 1024
+  while result < nBytes:
     result *= 2
 
-proc devAlloc*(n: int): ptr float32 =
+proc devAlloc*[T](n: int): ptr T =
   requireCudart()
-  let cap = bucketCap(max(n, 1))
+  let cap = bucketCap(max(n, 1) * sizeof(T))
   for i, blk in freeList:
     if blk.cap == cap:
-      result = blk.p
+      result = cast[ptr T](blk.p)
       freeList.delete(i)
       liveCaps[cast[uint](result)] = cap
-      liveBytesTotal += cap * 4
+      liveBytesTotal += cap
       return result
   var p: pointer
-  checkCuda pMalloc(addr p, csize_t(cap * 4)), "cudaMalloc"
+  checkCuda pMalloc(addr p, csize_t(cap)), "cudaMalloc"
   inc mallocBlocksTotal
-  mallocBytesTotal += cap * 4
-  result = cast[ptr float32](p)
+  mallocBytesTotal += cap
+  result = cast[ptr T](p)
   liveCaps[cast[uint](result)] = cap
-  liveBytesTotal += cap * 4
+  liveBytesTotal += cap
 
-proc devFree*(p: ptr float32, n: int) =
+proc devFree*[T](p: ptr T, n: int) =
   ## Devolve o bloco ao cache (não ao driver), com a capacidade real
   ## registrada na alocação (`n` é só conferência do chamador).
   ## Ponteiro desconhecido (double-free) é ignorado p/ não entregar
@@ -149,8 +149,8 @@ proc devFree*(p: ptr float32, n: int) =
     return
   let cap = liveCaps[key]
   liveCaps.del(key)
-  liveBytesTotal -= cap * 4
-  freeList.add (p, cap)
+  liveBytesTotal -= cap
+  freeList.add (cast[pointer](p), cap)
 
 proc devCacheStats*(): tuple[blocks, bytes, liveBlocks, liveBytes,
                               mallocBlocks, mallocBytes: int] =
@@ -162,7 +162,7 @@ proc devCacheStats*(): tuple[blocks, bytes, liveBlocks, liveBytes,
   ## treino com shapes fixos tem que ficar plano.
   result.blocks = freeList.len
   for blk in freeList:
-    result.bytes += blk.cap * 4
+    result.bytes += blk.cap
   result.liveBlocks = liveCaps.len
   result.liveBytes = liveBytesTotal
   result.mallocBlocks = mallocBlocksTotal
@@ -180,52 +180,52 @@ proc devMemInfo*(): tuple[freeBytes: int, totalBytes: int] =
   checkCuda pMemInfo(addr freeB, addr totalB), "cudaMemGetInfo"
   (int(freeB), int(totalB))
 
-proc devUpload*(data: openArray[float32]): ptr float32 =
-  result = devAlloc(data.len)
+proc devUpload*[T](data: openArray[T]): ptr T =
+  result = devAlloc[T](data.len)
   if data.len > 0:
     checkCuda pMemcpy(result, unsafeAddr data[0],
-                      csize_t(data.len * 4), HostToDevice),
+                      csize_t(data.len * sizeof(T)), HostToDevice),
               "cudaMemcpy H2D"
 
-proc devDownload*(p: ptr float32, n: int): seq[float32] =
+proc devDownload*[T](p: ptr T, n: int): seq[T] =
   requireCudart()
-  result = newSeq[float32](n)
+  result = newSeq[T](n)
   if n > 0:
-    checkCuda pMemcpy(addr result[0], p, csize_t(n * 4), DeviceToHost),
+    checkCuda pMemcpy(addr result[0], p, csize_t(n * sizeof(T)), DeviceToHost),
               "cudaMemcpy D2H"
 
-proc devCopy*(dst, src: ptr float32, n: int) =
+proc devCopy*[T](dst, src: ptr T, n: int) =
   requireCudart()
   if n > 0:
-    checkCuda pMemcpy(dst, src, csize_t(n * 4), DeviceToDevice),
+    checkCuda pMemcpy(dst, src, csize_t(n * sizeof(T)), DeviceToDevice),
               "cudaMemcpy D2D"
 
-proc devZero*(p: ptr float32, n: int) =
+proc devZero*[T](p: ptr T, n: int) =
   requireCudart()
   if n > 0:
-    checkCuda pMemset(p, 0, csize_t(n * 4)), "cudaMemset"
+    checkCuda pMemset(p, 0, csize_t(n * sizeof(T))), "cudaMemset"
 
 proc devSync*() =
   requireCudart()
   checkCuda pSync(), "cudaDeviceSynchronize"
 
-proc devOffset*(p: ptr float32, i: int): ptr float32 =
-  cast[ptr float32](cast[uint](p) + uint(i * 4))
+proc devOffset*[T](p: ptr T, i: int): ptr T =
+  cast[ptr T](cast[uint](p) + uint(i * sizeof(T)))
 
-proc devUploadAt*(p: ptr float32, offset: int, v: float32) =
+proc devUploadAt*[T](p: ptr T, offset: int, v: T) =
   requireCudart()
   var tmp = v
-  checkCuda pMemcpy(devOffset(p, offset), addr tmp, csize_t(4),
+  checkCuda pMemcpy(devOffset(p, offset), addr tmp, csize_t(sizeof(T)),
                     HostToDevice), "cudaMemcpy H2D (1 elem)"
 
-proc devDownloadAt*(p: ptr float32, offset: int): float32 =
+proc devDownloadAt*[T](p: ptr T, offset: int): T =
   requireCudart()
-  checkCuda pMemcpy(addr result, devOffset(p, offset), csize_t(4),
+  checkCuda pMemcpy(addr result, devOffset(p, offset), csize_t(sizeof(T)),
                     DeviceToHost), "cudaMemcpy D2H (1 elem)"
 
 proc devUploadI32*(data: openArray[int]): ptr int32 =
   ## Índices (embedding/targets) sobem como int32, reusando o cache.
-  result = cast[ptr int32](devAlloc(data.len))
+  result = devAlloc[int32](data.len)
   if data.len > 0:
     var tmp = newSeq[int32](data.len)
     for i, v in data: tmp[i] = int32(v)
@@ -233,51 +233,51 @@ proc devUploadI32*(data: openArray[int]): ptr int32 =
                       HostToDevice), "cudaMemcpy H2D (int32)"
 
 proc devFreeI32*(p: ptr int32, n: int) =
-  devFree(cast[ptr float32](p), n)
+  devFree(p, n)
 
 # ---------------------------------------------------------- launchers
 # op/mode seguem a mesma numeração dos kernels CPU em tensor.nim.
 # Carregados de libtorchnim_cuda.so na primeira chamada.
 
 type
-  BinaryFn = proc (op, mode: cint, a, b, o: ptr float32,
+  BinaryFn[T] = proc (op, mode: cint, a, b, o: ptr T,
                    n, modv: cint) {.cdecl.}
-  BinaryBwdFn = proc (op, mode: cint, a, b, g, ga, gb: ptr float32,
+  BinaryBwdFn[T] = proc (op, mode: cint, a, b, g, ga, gb: ptr T,
                       n, modv, needA, needB: cint) {.cdecl.}
-  UnaryFn = proc (op: cint, a, o: ptr float32, n: cint,
-                  scalar: float32) {.cdecl.}
-  UnaryBwdFn = proc (op: cint, a, g, ga: ptr float32, n: cint,
-                     scalar: float32) {.cdecl.}
-  SoftmaxFn = proc (a, o: ptr float32, rows, last: cint) {.cdecl.}
-  SoftmaxBwdFn = proc (o, g, ga: ptr float32, rows, last: cint) {.cdecl.}
-  MatmulFn = proc (a, b, o: ptr float32, m, k, n: cint) {.cdecl.}
-  ReduceLastFn = proc (a, o: ptr float32, rows, last: cint,
-                       scale: float32) {.cdecl.}
-  ReduceAllFn = proc (a, o: ptr float32, n: cint, scale: float32) {.cdecl.}
-  FillFn = proc (o: ptr float32, n: cint, v: float32) {.cdecl.}
-  AxpyFn = proc (a: float32, x, y: ptr float32, n: cint) {.cdecl.}
-  MatmulBatchFn = proc (a, b, o: ptr float32, batch, m, k, n: cint,
+  UnaryFn[T] = proc (op: cint, a, o: ptr T, n: cint,
+                  scalar: T) {.cdecl.}
+  UnaryBwdFn[T] = proc (op: cint, a, g, ga: ptr T, n: cint,
+                     scalar: T) {.cdecl.}
+  SoftmaxFn[T] = proc (a, o: ptr T, rows, last: cint) {.cdecl.}
+  SoftmaxBwdFn[T] = proc (o, g, ga: ptr T, rows, last: cint) {.cdecl.}
+  MatmulFn[T] = proc (a, b, o: ptr T, m, k, n: cint) {.cdecl.}
+  ReduceLastFn[T] = proc (a, o: ptr T, rows, last: cint,
+                       scale: T) {.cdecl.}
+  ReduceAllFn[T] = proc (a, o: ptr T, n: cint, scale: T) {.cdecl.}
+  FillFn[T] = proc (o: ptr T, n: cint, v: T) {.cdecl.}
+  AxpyFn[T] = proc (a: T, x, y: ptr T, n: cint) {.cdecl.}
+  MatmulBatchFn[T] = proc (a, b, o: ptr T, batch, m, k, n: cint,
                         aStride, bStride: cint) {.cdecl.}
-  StridedCopyFn = proc (src, dst: ptr float32, n, ndim: cint,
+  StridedCopyFn[T] = proc (src, dst: ptr T, n, ndim: cint,
                         s0, s1, s2, s3: cint, st0, st1, st2, st3: cint,
                         offset: cint) {.cdecl.}
-  ViewScatterFn = proc (g, parentGrad: ptr float32, n: cint,
+  ViewScatterFn[T] = proc (g, parentGrad: ptr T, n: cint,
                         vNdim: cint, vs0, vs1, vs2, vs3: cint,
                         vst0, vst1, vst2, vst3: cint, vOffset: cint,
                         pNdim: cint, ps0, ps1, ps2, ps3: cint,
                         pst0, pst1, pst2, pst3: cint,
                         pOffset: cint) {.cdecl.}
-  EmbeddingFn = proc (w: ptr float32, idx: ptr int32, o: ptr float32,
+  EmbeddingFn[T] = proc (w: ptr T, idx: ptr int32, o: ptr T,
                       n, cols: cint) {.cdecl.}
-  GatherFlatFn = proc (a: ptr float32, idx: ptr int32, o: ptr float32,
+  GatherFlatFn[T] = proc (a: ptr T, idx: ptr int32, o: ptr T,
                        n: cint) {.cdecl.}
-  CrossEntropyFn = proc (logits: ptr float32, targets: ptr int32,
-                         outp: ptr float32, rows, cols: cint) {.cdecl.}
-  CrossEntropyBwdFn = proc (logits: ptr float32, targets: ptr int32,
-                            gOut, grad: ptr float32,
+  CrossEntropyFn[T] = proc (logits: ptr T, targets: ptr int32,
+                         outp: ptr T, rows, cols: cint) {.cdecl.}
+  CrossEntropyBwdFn[T] = proc (logits: ptr T, targets: ptr int32,
+                            gOut, grad: ptr T,
                             rows, cols: cint) {.cdecl.}
-  AdamFn = proc (p, g, m, v: ptr float32, n: cint, lr, beta1, beta2,
-                 eps, weightDecay, bc1, bc2: float32,
+  AdamFn[T] = proc (p, g, m, v: ptr T, n: cint, lr, beta1, beta2,
+                 eps, weightDecay, bc1, bc2: T,
                  adamw: cint) {.cdecl.}
   MegaTrainFn = proc (corpus: ptr int32, corpusLen, vocab, batch, ctx,
                       embd, layers, heads, steps: cint,
@@ -291,33 +291,60 @@ type
 
 var
   kernelLib: LibHandle
-  pBinary: BinaryFn
-  pBinaryBwd: BinaryBwdFn
-  pUnary: UnaryFn
-  pUnaryBwd: UnaryBwdFn
-  pSoftmax: SoftmaxFn
-  pSoftmaxBwd: SoftmaxBwdFn
-  pMatmul: MatmulFn
-  pMatmulTb: MatmulFn
-  pMatmulTa: MatmulFn
-  pReduceLast: ReduceLastFn
-  pReduceAll: ReduceAllFn
-  pBcastLast: ReduceLastFn
-  pBcastAll: ReduceAllFn
-  pFill: FillFn
-  pAxpy: AxpyFn
-  pMatmulBatch: MatmulBatchFn
-  pMatmulBatchTb: MatmulBatchFn
-  pMatmulBatchTa: MatmulBatchFn
-  pStridedCopy: StridedCopyFn
-  pViewScatter: ViewScatterFn
-  pEmbedding: EmbeddingFn
-  pEmbeddingBwd: EmbeddingFn
-  pGatherFlat: GatherFlatFn
-  pGatherFlatBwd: GatherFlatFn
-  pCrossEntropy: CrossEntropyFn
-  pCrossEntropyBwd: CrossEntropyBwdFn
-  pAdam: AdamFn
+  pBinary32: BinaryFn[float32]
+  pBinary64: BinaryFn[float64]
+  pBinaryBwd32: BinaryBwdFn[float32]
+  pBinaryBwd64: BinaryBwdFn[float64]
+  pUnary32: UnaryFn[float32]
+  pUnary64: UnaryFn[float64]
+  pUnaryBwd32: UnaryBwdFn[float32]
+  pUnaryBwd64: UnaryBwdFn[float64]
+  pSoftmax32: SoftmaxFn[float32]
+  pSoftmax64: SoftmaxFn[float64]
+  pSoftmaxBwd32: SoftmaxBwdFn[float32]
+  pSoftmaxBwd64: SoftmaxBwdFn[float64]
+  pMatmul32: MatmulFn[float32]
+  pMatmul64: MatmulFn[float64]
+  pMatmulTb32: MatmulFn[float32]
+  pMatmulTb64: MatmulFn[float64]
+  pMatmulTa32: MatmulFn[float32]
+  pMatmulTa64: MatmulFn[float64]
+  pReduceLast32: ReduceLastFn[float32]
+  pReduceLast64: ReduceLastFn[float64]
+  pReduceAll32: ReduceAllFn[float32]
+  pReduceAll64: ReduceAllFn[float64]
+  pBcastLast32: ReduceLastFn[float32]
+  pBcastLast64: ReduceLastFn[float64]
+  pBcastAll32: ReduceAllFn[float32]
+  pBcastAll64: ReduceAllFn[float64]
+  pFill32: FillFn[float32]
+  pFill64: FillFn[float64]
+  pAxpy32: AxpyFn[float32]
+  pAxpy64: AxpyFn[float64]
+  pMatmulBatch32: MatmulBatchFn[float32]
+  pMatmulBatch64: MatmulBatchFn[float64]
+  pMatmulBatchTb32: MatmulBatchFn[float32]
+  pMatmulBatchTb64: MatmulBatchFn[float64]
+  pMatmulBatchTa32: MatmulBatchFn[float32]
+  pMatmulBatchTa64: MatmulBatchFn[float64]
+  pStridedCopy32: StridedCopyFn[float32]
+  pStridedCopy64: StridedCopyFn[float64]
+  pViewScatter32: ViewScatterFn[float32]
+  pViewScatter64: ViewScatterFn[float64]
+  pEmbedding32: EmbeddingFn[float32]
+  pEmbedding64: EmbeddingFn[float64]
+  pEmbeddingBwd32: EmbeddingFn[float32]
+  pEmbeddingBwd64: EmbeddingFn[float64]
+  pGatherFlat32: GatherFlatFn[float32]
+  pGatherFlat64: GatherFlatFn[float64]
+  pGatherFlatBwd32: GatherFlatFn[float32]
+  pGatherFlatBwd64: GatherFlatFn[float64]
+  pCrossEntropy32: CrossEntropyFn[float32]
+  pCrossEntropy64: CrossEntropyFn[float64]
+  pCrossEntropyBwd32: CrossEntropyBwdFn[float32]
+  pCrossEntropyBwd64: CrossEntropyBwdFn[float64]
+  pAdam32: AdamFn[float32]
+  pAdam64: AdamFn[float64]
   pMegaTrain: MegaTrainFn
   pMegaActFloats: MegaSizeFn
   pMegaScratchFloats: MegaSizeFn
@@ -339,104 +366,131 @@ proc requireKernels() =
       "e rode com LD_LIBRARY_PATH=. ")
   template sym[T](name: string): T =
     cast[T](kernelLib.symAddr(name))
-  pBinary = sym[BinaryFn]("tnCudaBinary")
-  pBinaryBwd = sym[BinaryBwdFn]("tnCudaBinaryBwd")
-  pUnary = sym[UnaryFn]("tnCudaUnary")
-  pUnaryBwd = sym[UnaryBwdFn]("tnCudaUnaryBwd")
-  pSoftmax = sym[SoftmaxFn]("tnCudaSoftmax")
-  pSoftmaxBwd = sym[SoftmaxBwdFn]("tnCudaSoftmaxBwd")
-  pMatmul = sym[MatmulFn]("tnCudaMatmul")
-  pMatmulTb = sym[MatmulFn]("tnCudaMatmulTb")
-  pMatmulTa = sym[MatmulFn]("tnCudaMatmulTa")
-  pReduceLast = sym[ReduceLastFn]("tnCudaReduceLast")
-  pReduceAll = sym[ReduceAllFn]("tnCudaReduceAll")
-  pBcastLast = sym[ReduceLastFn]("tnCudaBroadcastGradLast")
-  pBcastAll = sym[ReduceAllFn]("tnCudaBroadcastGradAll")
-  pFill = sym[FillFn]("tnCudaFill")
-  pAxpy = sym[AxpyFn]("tnCudaAxpy")
-  pMatmulBatch = sym[MatmulBatchFn]("tnCudaMatmulBatch")
-  pMatmulBatchTb = sym[MatmulBatchFn]("tnCudaMatmulBatchTb")
-  pMatmulBatchTa = sym[MatmulBatchFn]("tnCudaMatmulBatchTa")
-  pStridedCopy = sym[StridedCopyFn]("tnCudaStridedCopy")
-  pViewScatter = sym[ViewScatterFn]("tnCudaViewScatterBwd")
-  pEmbedding = sym[EmbeddingFn]("tnCudaEmbedding")
-  pEmbeddingBwd = sym[EmbeddingFn]("tnCudaEmbeddingBwd")
-  pGatherFlat = sym[GatherFlatFn]("tnCudaGatherFlat")
-  pGatherFlatBwd = sym[GatherFlatFn]("tnCudaGatherFlatBwd")
-  pCrossEntropy = sym[CrossEntropyFn]("tnCudaCrossEntropy")
-  pCrossEntropyBwd = sym[CrossEntropyBwdFn]("tnCudaCrossEntropyBwd")
-  pAdam = sym[AdamFn]("tnCudaAdam")
+  pBinary32 = sym[BinaryFn[float32]]("tnCudaBinary")
+  pBinary64 = sym[BinaryFn[float64]]("tnCudaBinaryF64")
+  pBinaryBwd32 = sym[BinaryBwdFn[float32]]("tnCudaBinaryBwd")
+  pBinaryBwd64 = sym[BinaryBwdFn[float64]]("tnCudaBinaryBwdF64")
+  pUnary32 = sym[UnaryFn[float32]]("tnCudaUnary")
+  pUnary64 = sym[UnaryFn[float64]]("tnCudaUnaryF64")
+  pUnaryBwd32 = sym[UnaryBwdFn[float32]]("tnCudaUnaryBwd")
+  pUnaryBwd64 = sym[UnaryBwdFn[float64]]("tnCudaUnaryBwdF64")
+  pSoftmax32 = sym[SoftmaxFn[float32]]("tnCudaSoftmax")
+  pSoftmax64 = sym[SoftmaxFn[float64]]("tnCudaSoftmaxF64")
+  pSoftmaxBwd32 = sym[SoftmaxBwdFn[float32]]("tnCudaSoftmaxBwd")
+  pSoftmaxBwd64 = sym[SoftmaxBwdFn[float64]]("tnCudaSoftmaxBwdF64")
+  pMatmul32 = sym[MatmulFn[float32]]("tnCudaMatmul")
+  pMatmul64 = sym[MatmulFn[float64]]("tnCudaMatmulF64")
+  pMatmulTb32 = sym[MatmulFn[float32]]("tnCudaMatmulTb")
+  pMatmulTb64 = sym[MatmulFn[float64]]("tnCudaMatmulTbF64")
+  pMatmulTa32 = sym[MatmulFn[float32]]("tnCudaMatmulTa")
+  pMatmulTa64 = sym[MatmulFn[float64]]("tnCudaMatmulTaF64")
+  pReduceLast32 = sym[ReduceLastFn[float32]]("tnCudaReduceLast")
+  pReduceLast64 = sym[ReduceLastFn[float64]]("tnCudaReduceLastF64")
+  pReduceAll32 = sym[ReduceAllFn[float32]]("tnCudaReduceAll")
+  pReduceAll64 = sym[ReduceAllFn[float64]]("tnCudaReduceAllF64")
+  pBcastLast32 = sym[ReduceLastFn[float32]]("tnCudaBroadcastGradLast")
+  pBcastLast64 = sym[ReduceLastFn[float64]]("tnCudaBroadcastGradLastF64")
+  pBcastAll32 = sym[ReduceAllFn[float32]]("tnCudaBroadcastGradAll")
+  pBcastAll64 = sym[ReduceAllFn[float64]]("tnCudaBroadcastGradAllF64")
+  pFill32 = sym[FillFn[float32]]("tnCudaFill")
+  pFill64 = sym[FillFn[float64]]("tnCudaFillF64")
+  pAxpy32 = sym[AxpyFn[float32]]("tnCudaAxpy")
+  pAxpy64 = sym[AxpyFn[float64]]("tnCudaAxpyF64")
+  pMatmulBatch32 = sym[MatmulBatchFn[float32]]("tnCudaMatmulBatch")
+  pMatmulBatch64 = sym[MatmulBatchFn[float64]]("tnCudaMatmulBatchF64")
+  pMatmulBatchTb32 = sym[MatmulBatchFn[float32]]("tnCudaMatmulBatchTb")
+  pMatmulBatchTb64 = sym[MatmulBatchFn[float64]]("tnCudaMatmulBatchTbF64")
+  pMatmulBatchTa32 = sym[MatmulBatchFn[float32]]("tnCudaMatmulBatchTa")
+  pMatmulBatchTa64 = sym[MatmulBatchFn[float64]]("tnCudaMatmulBatchTaF64")
+  pStridedCopy32 = sym[StridedCopyFn[float32]]("tnCudaStridedCopy")
+  pStridedCopy64 = sym[StridedCopyFn[float64]]("tnCudaStridedCopyF64")
+  pViewScatter32 = sym[ViewScatterFn[float32]]("tnCudaViewScatterBwd")
+  pViewScatter64 = sym[ViewScatterFn[float64]]("tnCudaViewScatterBwdF64")
+  pEmbedding32 = sym[EmbeddingFn[float32]]("tnCudaEmbedding")
+  pEmbedding64 = sym[EmbeddingFn[float64]]("tnCudaEmbeddingF64")
+  pEmbeddingBwd32 = sym[EmbeddingFn[float32]]("tnCudaEmbeddingBwd")
+  pEmbeddingBwd64 = sym[EmbeddingFn[float64]]("tnCudaEmbeddingBwdF64")
+  pGatherFlat32 = sym[GatherFlatFn[float32]]("tnCudaGatherFlat")
+  pGatherFlat64 = sym[GatherFlatFn[float64]]("tnCudaGatherFlatF64")
+  pGatherFlatBwd32 = sym[GatherFlatFn[float32]]("tnCudaGatherFlatBwd")
+  pGatherFlatBwd64 = sym[GatherFlatFn[float64]]("tnCudaGatherFlatBwdF64")
+  pCrossEntropy32 = sym[CrossEntropyFn[float32]]("tnCudaCrossEntropy")
+  pCrossEntropy64 = sym[CrossEntropyFn[float64]]("tnCudaCrossEntropyF64")
+  pCrossEntropyBwd32 = sym[CrossEntropyBwdFn[float32]]("tnCudaCrossEntropyBwd")
+  pCrossEntropyBwd64 = sym[CrossEntropyBwdFn[float64]]("tnCudaCrossEntropyBwdF64")
+  pAdam32 = sym[AdamFn[float32]]("tnCudaAdam")
+  pAdam64 = sym[AdamFn[float64]]("tnCudaAdamF64")
   pMegaTrain = sym[MegaTrainFn]("tnCudaMegaTrain")
   pMegaActFloats = sym[MegaSizeFn]("tnCudaMegaActFloats")
   pMegaScratchFloats = sym[MegaSizeFn]("tnCudaMegaScratchFloats")
   pMegaParamFloats = sym[MegaParamFn]("tnCudaMegaParamFloats")
 
-proc tnCudaBinary*(op, mode: cint, a, b, o: ptr float32, n, modv: cint) =
-  requireKernels(); pBinary(op, mode, a, b, o, n, modv)
+proc tnCudaBinary*[T](op, mode: cint, a, b, o: ptr T, n, modv: cint) =
+  requireKernels(); (when T is float64: pBinary64 else: pBinary32)(op, mode, a, b, o, n, modv)
 
-proc tnCudaBinaryBwd*(op, mode: cint, a, b, g, ga, gb: ptr float32,
+proc tnCudaBinaryBwd*[T](op, mode: cint, a, b, g, ga, gb: ptr T,
                       n, modv: cint, needA, needB: cint) =
   requireKernels()
-  pBinaryBwd(op, mode, a, b, g, ga, gb, n, modv, needA, needB)
+  (when T is float64: pBinaryBwd64 else: pBinaryBwd32)(op, mode, a, b, g, ga, gb, n, modv, needA, needB)
 
-proc tnCudaUnary*(op: cint, a, o: ptr float32, n: cint, scalar: float32) =
-  requireKernels(); pUnary(op, a, o, n, scalar)
+proc tnCudaUnary*[T](op: cint, a, o: ptr T, n: cint, scalar: T) =
+  requireKernels(); (when T is float64: pUnary64 else: pUnary32)(op, a, o, n, scalar)
 
-proc tnCudaUnaryBwd*(op: cint, a, g, ga: ptr float32, n: cint,
-                     scalar: float32) =
-  requireKernels(); pUnaryBwd(op, a, g, ga, n, scalar)
+proc tnCudaUnaryBwd*[T](op: cint, a, g, ga: ptr T, n: cint,
+                     scalar: T) =
+  requireKernels(); (when T is float64: pUnaryBwd64 else: pUnaryBwd32)(op, a, g, ga, n, scalar)
 
-proc tnCudaSoftmax*(a, o: ptr float32, rows, last: cint) =
-  requireKernels(); pSoftmax(a, o, rows, last)
+proc tnCudaSoftmax*[T](a, o: ptr T, rows, last: cint) =
+  requireKernels(); (when T is float64: pSoftmax64 else: pSoftmax32)(a, o, rows, last)
 
-proc tnCudaSoftmaxBwd*(o, g, ga: ptr float32, rows, last: cint) =
-  requireKernels(); pSoftmaxBwd(o, g, ga, rows, last)
+proc tnCudaSoftmaxBwd*[T](o, g, ga: ptr T, rows, last: cint) =
+  requireKernels(); (when T is float64: pSoftmaxBwd64 else: pSoftmaxBwd32)(o, g, ga, rows, last)
 
-proc tnCudaMatmul*(a, b, o: ptr float32, m, k, n: cint) =
-  requireKernels(); pMatmul(a, b, o, m, k, n)
+proc tnCudaMatmul*[T](a, b, o: ptr T, m, k, n: cint) =
+  requireKernels(); (when T is float64: pMatmul64 else: pMatmul32)(a, b, o, m, k, n)
 
-proc tnCudaMatmulTb*(g, b, ga: ptr float32, m, k, n: cint) =
-  requireKernels(); pMatmulTb(g, b, ga, m, k, n)
+proc tnCudaMatmulTb*[T](g, b, ga: ptr T, m, k, n: cint) =
+  requireKernels(); (when T is float64: pMatmulTb64 else: pMatmulTb32)(g, b, ga, m, k, n)
 
-proc tnCudaMatmulTa*(a, g, gb: ptr float32, m, k, n: cint) =
-  requireKernels(); pMatmulTa(a, g, gb, m, k, n)
+proc tnCudaMatmulTa*[T](a, g, gb: ptr T, m, k, n: cint) =
+  requireKernels(); (when T is float64: pMatmulTa64 else: pMatmulTa32)(a, g, gb, m, k, n)
 
-proc tnCudaReduceLast*(a, o: ptr float32, rows, last: cint,
-                       scale: float32) =
-  requireKernels(); pReduceLast(a, o, rows, last, scale)
+proc tnCudaReduceLast*[T](a, o: ptr T, rows, last: cint,
+                       scale: T) =
+  requireKernels(); (when T is float64: pReduceLast64 else: pReduceLast32)(a, o, rows, last, scale)
 
-proc tnCudaReduceAll*(a, o: ptr float32, n: cint, scale: float32) =
-  requireKernels(); pReduceAll(a, o, n, scale)
+proc tnCudaReduceAll*[T](a, o: ptr T, n: cint, scale: T) =
+  requireKernels(); (when T is float64: pReduceAll64 else: pReduceAll32)(a, o, n, scale)
 
-proc tnCudaBroadcastGradLast*(g, ga: ptr float32, rows, last: cint,
-                              scale: float32) =
-  requireKernels(); pBcastLast(g, ga, rows, last, scale)
+proc tnCudaBroadcastGradLast*[T](g, ga: ptr T, rows, last: cint,
+                              scale: T) =
+  requireKernels(); (when T is float64: pBcastLast64 else: pBcastLast32)(g, ga, rows, last, scale)
 
-proc tnCudaBroadcastGradAll*(g, ga: ptr float32, n: cint, scale: float32) =
-  requireKernels(); pBcastAll(g, ga, n, scale)
+proc tnCudaBroadcastGradAll*[T](g, ga: ptr T, n: cint, scale: T) =
+  requireKernels(); (when T is float64: pBcastAll64 else: pBcastAll32)(g, ga, n, scale)
 
-proc tnCudaFill*(o: ptr float32, n: cint, v: float32) =
-  requireKernels(); pFill(o, n, v)
+proc tnCudaFill*[T](o: ptr T, n: cint, v: T) =
+  requireKernels(); (when T is float64: pFill64 else: pFill32)(o, n, v)
 
-proc tnCudaAxpy*(a: float32, x, y: ptr float32, n: cint) =
-  requireKernels(); pAxpy(a, x, y, n)
+proc tnCudaAxpy*[T](a: T, x, y: ptr T, n: cint) =
+  requireKernels(); (when T is float64: pAxpy64 else: pAxpy32)(a, x, y, n)
 
-proc tnCudaMatmulBatch*(a, b, o: ptr float32, batch, m, k, n: cint,
+proc tnCudaMatmulBatch*[T](a, b, o: ptr T, batch, m, k, n: cint,
                         aStride, bStride: cint) =
   requireKernels()
-  pMatmulBatch(a, b, o, batch, m, k, n, aStride, bStride)
+  (when T is float64: pMatmulBatch64 else: pMatmulBatch32)(a, b, o, batch, m, k, n, aStride, bStride)
 
-proc tnCudaMatmulBatchTb*(g, b, ga: ptr float32, batch, m, k, n: cint,
+proc tnCudaMatmulBatchTb*[T](g, b, ga: ptr T, batch, m, k, n: cint,
                           bStride, gaStride: cint) =
   requireKernels()
-  pMatmulBatchTb(g, b, ga, batch, m, k, n, bStride, gaStride)
+  (when T is float64: pMatmulBatchTb64 else: pMatmulBatchTb32)(g, b, ga, batch, m, k, n, bStride, gaStride)
 
-proc tnCudaMatmulBatchTa*(a, g, gb: ptr float32, batch, m, k, n: cint,
+proc tnCudaMatmulBatchTa*[T](a, g, gb: ptr T, batch, m, k, n: cint,
                           aStride, gbStride: cint) =
   requireKernels()
-  pMatmulBatchTa(a, g, gb, batch, m, k, n, aStride, gbStride)
+  (when T is float64: pMatmulBatchTa64 else: pMatmulBatchTa32)(a, g, gb, batch, m, k, n, aStride, gbStride)
 
-proc tnCudaStridedCopy*(src, dst: ptr float32, n: int,
+proc tnCudaStridedCopy*[T](src, dst: ptr T, n: int,
                         shape, strides: openArray[int], offset: int) =
   ## shape/strides até 4 dims (preenche com 1/0 nas que faltam).
   requireKernels()
@@ -445,10 +499,10 @@ proc tnCudaStridedCopy*(src, dst: ptr float32, n: int,
   for i in 0 ..< min(shape.len, 4):
     sh[i] = shape[i].cint
     st[i] = strides[i].cint
-  pStridedCopy(src, dst, n.cint, shape.len.cint, sh[0], sh[1], sh[2],
+  (when T is float64: pStridedCopy64 else: pStridedCopy32)(src, dst, n.cint, shape.len.cint, sh[0], sh[1], sh[2],
                sh[3], st[0], st[1], st[2], st[3], offset.cint)
 
-proc tnCudaViewScatterBwd*(g, parentGrad: ptr float32, n: int,
+proc tnCudaViewScatterBwd*[T](g, parentGrad: ptr T, n: int,
                            vShape, vStrides: openArray[int],
                            vOffset: int, pShape, pStrides: openArray[int],
                            pOffset: int) =
@@ -463,39 +517,39 @@ proc tnCudaViewScatterBwd*(g, parentGrad: ptr float32, n: int,
   for i in 0 ..< min(pShape.len, 4):
     ps[i] = pShape[i].cint
     pst[i] = pStrides[i].cint
-  pViewScatter(g, parentGrad, n.cint, vShape.len.cint, vs[0], vs[1],
+  (when T is float64: pViewScatter64 else: pViewScatter32)(g, parentGrad, n.cint, vShape.len.cint, vs[0], vs[1],
                vs[2], vs[3], vst[0], vst[1], vst[2], vst[3],
                vOffset.cint, pShape.len.cint, ps[0], ps[1], ps[2],
                ps[3], pst[0], pst[1], pst[2], pst[3], pOffset.cint)
 
-proc tnCudaEmbedding*(w: ptr float32, idx: ptr int32, o: ptr float32,
+proc tnCudaEmbedding*[T](w: ptr T, idx: ptr int32, o: ptr T,
                       n, cols: cint) =
-  requireKernels(); pEmbedding(w, idx, o, n, cols)
+  requireKernels(); (when T is float64: pEmbedding64 else: pEmbedding32)(w, idx, o, n, cols)
 
-proc tnCudaEmbeddingBwd*(g: ptr float32, idx: ptr int32,
-                         gradW: ptr float32, n, cols: cint) =
-  requireKernels(); pEmbeddingBwd(g, idx, gradW, n, cols)
+proc tnCudaEmbeddingBwd*[T](g: ptr T, idx: ptr int32,
+                         gradW: ptr T, n, cols: cint) =
+  requireKernels(); (when T is float64: pEmbeddingBwd64 else: pEmbeddingBwd32)(g, idx, gradW, n, cols)
 
-proc tnCudaGatherFlat*(a: ptr float32, idx: ptr int32, o: ptr float32,
+proc tnCudaGatherFlat*[T](a: ptr T, idx: ptr int32, o: ptr T,
                        n: cint) =
-  requireKernels(); pGatherFlat(a, idx, o, n)
+  requireKernels(); (when T is float64: pGatherFlat64 else: pGatherFlat32)(a, idx, o, n)
 
-proc tnCudaGatherFlatBwd*(g: ptr float32, idx: ptr int32,
-                          ga: ptr float32, n: cint) =
-  requireKernels(); pGatherFlatBwd(g, idx, ga, n)
+proc tnCudaGatherFlatBwd*[T](g: ptr T, idx: ptr int32,
+                          ga: ptr T, n: cint) =
+  requireKernels(); (when T is float64: pGatherFlatBwd64 else: pGatherFlatBwd32)(g, idx, ga, n)
 
-proc tnCudaCrossEntropy*(logits: ptr float32, targets: ptr int32,
-                         outp: ptr float32, rows, cols: cint) =
-  requireKernels(); pCrossEntropy(logits, targets, outp, rows, cols)
+proc tnCudaCrossEntropy*[T](logits: ptr T, targets: ptr int32,
+                         outp: ptr T, rows, cols: cint) =
+  requireKernels(); (when T is float64: pCrossEntropy64 else: pCrossEntropy32)(logits, targets, outp, rows, cols)
 
-proc tnCudaCrossEntropyBwd*(logits: ptr float32, targets: ptr int32,
-                            gOut, grad: ptr float32, rows, cols: cint) =
-  requireKernels(); pCrossEntropyBwd(logits, targets, gOut, grad, rows, cols)
+proc tnCudaCrossEntropyBwd*[T](logits: ptr T, targets: ptr int32,
+                            gOut, grad: ptr T, rows, cols: cint) =
+  requireKernels(); (when T is float64: pCrossEntropyBwd64 else: pCrossEntropyBwd32)(logits, targets, gOut, grad, rows, cols)
 
-proc tnCudaAdam*(p, g, m, v: ptr float32, n: cint, lr, beta1, beta2, eps,
-                 weightDecay, bc1, bc2: float32, adamw: cint) =
+proc tnCudaAdam*[T](p, g, m, v: ptr T, n: cint, lr, beta1, beta2, eps,
+                 weightDecay, bc1, bc2: T, adamw: cint) =
   requireKernels()
-  pAdam(p, g, m, v, n, lr, beta1, beta2, eps, weightDecay, bc1, bc2, adamw)
+  (when T is float64: pAdam64 else: pAdam32)(p, g, m, v, n, lr, beta1, beta2, eps, weightDecay, bc1, bc2, adamw)
 
 # ------------------------------------------------- megakernel persistente
 # Um launch cooperativo executa N steps inteiros na GPU (ver
@@ -544,3 +598,4 @@ proc tnCudaMegaTrain*(corpus: ptr int32, corpusLen, vocab, batch, ctx,
     checkCuda(err, "cudaLaunchCooperativeKernel (megakernel, grid de " &
                    $blocks & " blocos não lançado; GPU livre)")
   int(blocks)
+
