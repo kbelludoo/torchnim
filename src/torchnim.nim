@@ -3,7 +3,8 @@
 ## DataLoader, serialização de pesos, o GPT (transformer) e o backend
 ## CUDA v1 (`t.cuda()`, kernels em torchnim/kernels.cu).
 ## Módulos também podem ser importados direto: `import torchnim/nn`.
-import ./torchnim/[tensor, nn, optim, dataset, serialize, transformer, mega]
+import ./torchnim/[tensor, nn, optim, dataset, serialize, safetensors,
+                   transformer, mega]
 import ./torchnim/cuda
-export tensor, nn, optim, dataset, serialize, transformer, mega
+export tensor, nn, optim, dataset, serialize, safetensors, transformer, mega
 export cuda.cudaAvailable

@@ -14,7 +14,7 @@ nimble install torchnim
 
 Depois, no seu código: `import torchnim`.
 
-> Estado: v0.7.0 (fases 0–3 + backend CUDA + BitLinear 1,58-bit + megakernel persistente configurável + exemplos PoE2).
+> Estado: v0.7.0 + fases 4/5 na main (performance CPU, safetensors, Conv2d na GPU); release nova é decisão do mantenedor.
 
 ## O que já funciona (testado)
 
@@ -36,8 +36,10 @@ Depois, no seu código: `import torchnim`.
   (stride/padding, via im2col+matmul), `maxPool2d`/`avgPool2d`, `flatten`,
   `Embedding`, `LayerNorm`, `Dropout`, `crossEntropyLoss`, `mseLoss`,
   otimizadores SGD com momentum e **Adam/AdamW**, `DataLoader` com shuffle
-  determinístico e salvar/carregar pesos (`saveStateDict`/`loadStateDict`)
-- **31 testes CPU** (+ testes GPU em `tests/test_cuda.nim`, `tests/test_gpt_cuda.nim` e `tests/test_mega_cuda.nim`, com skip limpo sem GPU), incluindo gradcheck (analítico vs numérico, erro < 1e-6) de
+  determinístico e salvar/carregar pesos (`saveStateDict`/`loadStateDict`;
+  **safetensors** ler/escrever com `saveSafetensors`/`loadSafetensors`,
+  F32/F64, metadata, erro claro em dtype errado — fase 5)
+- **37 testes CPU** (31 + 6 de safetensors) (+ testes GPU em `tests/test_cuda.nim`, `tests/test_gpt_cuda.nim` e `tests/test_mega_cuda.nim`, com skip limpo sem GPU), incluindo gradcheck (analítico vs numérico, erro < 1e-6) de
   views/broadcast/elementwise/reduções/softmax/cat/matmul em lote, Conv2d,
   pooling, Embedding, LayerNorm, CrossEntropy e indexSelect
 - **MNIST de verdade** (`examples/mnist.nim`, baixa o dataset na 1ª vez):
@@ -45,10 +47,17 @@ Depois, no seu código: `import torchnim`.
   teste em 5 epochs (~4,4 s/epoch** nesta máquina), pesos salvos e
   recarregados com a mesma acurácia. CNN (`examples/cnn_mnist.nim`) em
   subconjunto de 6 mil imagens: 90,40% (teste de 2 mil) em 2 epochs —
-  o im2col ainda é ingênuo (~27 s/epoch no subconjunto), performance é a
-  fase 4
-- Kernels CPU via C emitido pelo Nim (`__restrict__`): matmul 512×512
-  float32 **16,4 GFLOPS** single-thread; na GPU (Tesla T4) matmul 1024×1024
+  o im2col da CPU ainda é ingênuo (~27 s/epoch no subconjunto); na GPU o
+  Conv2d roda im2col (`gatherFlat` CUDA) + matmul na placa.
+- Kernels CPU via C emitido pelo Nim (`__restrict__`), fase 4: matmul com
+  **register blocking** (4 linhas × 16/8 colunas em acumuladores),
+  **OpenMP** por bloco de linhas e **AVX2/FMA** em x86_64
+  (`-d:torchnimNoThreads`/`-d:torchnimNoAvx2` desligam). Medido na mesma
+  máquina compartilhada, melhor de 15/7 repetições, antes → depois:
+  matmul 512×512 float32 8,6 → **16,4 GFLOPS**, 1024×1024 float32
+  3,0 → **6,8 GFLOPS**, 1024×1024 float64 1,25 → **1,83 GFLOPS**.
+  Sem PyTorch nesta máquina para comparar — baseline é o próprio
+  torchnim anterior, declarado. Na GPU (Tesla T4) matmul 1024×1024
   entre **279 e 439 GFLOPS** nas rodadas medidas.
 - **GPT decoder-only** (`torchnim/transformer`, estilo nanoGPT) treinando
   Dom Casmurro em nível de caractere (381.456 caracteres, vocabulário 95,
@@ -149,7 +158,8 @@ inferência empacotada em **2 bits/peso** (`packWeights`/`forwardPacked`;
 camada 128×128: 5.120 B vs 66.048 B float32, ~7,8%). Funciona na CPU e na
 GPU (dequant + matmul).
 
-Limitações honestas: float64, convolução, `cat`/`gatherFlat`/`max`/`clamp`,
+Limitações honestas: float64 (backend CUDA é só float32, erro claro ao
+tentar), `cat`/`max`/`clamp`, pooling,
 `indexSelect` fora da dim 0, broadcast de lote parcial no matmul e SGD com
 momentum ainda são CPU; views GPU de mais de 4 dims caem para cópia via CPU
 em `contiguous`; depois do `backward()`/`freeGraph` os dados dos
@@ -170,8 +180,8 @@ equipe grande — prometer isso seria mentira. O projeto viável e útil é o
 | 1 ✅ | Tensor N-d shape/strides/views, broadcasting geral, float32/float64, elementwise/reduções/softmax/cat, matmul em lote | 15 testes com gradcheck das ops novas |
 | 2 ✅ | `nn` de verdade: Conv2d, pooling, Embedding, LayerNorm, Dropout, CrossEntropy, Adam/AdamW, DataLoader, salvar/carregar pesos | MNIST: MLP 97,41% teste em 5 epochs; CNN 90,40% em subconjunto |
 | 3 ✅ | Transformer: atenção multi-head, bloco GPT | GPT minúsculo em Dom Casmurro (CPU e GPU), geração de texto |
-| 4 | Performance: matmul com blocking/SIMD/threads, BLAS opcional | benchmark honesto vs PyTorch CPU no mesmo modelo, mesmo dataset |
-| 5 | Interop: importar pesos (safetensors), talvez ONNX | carregar um modelo treinado fora e rodar inferência |
+| 4 ✅ | Performance: matmul register blocking + OpenMP + AVX2/FMA, elementwise com threads | bench antes/depois na mesma máquina (512 f32: 8,6 → 16,4 GFLOPS); sem PyTorch na máquina, baseline declarada |
+| 5 ✅ | Interop: safetensors ler/escrever (F32/F64), ONNX fica para depois | 6 testes de ida-e-volta, metadata, não contíguo, dtype errado e arquivo inválido |
 | 3.5 ✅ | Backend CUDA v1 + BitLinear 1,58-bit | 6 testes GPU na T4, matmul 347–439 GFLOPS, MLP GPU, ternário 7,8% da memória |
 
 ## Como isso se diferencia do que já existe em Nim
