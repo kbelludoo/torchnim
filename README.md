@@ -4,6 +4,23 @@ Um núcleo tipo PyTorch **em Nim puro**: tensor + autograd + `nn`, sem Python,
 sem libtorch/ATen e sem dependência nenhuma além da stdlib do Nim.
 API familiar para quem vem do PyTorch, binário nativo único no fim.
 
+## Foco: especialista em treinar redes ternárias
+
+O centro do torchnim é **treinar redes ternárias** — pesos já em
+**-1/0/+1** durante o treino (estilo BitNet b1.58, com escala por
+camada e STE), não quantizar depois de treinar em float. Em volta
+disso: **julgar rápido na CPU** (kernel direto do pacote de
+2 bits/peso, sem materializar o peso float) e **especialista por
+programa** (a mini IA de cada programa ajusta só o próprio
+programa, com log do que aprendeu).
+
+Número medido que sustenta o foco: no comparativo, a rede ternária
+(variante C) ficou com **erro DPS de 8,1% ocupando ~3 MB contra
+47 MB do professor float**. É esse o terreno onde o torchnim quer
+ser o melhor. Nas operações gerais (matmul, elementwise), o
+PyTorch segue como régua de comparação onde couber — sem promessa
+de empate geral: o centro declarado é ternário.
+
 ## Instalação
 
 O torchnim está na **lista oficial do Nimble**. Instale com:
@@ -124,6 +141,24 @@ Depois, no seu código: `import torchnim`.
   (cpu-time, 4096×1024 f32, host disputado): LN fwd+bwd
   48,5 → **20,9 ms cpu**, LN inferência 20,8 → **8,4**, RMSNorm
   fwd+bwd **14,7**, inferência **4,8**. Checksum igual a ~2e-6.
+  **Placar contra o PyTorch, mesma máquina (2026-12-30):** lote
+  Kaggle CPU (Xeon 2,20 GHz, 4 threads, PyTorch 2.11.0+cpu),
+  protocolo espelhado (formas/dtype/reps iguais, warmup 3,
+  mediana wall de 2 rodadas intercaladas;
+  `benchmarks/bench_vs_torch.nim`). Onde **empatou/ganhou**:
+  `a*b+c` fundido 25,7 vs 26,5 ms eager dele, `relu(a+b)` fundido
+  23,3–23,5 vs 25,5–25,7, RMSNorm fwd+bwd 28,9–30,4 vs 61,1,
+  AdamW 4M 15,3–15,4 vs 21,7–22,8, MLP step 1,23–1,46 vs
+  1,40–1,49. Onde **ainda perde**: matmul 512² 2,74–2,81 vs
+  1,97–2,00 ms (~96 vs ~135 GFLOPS; 1 thread 4,67 vs 3,90),
+  matmul 1024² 19,7–19,8 vs 15,2–15,4, add 8M 23,3 vs 13,3–13,4,
+  silu/tanh 8M ~36 vs 16,0/20,3, LayerNorm fwd+bwd 31,8–33,4 vs
+  22,1–22,8. Diagnóstico: ele paraleliza elementwise e o BLAS é
+  maduro; em resposta, elementwise/unária/softmax/LN/RMS grandes
+  (≥2M elementos) agora usam o pool de threads do GEMM
+  (`TORCHNIM_EW_THREADS=0` desliga; em host disputado thread
+  extra queima cpu-time, por isso o limiar). Re-medição na mesma
+  régua pendente do próximo lote.
   **Otimizadores CPU (2026-12-30):** Adam/AdamW/SGD eram laço Nim
   escalar (Adam com matemática float64 por elemento); agora são
   kernels C emitidos com `restrict` e variante resolvida fora do

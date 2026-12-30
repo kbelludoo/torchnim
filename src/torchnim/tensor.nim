@@ -780,6 +780,10 @@ proc expand*[T](t: Tensor[T], shape: openArray[int]): Tensor[T] =
 {.emit: """
 #include <math.h>
 #include <stdlib.h>
+/* pool de threads do GEMM (definido no emit do matmul, abaixo) */
+typedef void (*tn_task_fn)(void* ctx, int task);
+void tn_parfor(tn_task_fn fn, void* ctx, int ntasks, long long work);
+int tn_gemm_threads(void);
 #if defined(__AVX2__) && !defined(_MSC_VER)
 #include <immintrin.h>
 #define TN_AVX2 1
@@ -1474,38 +1478,252 @@ static void NAME##_max_first_val(const T* __restrict__ a, \
 TN_MAX_VAL(float, tn_red_f32)
 TN_MAX_VAL(double, tn_red_f64)
 #endif
+
+/* Elementwise/reducao por linha com threads (pool do GEMM, definido
+   mais abaixo neste arquivo). Medido no Kaggle (Xeon, 4 threads,
+   mesma sessao que o PyTorch 2.11): add 8M f32 torchnim 23,3 ms
+   contra 13,3 do PyTorch -- ele paraleliza elementwise, nos nao.
+   Em host disputado thread extra queima cpu-time (medido antes:
+   cpu +10-30%), entao so acima de 2M elementos e desligavel com
+   TORCHNIM_EW_THREADS=0. Fatias disjuntas: resultado identico. */
+typedef void (*tn_range_fn)(void* ctx, int begin, int end);
+typedef struct {
+  tn_range_fn fn;
+  void* ctx;
+  int n;
+  int chunk;
+} tn_range_ctx;
+static void tn_range_task(void* vctx, int task) {
+  tn_range_ctx* x = (tn_range_ctx*)vctx;
+  int begin = task * x->chunk;
+  int end = begin + x->chunk < x->n ? begin + x->chunk : x->n;
+  if (begin < end) x->fn(x->ctx, begin, end);
+}
+static int tn_ew_threads_ok(void) {
+  static int cached = -1;
+  if (cached < 0) {
+    const char* e = getenv("TORCHNIM_EW_THREADS");
+    cached = !(e && e[0] == '0');
+  }
+  return cached;
+}
+static void tn_par_range(tn_range_fn fn, void* ctx, int n, int align) {
+  int threads = tn_gemm_threads();
+  if (n < 2097152 || threads <= 1 || !tn_ew_threads_ok()) {
+    fn(ctx, 0, n);
+    return;
+  }
+  int want = threads * 2;
+  int chunk = (n + want - 1) / want;
+  if (align > 1) chunk = ((chunk + align - 1) / align) * align;
+  if (chunk < align) chunk = align;
+  tn_range_ctx rc;
+  rc.fn = fn; rc.ctx = ctx; rc.n = n; rc.chunk = chunk;
+  tn_parfor(tn_range_task, &rc, (n + chunk - 1) / chunk, n);
+}
+#define TN_PAR_BIN(T, NAME, IMPL) \
+typedef struct { \
+  int op, mode, mod; const T* a; const T* b; T* o; \
+} NAME##_ctx; \
+static void NAME##_range(void* vctx, int begin, int end) { \
+  NAME##_ctx* x = (NAME##_ctx*)vctx; \
+  const T* a = x->a; const T* b = x->b; \
+  if (x->mode == 0) { a += begin; b += begin; } \
+  else if (x->mode == 1) { a += begin; } \
+  else if (x->mode == 2) { b += begin; } \
+  else if (x->mode == 3) { a += begin; b += begin / x->mod; } \
+  else { a += begin / x->mod; b += begin; } \
+  IMPL(x->op, x->mode, a, b, x->o + begin, end - begin, x->mod); \
+} \
+static void NAME(int op, int mode, const T* a, const T* b, T* o, \
+                 int n, int mod) { \
+  NAME##_ctx ctx; \
+  ctx.op = op; ctx.mode = mode; ctx.mod = mod; \
+  ctx.a = a; ctx.b = b; ctx.o = o; \
+  tn_par_range(NAME##_range, &ctx, n, mode == 0 ? 8 : mod); \
+}
+TN_PAR_BIN(float, tn_bin_f32_par, tn_bin_f32)
+TN_PAR_BIN(double, tn_bin_f64_par, tn_bin_f64)
+/* Backward binario: so mode 0 paraleliza (nos modos broadcast o
+   gradiente do lado curto acumula entre fatias: corrida). */
+#define TN_PAR_BIN_BWD(T, NAME, IMPL) \
+typedef struct { \
+  int op, mode, mod, doA, doB; \
+  const T* a; const T* b; const T* g; T* ga; T* gb; \
+} NAME##_ctx; \
+static void NAME##_range(void* vctx, int begin, int end) { \
+  NAME##_ctx* x = (NAME##_ctx*)vctx; \
+  IMPL(x->op, 0, x->a + begin, x->b + begin, x->g + begin, \
+       x->ga + begin, x->gb + begin, end - begin, x->mod, \
+       x->doA, x->doB); \
+} \
+static void NAME(int op, int mode, const T* a, const T* b, \
+                 const T* g, T* ga, T* gb, int n, int mod, \
+                 int doA, int doB) { \
+  if (mode != 0) { \
+    IMPL(op, mode, a, b, g, ga, gb, n, mod, doA, doB); \
+    return; \
+  } \
+  NAME##_ctx ctx; \
+  ctx.op = op; ctx.mode = mode; ctx.mod = mod; \
+  ctx.doA = doA; ctx.doB = doB; \
+  ctx.a = a; ctx.b = b; ctx.g = g; ctx.ga = ga; ctx.gb = gb; \
+  tn_par_range(NAME##_range, &ctx, n, 8); \
+}
+TN_PAR_BIN_BWD(float, tn_bin_bwd_f32_par, tn_bin_bwd_f32)
+TN_PAR_BIN_BWD(double, tn_bin_bwd_f64_par, tn_bin_bwd_f64)
+#define TN_PAR_UNARY(T, NAME, IMPL) \
+typedef struct { int op; const T* a; T* o; T s; } NAME##_ctx; \
+static void NAME##_range(void* vctx, int begin, int end) { \
+  NAME##_ctx* x = (NAME##_ctx*)vctx; \
+  IMPL(x->op, x->a + begin, x->o + begin, end - begin, x->s); \
+} \
+static void NAME(int op, const T* a, T* o, int n, T s) { \
+  NAME##_ctx ctx; \
+  ctx.op = op; ctx.a = a; ctx.o = o; ctx.s = s; \
+  tn_par_range(NAME##_range, &ctx, n, 8); \
+}
+TN_PAR_UNARY(float, tn_unary_f32_par, tn_unary_f32)
+TN_PAR_UNARY(double, tn_unary_f64_par, tn_unary_f64)
+#define TN_PAR_UNARY_BWD(T, NAME, IMPL) \
+typedef struct { \
+  int op; const T* a; const T* g; T* ga; T s; \
+} NAME##_ctx; \
+static void NAME##_range(void* vctx, int begin, int end) { \
+  NAME##_ctx* x = (NAME##_ctx*)vctx; \
+  IMPL(x->op, x->a + begin, x->g + begin, x->ga + begin, \
+       end - begin, x->s); \
+} \
+static void NAME(int op, const T* a, const T* g, T* ga, int n, \
+                 T s) { \
+  NAME##_ctx ctx; \
+  ctx.op = op; ctx.a = a; ctx.g = g; ctx.ga = ga; ctx.s = s; \
+  tn_par_range(NAME##_range, &ctx, n, 8); \
+}
+TN_PAR_UNARY_BWD(float, tn_unary_f32_bwd_par, tn_unary_f32_bwd)
+TN_PAR_UNARY_BWD(double, tn_unary_f64_bwd_par, tn_unary_f64_bwd)
+/* Por linha: softmax fwd/bwd, sum/max ultima dim. O range e sobre
+   linhas; o limiar de 2M vale p/ rows*cols (passado como n). */
+#define TN_PAR_ROWS(T, NAME, IMPL) \
+typedef struct { const T* a; T* o; int last; } NAME##_ctx; \
+static void NAME##_range(void* vctx, int begin, int end) { \
+  NAME##_ctx* x = (NAME##_ctx*)vctx; \
+  IMPL(x->a + (long)begin * x->last, x->o + (long)begin * x->last, \
+       end - begin, x->last); \
+} \
+static void NAME(const T* a, T* o, int rows, int last) { \
+  NAME##_ctx ctx; \
+  ctx.a = a; ctx.o = o; ctx.last = last; \
+  int threads = tn_gemm_threads(); \
+  if ((long long)rows * last < 2097152 || threads <= 1 || \
+      !tn_ew_threads_ok()) { \
+    IMPL(a, o, rows, last); \
+    return; \
+  } \
+  int want = threads * 2; \
+  int chunk = (rows + want - 1) / want; \
+  if (chunk < 1) chunk = 1; \
+  tn_range_ctx rc; \
+  rc.fn = NAME##_range; rc.ctx = &ctx; rc.n = rows; \
+  rc.chunk = chunk; \
+  tn_parfor(tn_range_task, &rc, (rows + chunk - 1) / chunk, \
+            (long long)rows * last); \
+}
+TN_PAR_ROWS(float, tn_softmax_f32_par, tn_softmax_f32)
+TN_PAR_ROWS(double, tn_softmax_f64_par, tn_softmax_f64)
+#define TN_PAR_ROWS_BWD(T, NAME, IMPL) \
+typedef struct { const T* o; const T* g; T* ga; int last; } \
+  NAME##_ctx; \
+static void NAME##_range(void* vctx, int begin, int end) { \
+  NAME##_ctx* x = (NAME##_ctx*)vctx; \
+  IMPL(x->o + (long)begin * x->last, x->g + (long)begin * x->last, \
+       x->ga + (long)begin * x->last, end - begin, x->last); \
+} \
+static void NAME(const T* o, const T* g, T* ga, int rows, \
+                 int last) { \
+  NAME##_ctx ctx; \
+  ctx.o = o; ctx.g = g; ctx.ga = ga; ctx.last = last; \
+  int threads = tn_gemm_threads(); \
+  if ((long long)rows * last < 2097152 || threads <= 1 || \
+      !tn_ew_threads_ok()) { \
+    IMPL(o, g, ga, rows, last); \
+    return; \
+  } \
+  int want = threads * 2; \
+  int chunk = (rows + want - 1) / want; \
+  if (chunk < 1) chunk = 1; \
+  tn_range_ctx rc; \
+  rc.fn = NAME##_range; rc.ctx = &ctx; rc.n = rows; \
+  rc.chunk = chunk; \
+  tn_parfor(tn_range_task, &rc, (rows + chunk - 1) / chunk, \
+            (long long)rows * last); \
+}
+TN_PAR_ROWS_BWD(float, tn_softmax_f32_bwd_par, tn_softmax_f32_bwd)
+TN_PAR_ROWS_BWD(double, tn_softmax_f64_bwd_par, tn_softmax_f64_bwd)
+#define TN_PAR_SUM_LAST(T, NAME, IMPL) \
+typedef struct { const T* a; T* o; int last; T scale; } \
+  NAME##_ctx; \
+static void NAME##_range(void* vctx, int begin, int end) { \
+  NAME##_ctx* x = (NAME##_ctx*)vctx; \
+  IMPL(x->a + (long)begin * x->last, x->o + begin, end - begin, \
+       x->last, x->scale); \
+} \
+static void NAME(const T* a, T* o, int rows, int last, T scale) { \
+  NAME##_ctx ctx; \
+  ctx.a = a; ctx.o = o; ctx.last = last; ctx.scale = scale; \
+  int threads = tn_gemm_threads(); \
+  if ((long long)rows * last < 2097152 || threads <= 1 || \
+      !tn_ew_threads_ok()) { \
+    IMPL(a, o, rows, last, scale); \
+    return; \
+  } \
+  int want = threads * 2; \
+  int chunk = (rows + want - 1) / want; \
+  if (chunk < 1) chunk = 1; \
+  tn_range_ctx rc; \
+  rc.fn = NAME##_range; rc.ctx = &ctx; rc.n = rows; \
+  rc.chunk = chunk; \
+  tn_parfor(tn_range_task, &rc, (rows + chunk - 1) / chunk, \
+            (long long)rows * last); \
+}
+TN_PAR_SUM_LAST(float, tn_red_f32_sum_last_par, tn_red_f32_sum_last)
+TN_PAR_SUM_LAST(double, tn_red_f64_sum_last_par, tn_red_f64_sum_last)
+TN_PAR_ROWS(float, tn_red_f32_max_last_val_par,
+            tn_red_f32_max_last_val)
+TN_PAR_ROWS(double, tn_red_f64_max_last_val_par,
+            tn_red_f64_max_last_val)
 """.}
 
 proc tnBinF32(op, mode: cint, a, b, o: ptr UncheckedArray[float32],
-              n, modv: cint) {.importc: "tn_bin_f32", nodecl.}
+              n, modv: cint) {.importc: "tn_bin_f32_par", nodecl.}
 proc tnBinF64(op, mode: cint, a, b, o: ptr UncheckedArray[float64],
-              n, modv: cint) {.importc: "tn_bin_f64", nodecl.}
+              n, modv: cint) {.importc: "tn_bin_f64_par", nodecl.}
 proc tnBinBwdF32(op, mode: cint, a, b, g, ga, gb: ptr UncheckedArray[float32],
                  n, modv, doA, doB: cint)
-  {.importc: "tn_bin_bwd_f32", nodecl.}
+  {.importc: "tn_bin_bwd_f32_par", nodecl.}
 proc tnBinBwdF64(op, mode: cint, a, b, g, ga, gb: ptr UncheckedArray[float64],
                  n, modv, doA, doB: cint)
-  {.importc: "tn_bin_bwd_f64", nodecl.}
+  {.importc: "tn_bin_bwd_f64_par", nodecl.}
 proc tnUnaryF32(op: cint, a, o: ptr UncheckedArray[float32], n: cint,
-                s: float32) {.importc: "tn_unary_f32", nodecl.}
+                s: float32) {.importc: "tn_unary_f32_par", nodecl.}
 proc tnUnaryF64(op: cint, a, o: ptr UncheckedArray[float64], n: cint,
-                s: float64) {.importc: "tn_unary_f64", nodecl.}
+                s: float64) {.importc: "tn_unary_f64_par", nodecl.}
 proc tnUnaryBwdF32(op: cint, a, g, ga: ptr UncheckedArray[float32],
                    n: cint, s: float32)
-  {.importc: "tn_unary_f32_bwd", nodecl.}
+  {.importc: "tn_unary_f32_bwd_par", nodecl.}
 proc tnUnaryBwdF64(op: cint, a, g, ga: ptr UncheckedArray[float64],
                    n: cint, s: float64)
-  {.importc: "tn_unary_f64_bwd", nodecl.}
+  {.importc: "tn_unary_f64_bwd_par", nodecl.}
 proc tnSoftmaxF32(a, o: ptr UncheckedArray[float32], rows, last: cint)
-  {.importc: "tn_softmax_f32", nodecl.}
+  {.importc: "tn_softmax_f32_par", nodecl.}
 proc tnSoftmaxF64(a, o: ptr UncheckedArray[float64], rows, last: cint)
-  {.importc: "tn_softmax_f64", nodecl.}
+  {.importc: "tn_softmax_f64_par", nodecl.}
 proc tnSoftmaxBwdF32(o, g, ga: ptr UncheckedArray[float32],
                      rows, last: cint)
-  {.importc: "tn_softmax_f32_bwd", nodecl.}
+  {.importc: "tn_softmax_f32_bwd_par", nodecl.}
 proc tnSoftmaxBwdF64(o, g, ga: ptr UncheckedArray[float64],
                      rows, last: cint)
-  {.importc: "tn_softmax_f64_bwd", nodecl.}
+  {.importc: "tn_softmax_f64_bwd_par", nodecl.}
 
 proc binKernel[T](op, mode: int, a, b, o: ptr UncheckedArray[T],
                   n, modv: int) =
@@ -1559,10 +1777,10 @@ proc tnSumAllF64(a: ptr UncheckedArray[float64], n: cint,
   {.importc: "tn_red_f64_sum_all", nodecl.}
 proc tnSumLastF32(a, o: ptr UncheckedArray[float32], rows, last: cint,
                   scale: float32)
-  {.importc: "tn_red_f32_sum_last", nodecl.}
+  {.importc: "tn_red_f32_sum_last_par", nodecl.}
 proc tnSumLastF64(a, o: ptr UncheckedArray[float64], rows, last: cint,
                   scale: float64)
-  {.importc: "tn_red_f64_sum_last", nodecl.}
+  {.importc: "tn_red_f64_sum_last_par", nodecl.}
 proc tnSumFirstF32(a, o: ptr UncheckedArray[float32], rows, cols: cint,
                    scale: float32)
   {.importc: "tn_red_f32_sum_first", nodecl.}
@@ -1649,9 +1867,9 @@ proc maxFirstKernel[T](a, o: ptr UncheckedArray[T],
     tnMaxFirstF64(a, o, arg, rows.cint, cols.cint)
 
 proc tnMaxLastValF32(a, o: ptr UncheckedArray[float32], rows, last: cint)
-  {.importc: "tn_red_f32_max_last_val", nodecl.}
+  {.importc: "tn_red_f32_max_last_val_par", nodecl.}
 proc tnMaxLastValF64(a, o: ptr UncheckedArray[float64], rows, last: cint)
-  {.importc: "tn_red_f64_max_last_val", nodecl.}
+  {.importc: "tn_red_f64_max_last_val_par", nodecl.}
 proc tnMaxFirstValF32(a, o: ptr UncheckedArray[float32], rows, cols: cint)
   {.importc: "tn_red_f32_max_first_val", nodecl.}
 proc tnMaxFirstValF64(a, o: ptr UncheckedArray[float64], rows, cols: cint)
@@ -2370,7 +2588,7 @@ proc batchGradBase[T](t: Tensor[T], batchIdx: seq[int],
 #define TN_RESTRICT __restrict__
 #endif
 
-static int tn_gemm_threads(void) {
+int tn_gemm_threads(void) {
   static int cached = -1;
   if (cached < 0) {
     cached = 1;
@@ -2388,8 +2606,6 @@ static int tn_gemm_threads(void) {
   }
   return cached;
 }
-
-typedef void (*tn_task_fn)(void* ctx, int task);
 
 #ifdef TN_USE_POOL
 /* Pool preguiçoso: criado no primeiro GEMM grande. Um job por vez
@@ -2440,7 +2656,7 @@ static void* tn_pool_worker(void* arg) {
   }
   return 0;
 }
-static void tn_parfor(tn_task_fn fn, void* ctx, int ntasks,
+void tn_parfor(tn_task_fn fn, void* ctx, int ntasks,
                       long long work) {
   if (ntasks <= 1 || work < 2097152 || tn_gemm_threads() <= 1 ||
       tn_in_pool_worker) {
@@ -2480,7 +2696,7 @@ static void tn_parfor(tn_task_fn fn, void* ctx, int ntasks,
   pthread_mutex_unlock(&tn_pool.job_mu);
 }
 #else
-static void tn_parfor(tn_task_fn fn, void* ctx, int ntasks,
+void tn_parfor(tn_task_fn fn, void* ctx, int ntasks,
                       long long work) {
   if (ntasks <= 1 || work < 2097152 || tn_gemm_threads() <= 1) {
     for (int t = 0; t < ntasks; t++) fn(ctx, t);

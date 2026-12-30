@@ -395,38 +395,222 @@ static void NAME(const T* __restrict__ x, \
 }
 TN_RMS_BWD(float, tn_rms_bwd_f32)
 TN_RMS_BWD(double, tn_rms_bwd_f64)
+
+/* LN/RMS com threads por linha (pool do tensor.nim). Forward:
+   linhas disjuntas. Backward: dgamma/dbeta acumulam entre linhas,
+   entao cada tarefa tem buffer parcial proprio e o fim reduz.
+   Limiar 2M elementos, TORCHNIM_EW_THREADS=0 desliga (mesma
+   regra do elementwise). */
+#include <stdlib.h>
+typedef void (*tn_task_fn)(void* ctx, int task);
+void tn_parfor(tn_task_fn fn, void* ctx, int ntasks, long long work);
+int tn_gemm_threads(void);
+static int tn_nn_par_ok(long long elems) {
+  const char* e = getenv("TORCHNIM_EW_THREADS");
+  if (e && e[0] == '0') return 0;
+  return elems >= 2097152 && tn_gemm_threads() > 1;
+}
+static int tn_nn_chunk(int rows) {
+  int want = tn_gemm_threads() * 2;
+  int chunk = (rows + want - 1) / want;
+  return chunk < 1 ? 1 : chunk;
+}
+#define TN_LN_FWD_PAR(T, NAME, IMPL) \
+typedef struct { \
+  const T* x; const T* gamma; const T* beta; \
+  T* y; T* mu; T* rstd; int rows, cols, chunk; double eps; \
+} NAME##_ctx; \
+static void NAME##_task(void* vctx, int task) { \
+  NAME##_ctx* c = (NAME##_ctx*)vctx; \
+  int begin = task * c->chunk; \
+  int end = begin + c->chunk < c->rows ? begin + c->chunk \
+                                       : c->rows; \
+  if (begin >= end) return; \
+  IMPL(c->x + (long)begin * c->cols, c->gamma, c->beta, \
+       c->y + (long)begin * c->cols, c->mu + begin, \
+       c->rstd + begin, end - begin, c->cols, c->eps); \
+} \
+static void NAME(const T* x, const T* gamma, const T* beta, \
+                 T* y, T* mu, T* rstd, int rows, int cols, \
+                 double eps) { \
+  if (!tn_nn_par_ok((long long)rows * cols)) { \
+    IMPL(x, gamma, beta, y, mu, rstd, rows, cols, eps); \
+    return; \
+  } \
+  NAME##_ctx c; \
+  c.x = x; c.gamma = gamma; c.beta = beta; c.y = y; \
+  c.mu = mu; c.rstd = rstd; c.rows = rows; c.cols = cols; \
+  c.chunk = tn_nn_chunk(rows); c.eps = eps; \
+  tn_parfor(NAME##_task, &c, (rows + c.chunk - 1) / c.chunk, \
+            (long long)rows * cols); \
+}
+TN_LN_FWD_PAR(float, tn_ln_fwd_f32_par, tn_ln_fwd_f32)
+TN_LN_FWD_PAR(double, tn_ln_fwd_f64_par, tn_ln_fwd_f64)
+#define TN_RMS_FWD_PAR(T, NAME, IMPL) \
+typedef struct { \
+  const T* x; const T* gamma; T* y; T* rstd; \
+  int rows, cols, chunk; double eps; \
+} NAME##_ctx; \
+static void NAME##_task(void* vctx, int task) { \
+  NAME##_ctx* c = (NAME##_ctx*)vctx; \
+  int begin = task * c->chunk; \
+  int end = begin + c->chunk < c->rows ? begin + c->chunk \
+                                       : c->rows; \
+  if (begin >= end) return; \
+  IMPL(c->x + (long)begin * c->cols, c->gamma, \
+       c->y + (long)begin * c->cols, c->rstd + begin, \
+       end - begin, c->cols, c->eps); \
+} \
+static void NAME(const T* x, const T* gamma, T* y, T* rstd, \
+                 int rows, int cols, double eps) { \
+  if (!tn_nn_par_ok((long long)rows * cols)) { \
+    IMPL(x, gamma, y, rstd, rows, cols, eps); \
+    return; \
+  } \
+  NAME##_ctx c; \
+  c.x = x; c.gamma = gamma; c.y = y; c.rstd = rstd; \
+  c.rows = rows; c.cols = cols; \
+  c.chunk = tn_nn_chunk(rows); c.eps = eps; \
+  tn_parfor(NAME##_task, &c, (rows + c.chunk - 1) / c.chunk, \
+            (long long)rows * cols); \
+}
+TN_RMS_FWD_PAR(float, tn_rms_fwd_f32_par, tn_rms_fwd_f32)
+TN_RMS_FWD_PAR(double, tn_rms_fwd_f64_par, tn_rms_fwd_f64)
+#define TN_LN_BWD_PAR(T, NAME, IMPL) \
+typedef struct { \
+  const T* x; const T* gamma; const T* g; \
+  const T* mu; const T* rstd; T* gx; \
+  T* partials; int rows, cols, chunk; \
+  int do_x, do_gamma, do_beta; \
+} NAME##_ctx; \
+static void NAME##_task(void* vctx, int task) { \
+  NAME##_ctx* c = (NAME##_ctx*)vctx; \
+  int begin = task * c->chunk; \
+  int end = begin + c->chunk < c->rows ? begin + c->chunk \
+                                       : c->rows; \
+  if (begin >= end) return; \
+  T* dg = c->partials + (long)task * 2 * c->cols; \
+  T* db = dg + c->cols; \
+  for (int j = 0; j < 2 * c->cols; j++) dg[j] = 0; \
+  IMPL(c->x + (long)begin * c->cols, c->gamma, \
+       c->g + (long)begin * c->cols, c->mu + begin, \
+       c->rstd + begin, \
+       c->gx ? c->gx + (long)begin * c->cols : c->gx, \
+       dg, db, end - begin, c->cols, \
+       c->do_x, c->do_gamma, c->do_beta); \
+} \
+static void NAME(const T* x, const T* gamma, const T* g, \
+                 const T* mu, const T* rstd, T* gx, \
+                 T* dgamma, T* dbeta, int rows, int cols, \
+                 int do_x, int do_gamma, int do_beta) { \
+  if (!tn_nn_par_ok((long long)rows * cols) || \
+      (!do_gamma && !do_beta)) { \
+    if (tn_nn_par_ok((long long)rows * cols) && do_x && \
+        !do_gamma && !do_beta) { \
+      /* so dx: linhas disjuntas, sem parcial */ \
+    } else { \
+      IMPL(x, gamma, g, mu, rstd, gx, dgamma, dbeta, rows, \
+           cols, do_x, do_gamma, do_beta); \
+      return; \
+    } \
+  } \
+  int chunk = tn_nn_chunk(rows); \
+  int ntasks = (rows + chunk - 1) / chunk; \
+  T* partials = (T*)malloc(sizeof(T) * (long)ntasks * 2 * cols); \
+  NAME##_ctx c; \
+  c.x = x; c.gamma = gamma; c.g = g; c.mu = mu; c.rstd = rstd; \
+  c.gx = gx; c.partials = partials; c.rows = rows; \
+  c.cols = cols; c.chunk = chunk; \
+  c.do_x = do_x; c.do_gamma = do_gamma; c.do_beta = do_beta; \
+  tn_parfor(NAME##_task, &c, ntasks, (long long)rows * cols); \
+  for (int t = 0; t < ntasks; t++) { \
+    T* dg = partials + (long)t * 2 * cols; \
+    if (do_gamma) \
+      for (int j = 0; j < cols; j++) dgamma[j] += dg[j]; \
+    if (do_beta) \
+      for (int j = 0; j < cols; j++) dbeta[j] += dg[cols + j]; \
+  } \
+  free(partials); \
+}
+TN_LN_BWD_PAR(float, tn_ln_bwd_f32_par, tn_ln_bwd_f32)
+TN_LN_BWD_PAR(double, tn_ln_bwd_f64_par, tn_ln_bwd_f64)
+#define TN_RMS_BWD_PAR(T, NAME, IMPL) \
+typedef struct { \
+  const T* x; const T* gamma; const T* g; const T* rstd; \
+  T* gx; T* partials; int rows, cols, chunk; \
+  int do_x, do_gamma; \
+} NAME##_ctx; \
+static void NAME##_task(void* vctx, int task) { \
+  NAME##_ctx* c = (NAME##_ctx*)vctx; \
+  int begin = task * c->chunk; \
+  int end = begin + c->chunk < c->rows ? begin + c->chunk \
+                                       : c->rows; \
+  if (begin >= end) return; \
+  T* dg = c->partials + (long)task * c->cols; \
+  for (int j = 0; j < c->cols; j++) dg[j] = 0; \
+  IMPL(c->x + (long)begin * c->cols, c->gamma, \
+       c->g + (long)begin * c->cols, c->rstd + begin, \
+       c->gx ? c->gx + (long)begin * c->cols : c->gx, dg, \
+       end - begin, c->cols, c->do_x, c->do_gamma); \
+} \
+static void NAME(const T* x, const T* gamma, const T* g, \
+                 const T* rstd, T* gx, T* dgamma, \
+                 int rows, int cols, int do_x, int do_gamma) { \
+  if (!tn_nn_par_ok((long long)rows * cols)) { \
+    IMPL(x, gamma, g, rstd, gx, dgamma, rows, cols, do_x, \
+         do_gamma); \
+    return; \
+  } \
+  int chunk = tn_nn_chunk(rows); \
+  int ntasks = (rows + chunk - 1) / chunk; \
+  T* partials = (T*)malloc(sizeof(T) * (long)ntasks * cols); \
+  NAME##_ctx c; \
+  c.x = x; c.gamma = gamma; c.g = g; c.rstd = rstd; \
+  c.gx = gx; c.partials = partials; c.rows = rows; \
+  c.cols = cols; c.chunk = chunk; \
+  c.do_x = do_x; c.do_gamma = do_gamma; \
+  tn_parfor(NAME##_task, &c, ntasks, (long long)rows * cols); \
+  if (do_gamma) \
+    for (int t = 0; t < ntasks; t++) { \
+      T* dg = partials + (long)t * cols; \
+      for (int j = 0; j < cols; j++) dgamma[j] += dg[j]; \
+    } \
+  free(partials); \
+}
+TN_RMS_BWD_PAR(float, tn_rms_bwd_f32_par, tn_rms_bwd_f32)
+TN_RMS_BWD_PAR(double, tn_rms_bwd_f64_par, tn_rms_bwd_f64)
 """.}
 
 proc tnLnFwdF32(x, gamma, beta, y, mu, rstd:
                   ptr UncheckedArray[float32],
                 rows, cols: cint, eps: float64)
-  {.importc: "tn_ln_fwd_f32", nodecl.}
+  {.importc: "tn_ln_fwd_f32_par", nodecl.}
 proc tnLnFwdF64(x, gamma, beta, y, mu, rstd:
                   ptr UncheckedArray[float64],
                 rows, cols: cint, eps: float64)
-  {.importc: "tn_ln_fwd_f64", nodecl.}
+  {.importc: "tn_ln_fwd_f64_par", nodecl.}
 proc tnLnBwdF32(x, gamma, g, mu, rstd, gx, dgamma, dbeta:
                   ptr UncheckedArray[float32],
                 rows, cols: cint, doX, doGamma, doBeta: cint)
-  {.importc: "tn_ln_bwd_f32", nodecl.}
+  {.importc: "tn_ln_bwd_f32_par", nodecl.}
 proc tnLnBwdF64(x, gamma, g, mu, rstd, gx, dgamma, dbeta:
                   ptr UncheckedArray[float64],
                 rows, cols: cint, doX, doGamma, doBeta: cint)
-  {.importc: "tn_ln_bwd_f64", nodecl.}
+  {.importc: "tn_ln_bwd_f64_par", nodecl.}
 proc tnRmsFwdF32(x, gamma, y, rstd: ptr UncheckedArray[float32],
                  rows, cols: cint, eps: float64)
-  {.importc: "tn_rms_fwd_f32", nodecl.}
+  {.importc: "tn_rms_fwd_f32_par", nodecl.}
 proc tnRmsFwdF64(x, gamma, y, rstd: ptr UncheckedArray[float64],
                  rows, cols: cint, eps: float64)
-  {.importc: "tn_rms_fwd_f64", nodecl.}
+  {.importc: "tn_rms_fwd_f64_par", nodecl.}
 proc tnRmsBwdF32(x, gamma, g, rstd, gx, dgamma:
                    ptr UncheckedArray[float32],
                  rows, cols: cint, doX, doGamma: cint)
-  {.importc: "tn_rms_bwd_f32", nodecl.}
+  {.importc: "tn_rms_bwd_f32_par", nodecl.}
 proc tnRmsBwdF64(x, gamma, g, rstd, gx, dgamma:
                    ptr UncheckedArray[float64],
                  rows, cols: cint, doX, doGamma: cint)
-  {.importc: "tn_rms_bwd_f64", nodecl.}
+  {.importc: "tn_rms_bwd_f64_par", nodecl.}
 
 type
   LayerNorm*[T: float32 | float64] = object
