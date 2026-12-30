@@ -104,6 +104,19 @@ Depois, no seu código: `import torchnim`.
   448,8 → **2,3**, max última dim 291,7 → **1,3**, mul fwd+bwd
   54,8 → **18,3**. Parte do ganho é a retenção do grafo sumir (com
   `freeGraph` manual o add antigo já caía para ~10 ms).
+  **Fusão gerada em compilação (2026-12-30, caminho Nim):**
+  `fused1/2/3(a, b, c, expressão)` é template: a expressão vira um
+  laço especializado na forma/dtype da chamada, sem grafo, sem
+  dispatch em runtime e sem tensor intermediário — o que o eager
+  paga por op, o Nim resolve compilando. CPU, mesmo shape,
+  contíguo, sem gradiente (inferência). Bench
+  `benchmarks/bench_fused_cpu.nim` (cpu-time, 8M f32, host
+  disputado): `a*b+c` eager 17,1–19,2 → **fundido 8,9–10,1 ms
+  cpu**, `relu(a+b)` 15,1–16,4 → **8,7–10,1**; já transcendente
+  fundido escalar **perde** (`tanh(a+b)` 27,0 eager libmvec vs
+  188–193 fundido) — para isso o kernel certo é a unária vetorizada
+  (nova `silu`: `a*sigmoid(a)` 27,2 → **18,3 ms cpu** num kernel
+  só). `empty` (sem inicializar, como `torch.empty`) entrou junto.
   **Otimizadores CPU (2026-12-30):** Adam/AdamW/SGD eram laço Nim
   escalar (Adam com matemática float64 por elemento); agora são
   kernels C emitidos com `restrict` e variante resolvida fora do

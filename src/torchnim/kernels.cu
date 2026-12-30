@@ -70,6 +70,7 @@ __device__ __forceinline__ T unaryF(int op, T x, T s) {
     case 8: return -x;
     case 9: return x + s;
     case 11: return pow((T)x, s);
+    case 12: return x / (T(1.0) + exp((T)-x));
     default: return x * s;
   }
 }
@@ -93,6 +94,8 @@ __device__ __forceinline__ T unaryDf(int op, T x, T s) {
     case 8: return -T(1.0);
     case 9: return T(1.0);
     case 11: return s * pow((T)x, s - T(1.0));
+    case 12: { T v = T(1.0) / (T(1.0) + exp((T)-x));
+               return v * (T(1.0) + x * (T(1.0) - v)); }
     default: return s;
   }
 }

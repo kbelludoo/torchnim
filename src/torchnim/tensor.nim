@@ -326,6 +326,11 @@ proc zeros*[T](shape: openArray[int], requiresGrad = false): Tensor[T] =
 proc zeros*(rows, cols: int, requiresGrad = false): Tensor[float64] =
   zeros[float64](@[rows, cols], requiresGrad)
 
+proc empty*[T](shape: openArray[int]): Tensor[T] =
+  ## Como `torch.empty`: aloca sem inicializar (o chamador escreve
+  ## todos os elementos antes de ler). Sem gradiente.
+  fromData(@shape, newSeqUninit[T](numel(shape)), false)
+
 proc ones*[T](shape: openArray[int], requiresGrad = false): Tensor[T] =
   var data = newSeq[T](numel(shape))
   for i in 0 ..< data.len: data[i] = T(1)
@@ -767,7 +772,8 @@ proc expand*[T](t: Tensor[T], shape: openArray[int]): Tensor[T] =
 # binary mode: 0 ambos cheios, 1 b sufixo, 2 a sufixo,
 #              3 b escalar por linha, 4 a escalar por linha.
 # unary op: 0 relu, 1 gelu, 2 tanh, 3 sigmoid, 4 exp, 5 log,
-#           6 sqrt, 7 abs, 8 neg, 9 +escalar, 10 *escalar.
+#           6 sqrt, 7 abs, 8 neg, 9 +escalar, 10 *escalar,
+#           11 pow (CUDA), 12 silu.
 # Transcendentais: libmvec AVX2 (glibc) quando presente, com
 # fallback escalar do libm; erro ~1 ulp (ver cabeçalho do módulo).
 # sqrt vetoriza com instrução exata (sqrtps/sqrtpd), sem errno.
@@ -921,6 +927,8 @@ static void NAME##_scalar(int op, const T* __restrict__ a, \
     case 7: for (int i = 0; i < n; i++) o[i] = FABS(a[i]); break; \
     case 8: for (int i = 0; i < n; i++) o[i] = -a[i]; break; \
     case 9: for (int i = 0; i < n; i++) o[i] = a[i] + s; break; \
+    case 12: for (int i = 0; i < n; i++) { T x = a[i]; \
+               o[i] = x / ((T)1 + EXP(-x)); } break; \
     default: for (int i = 0; i < n; i++) o[i] = a[i] * s; break; \
   } \
 } \
@@ -954,6 +962,10 @@ static void NAME##_bwd_scalar(int op, const T* __restrict__ a, \
             } break; \
     case 8: for (int i = 0; i < n; i++) ga[i] += g[i] * (T)-1; break; \
     case 9: for (int i = 0; i < n; i++) ga[i] += g[i] * (T)1; break; \
+    case 12: for (int i = 0; i < n; i++) { T x = a[i]; \
+               T v = (T)1 / ((T)1 + EXP(-x)); \
+               ga[i] += g[i] * (v * ((T)1 + x * ((T)1 - v))); \
+             } break; \
     default: for (int i = 0; i < n; i++) ga[i] += g[i] * s; break; \
   } \
 }
@@ -986,6 +998,8 @@ static void tn_unary_f32_vec(int op, const float* __restrict__ a,
       case 3: y = _mm256_div_ps(one, _mm256_add_ps(one,
                     tn_vexpf(_mm256_sub_ps(zero, x)))); break;
       case 4: y = tn_vexpf(x); break;
+      case 12: y = _mm256_div_ps(x, _mm256_add_ps(one,
+                    tn_vexpf(_mm256_sub_ps(zero, x)))); break;
       default: y = tn_vlogf(x); break; /* 5 log */
     }
     _mm256_storeu_ps(o + i, y);
@@ -1023,6 +1037,10 @@ static void tn_unary_f32_bwd_vec(int op, const float* __restrict__ a,
       case 3: { __m256 v = _mm256_div_ps(one, _mm256_add_ps(one,
                     tn_vexpf(_mm256_sub_ps(zero, x))));
         d = _mm256_mul_ps(v, _mm256_sub_ps(one, v)); break; }
+      case 12: { __m256 v = _mm256_div_ps(one, _mm256_add_ps(one,
+                    tn_vexpf(_mm256_sub_ps(zero, x))));
+        d = _mm256_mul_ps(v, _mm256_add_ps(one,
+              _mm256_mul_ps(x, _mm256_sub_ps(one, v)))); break; }
       default: d = tn_vexpf(x); break; /* 4 exp */
     }
     _mm256_storeu_ps(ga + i, _mm256_add_ps(
@@ -1050,6 +1068,8 @@ static void tn_unary_f64_vec(int op, const double* __restrict__ a,
       case 3: y = _mm256_div_pd(one, _mm256_add_pd(one,
                     tn_vexp(_mm256_sub_pd(zero, x)))); break;
       case 4: y = tn_vexp(x); break;
+      case 12: y = _mm256_div_pd(x, _mm256_add_pd(one,
+                    tn_vexp(_mm256_sub_pd(zero, x)))); break;
       default: y = tn_vlog(x); break;
     }
     _mm256_storeu_pd(o + i, y);
@@ -1087,6 +1107,10 @@ static void tn_unary_f64_bwd_vec(int op, const double* __restrict__ a,
       case 3: { __m256d v = _mm256_div_pd(one, _mm256_add_pd(one,
                     tn_vexp(_mm256_sub_pd(zero, x))));
         d = _mm256_mul_pd(v, _mm256_sub_pd(one, v)); break; }
+      case 12: { __m256d v = _mm256_div_pd(one, _mm256_add_pd(one,
+                    tn_vexp(_mm256_sub_pd(zero, x))));
+        d = _mm256_mul_pd(v, _mm256_add_pd(one,
+              _mm256_mul_pd(x, _mm256_sub_pd(one, v)))); break; }
       default: d = tn_vexp(x); break;
     }
     _mm256_storeu_pd(ga + i, _mm256_add_pd(
@@ -1099,7 +1123,7 @@ static void tn_unary_f64_bwd_vec(int op, const double* __restrict__ a,
 static void tn_unary_f32(int op, const float* __restrict__ a,
                          float* __restrict__ o, int n, float s) {
 #ifdef TN_VEC_MATH
-  if (op >= 1 && op <= 5 && n >= 8 && tn_vec_math_ok()) {
+  if (((op >= 1 && op <= 5) || op == 12) && n >= 8 && tn_vec_math_ok()) {
     tn_unary_f32_vec(op, a, o, n);
     return;
   }
@@ -1118,7 +1142,7 @@ static void tn_unary_f32(int op, const float* __restrict__ a,
 static void tn_unary_f64(int op, const double* __restrict__ a,
                          double* __restrict__ o, int n, double s) {
 #ifdef TN_VEC_MATH
-  if (op >= 1 && op <= 5 && n >= 4 && tn_vec_math_ok()) {
+  if (((op >= 1 && op <= 5) || op == 12) && n >= 4 && tn_vec_math_ok()) {
     tn_unary_f64_vec(op, a, o, n);
     return;
   }
@@ -1138,7 +1162,7 @@ static void tn_unary_f32_bwd(int op, const float* __restrict__ a,
                              const float* __restrict__ g,
                              float* __restrict__ ga, int n, float s) {
 #ifdef TN_VEC_MATH
-  if (op >= 1 && op <= 4 && n >= 8 && tn_vec_math_ok()) {
+  if (((op >= 1 && op <= 4) || op == 12) && n >= 8 && tn_vec_math_ok()) {
     tn_unary_f32_bwd_vec(op, a, g, ga, n);
     return;
   }
@@ -1149,7 +1173,7 @@ static void tn_unary_f64_bwd(int op, const double* __restrict__ a,
                              const double* __restrict__ g,
                              double* __restrict__ ga, int n, double s) {
 #ifdef TN_VEC_MATH
-  if (op >= 1 && op <= 4 && n >= 4 && tn_vec_math_ok()) {
+  if (((op >= 1 && op <= 4) || op == 12) && n >= 4 && tn_vec_math_ok()) {
     tn_unary_f64_bwd_vec(op, a, g, ga, n);
     return;
   }
@@ -1690,6 +1714,10 @@ proc tanh*[T](a: Tensor[T]): Tensor[T] = unaryOp(a, 2)
 
 proc sigmoid*[T](a: Tensor[T]): Tensor[T] = unaryOp(a, 3)
 
+proc silu*[T](a: Tensor[T]): Tensor[T] =
+  ## x * sigmoid(x) num kernel só (bloco LLM/SwiGLU), como F.silu.
+  unaryOp(a, 12)
+
 proc exp*[T](a: Tensor[T]): Tensor[T] = unaryOp(a, 4)
 
 proc log*[T](a: Tensor[T]): Tensor[T] = unaryOp(a, 5)
@@ -1713,6 +1741,68 @@ proc clamp*[T](a: Tensor[T], lo, hi: float64): Tensor[T] =
   unary(a, proc (x: T): T = min(max(x, T(lo)), T(hi)),
            proc (x: T): T =
              (if x > T(lo) and x < T(hi): T(1) else: T(0)))
+
+# Fusão elementwise gerada em tempo de compilação (caminho próprio
+# do Nim): o template recebe a expressão e gera UM laço especializado
+# na forma/dtype da chamada — sem grafo, sem dispatch em runtime,
+# sem tensor intermediário nem alocação extra, que é o que o eager
+# (nosso e o do PyTorch) paga por op. A expressão usa x (e y, z)
+# como o elemento de cada entrada:
+#   let y = fused3(a, b, c, x * y + z)      # a*b+c num passe só
+#   let r = fused2(a, b, max(x + y, T(0)))  # relu(a+b)
+# Limites declarados: CPU, mesmo shape, contíguo, SEM gradiente
+# (inferência; com gradiente use as ops normais). A expressão é
+# código Nim comum: pode chamar math.tanh etc. (escalar; para
+# transcendentais grandes o libmvec das ops unárias pode vencer —
+# medido no bench).
+template fused1*[T](a: Tensor[T], expr: untyped): Tensor[T] =
+  block:
+    doAssert a.device == devCpu and a.isContiguous and
+             not a.requiresGrad,
+      "fused1: CPU contíguo sem gradiente"
+    let outT = empty[T](a.shape)
+    let pa = a.dataPtr
+    let po = outT.dataPtr
+    for i in 0 ..< a.numel:
+      let x {.inject.} = pa[i]
+      po[i] = T(expr)
+    outT
+
+template fused2*[T](a, b: Tensor[T], expr: untyped): Tensor[T] =
+  block:
+    doAssert a.device == devCpu and a.isContiguous and
+             b.isContiguous and a.shape == b.shape and
+             not a.requiresGrad and not b.requiresGrad,
+      "fused2: CPU contíguo, mesmo shape, sem gradiente"
+    let outT = empty[T](a.shape)
+    let pa = a.dataPtr
+    let pb = b.dataPtr
+    let po = outT.dataPtr
+    for i in 0 ..< a.numel:
+      let x {.inject.} = pa[i]
+      let y {.inject.} = pb[i]
+      po[i] = T(expr)
+    outT
+
+template fused3*[T](a, b, c: Tensor[T], expr: untyped): Tensor[T] =
+  block:
+    doAssert a.device == devCpu and a.isContiguous and
+             b.isContiguous and c.isContiguous and
+             a.shape == b.shape and a.shape == c.shape and
+             not a.requiresGrad and not b.requiresGrad and
+             not c.requiresGrad,
+      "fused3: CPU contíguo, mesmo shape, sem gradiente"
+    let outT = empty[T](a.shape)
+    let pa = a.dataPtr
+    let pb = b.dataPtr
+    let pc = c.dataPtr
+    let po = outT.dataPtr
+    for i in 0 ..< a.numel:
+      let x {.inject.} = pa[i]
+      let y {.inject.} = pb[i]
+      let z {.inject.} = pc[i]
+      po[i] = T(expr)
+    outT
 
 proc binary[T](a, b: Tensor[T], f, da, db: proc (x, y: T): T,
                op = -1): Tensor[T] =

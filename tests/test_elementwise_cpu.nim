@@ -168,3 +168,40 @@ suite "elementwise/redução CPU":
     var gsum = 0.0
     for i in 0 ..< a.numel: gsum += abs(float64(a.grad[i]))
     check gsum > 0.0
+
+  test "fused1/2/3 gerados em compilação == eager; empty":
+    var rng = initRand(8)
+    let a = randn[float32](@[1000], rng, 0.5, false)
+    let b = randn[float32](@[1000], rng, 0.5, false)
+    let c = randn[float32](@[1000], rng, 0.5, false)
+    let y = fused3(a, b, c, x * y + z)
+    let ye = a * b + c
+    check y.grad.len == 0
+    for i in 0 ..< 1000:
+      check abs(float64(y.getFlat(i)) - float64(ye.getFlat(i))) < 1e-6
+    let r = fused2(a, b, max(x + y, 0'f32))
+    let re = relu(a + b)
+    for i in 0 ..< 1000:
+      check r.getFlat(i) == re.getFlat(i)
+    let e = empty[float32](@[4])
+    check e.shape == @[4]
+    check e.grad.len == 0
+
+  test "silu == x*sigmoid(x), gradcheck numérico":
+    var rng = initRand(9)
+    let a = randn[float64](@[50], rng, 1.0, true)
+    let y = silu(a)
+    let ye = a * sigmoid(a)
+    for i in 0 ..< 50:
+      check abs(float64(y.getFlat(i)) - float64(ye.getFlat(i))) < 1e-12
+    zeroGrad([a])
+    sum(y).backward()
+    for i in [0, 7, 49]:
+      let h = 1e-6
+      let orig = a.getFlat(i)
+      a.setFlat(i, orig + h)
+      let lp = sum(silu(a)).item
+      a.setFlat(i, orig - h)
+      let lm = sum(silu(a)).item
+      a.setFlat(i, orig)
+      check abs(float64(a.grad[i]) - (lp - lm) / (2 * h)) < 1e-6
