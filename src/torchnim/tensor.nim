@@ -38,6 +38,19 @@ import ./cuda as cudabackend
 # anterior a ~2013). Sem as flags o código continua correto, só mais
 # lento. macOS fica fora das threads (clang sem libomp padrão).
 # Número de threads: OMP_NUM_THREADS ou núcleos online.
+#
+# Elementwise/redução CPU: op sem gradiente NÃO monta grafo nem aloca
+# grad (como inferência no PyTorch) — antes cada saída segurava um
+# ciclo nó<->closure com data+grad zerados, e um laço de inferência
+# acumulava ~3x o tamanho da saída por iteração até o coletor ORC
+# passar (medido: add 8M f32, RSS +96 MB/rep e cpu_ms ~199 contra
+# ~10 com freeGraph manual). Saída que o kernel sobrescreve inteira
+# nasce sem zero (newSeqUninit). Transcendentais (tanh/exp/log e os
+# compostos sigmoid/gelu/softmax) usam libmvec AVX2 no Linux/glibc
+# (dlopen, fallback escalar; erro ~1 ulp contra o libm
+# escalar, como o Sleef do PyTorch; TORCHNIM_NO_VEC_MATH=1 desliga).
+# Soma grande vetoriza com acumuladores em registrador: a ordem de
+# soma muda (erro menor ou igual ao da soma sequencial, em geral).
 when not defined(vcc) and not defined(macosx) and
      not defined(torchnimNoThreads):
   {.passC: "-fopenmp".}
@@ -140,9 +153,50 @@ proc newTensor[T](shape: seq[int], storage: Storage[T], strides: seq[int],
                   offset: int, requiresGrad: bool,
                   device = devCpu): Tensor[T] =
   inc nextId
+  # grad só nasce (zerado) para quem pede gradiente: tensor de
+  # inferência não paga alocação+zero do tamanho dos dados, e
+  # `t.grad` fica vazio (como o `.grad is None` do PyTorch).
+  # `ensureGrad` materializa sob demanda (backward, zeroGrad,
+  # otimizador, ou requiresGrad ligado à mão depois da criação).
   Tensor[T](id: nextId, shape: shape, strides: strides, offset: offset,
-            storage: storage, grad: newSeq[T](numel(shape)),
+            storage: storage,
+            grad: if requiresGrad: newSeq[T](numel(shape))
+                  else: newSeq[T](),
             device: device, requiresGrad: requiresGrad)
+
+proc ensureGrad*[T](t: Tensor[T]) =
+  ## Garante `t.grad` alocado e zerado se ainda não existir.
+  if t.grad.len != t.numel:
+    t.grad = newSeq[T](t.numel)
+
+proc gradAddr[T](t: Tensor[T]): ptr UncheckedArray[T] =
+  ## Endereço do grad, ou nil se não alocado (pai sem gradiente:
+  ## kernel de backward não dereferencia o lado desligado).
+  if t.grad.len == 0:
+    nil
+  else:
+    cast[ptr UncheckedArray[T]](addr t.grad[0])
+
+template attachGraph[T](res: Tensor[T], ps: openArray[Tensor[T]],
+                        body: untyped) =
+  ## Liga `res` aos pais só quando o grafo pode ser usado: saída com
+  ## gradiente, ou qualquer lado na GPU (o backward/freeGraph é quem
+  ## devolve o storage temporário ao cache do allocator CUDA).
+  ## Sem gradiente na CPU não há parents nem closure: nada de ciclo
+  ## nó<->closure segurando a saída até o coletor ORC passar, e a
+  ## memória volta por refcount assim que o usuário solta o tensor.
+  ## O corpo é o backward; `outT` (= res) fica disponível nele.
+  var tnNeedGraph = res.requiresGrad or res.device == devCuda
+  if not tnNeedGraph:
+    for tnP in ps:
+      if tnP.device == devCuda:
+        tnNeedGraph = true
+        break
+  if tnNeedGraph:
+    res.parents = @ps
+    let outT {.inject.} = res
+    res.backwardFn = proc () =
+      body
 
 proc fromData[T](shape: seq[int], data: seq[T],
                  requiresGrad = false): Tensor[T] =
@@ -209,9 +263,7 @@ proc cuda*[T](t: Tensor[T]): Tensor[T] =
   # step para o buffer voltar ao cache do allocator.
   result = fromDevData[T](src.shape, cudabackend.devUpload(src.data),
                        src.requiresGrad, temp = false)
-  result.parents = @[src]
-  let outT = result
-  result.backwardFn = proc () =
+  attachGraph(result, [src]):
     if src.requiresGrad:
       let g = cudabackend.devDownload(ensureGradDev(outT), outT.numel)
       for i in 0 ..< g.len:
@@ -232,9 +284,7 @@ proc cpu*[T](t: Tensor[T]): Tensor[T] =
   if t.device == devCpu:
     return t
   result = fromData(t.shape, t.data, t.requiresGrad)
-  result.parents = @[t]
-  let outT = result
-  result.backwardFn = proc () =
+  attachGraph(result, [t]):
     if t.requiresGrad:
       let g = cudabackend.devUpload(outT.grad)
       cudabackend.tnCudaAxpy(T(1), g, ensureGradDev(t), t.numel.cint)
@@ -349,7 +399,7 @@ proc setFlat*[T](t: Tensor[T], flat: int, v: T) =
 
 proc data*[T](t: Tensor[T]): seq[T] =
   ## Cópia dos elementos na ordem lógica (baixa da GPU se preciso).
-  result = newSeq[T](t.numel)
+  result = newSeqUninit[T](t.numel)  # cópia abaixo escreve tudo
   if t.numel == 0:
     return result
   var srcData: seq[T]
@@ -462,6 +512,10 @@ proc backward*[T](loss: Tensor[T]) =
     for p in t.parents: visit(p)
     topo.add t
   visit(loss)
+  # requiresGrad ligado à mão depois da criação: grad nasce aqui.
+  for t in topo:
+    if t.requiresGrad:
+      ensureGrad(t)
   if loss.device == devCuda:
     let ones = cudabackend.devAlloc[T](loss.numel)
     cudabackend.tnCudaFill(ones, loss.numel.cint, T(1))
@@ -491,13 +545,15 @@ proc backward*[T](loss: Tensor[T]) =
 
 proc zeroGrad*[T](params: openArray[Tensor[T]]) =
   for p in params:
-    for i in 0 ..< p.grad.len:
-      p.grad[i] = T(0)
+    ensureGrad(p)
+    if p.grad.len > 0:
+      zeroMem(addr p.grad[0], p.grad.len * sizeof(T))
     if p.gradDev != nil:
       cudabackend.devZero(p.gradDev, p.numel)
 
 proc sgdStep*[T](params: openArray[Tensor[T]], lr: float64) =
   for p in params:
+    ensureGrad(p)
     if p.device == devCuda:
       cudabackend.tnCudaAxpy(T(-lr), ensureGradDev(p), devPtr(p),
                              p.numel.cint)
@@ -514,9 +570,7 @@ proc view[T](parent: Tensor[T], shape, strides: seq[int], offset: int,
              indexMap: seq[int]): Tensor[T] =
   result = newTensor(shape, parent.storage, strides, offset,
                      parent.requiresGrad, parent.device)
-  result.parents = @[parent]
-  let outT = result
-  result.backwardFn = proc () =
+  attachGraph(result, [parent]):
     if not parent.requiresGrad:
       return
     if parent.device == devCuda:
@@ -553,7 +607,7 @@ proc permute*[T](t: Tensor[T], dims: openArray[int]): Tensor[T] =
     shape[i] = t.shape[nd]
     strides[i] = t.strides[nd]
   var indexMap: seq[int]
-  if t.device == devCpu:
+  if t.device == devCpu and t.requiresGrad:
     indexMap = newSeq[int](numel(shape))
     for flat in 0 ..< indexMap.len:
       let outIdx = unravel(flat, shape)
@@ -589,17 +643,13 @@ proc contiguous*[T](t: Tensor[T]): Tensor[T] =
       cudabackend.tnCudaStridedCopy(t.storage.dev, outDev, t.numel,
                                     t.shape, t.strides, t.offset)
       result = fromDevData[T](t.shape, outDev, t.requiresGrad)
-    result.parents = @[t]
-    let outT = result
-    result.backwardFn = proc () =
+    attachGraph(result, [t]):
       if t.requiresGrad:
         cudabackend.tnCudaAxpy(T(1), ensureGradDev(outT),
                                ensureGradDev(t), t.numel.cint)
     return result
   result = fromData(t.shape, t.data, t.requiresGrad)
-  result.parents = @[t]
-  let outT = result
-  result.backwardFn = proc () =
+  attachGraph(result, [t]):
     for i in 0 ..< outT.grad.len:
       t.grad[i] += outT.grad[i]
 
@@ -623,7 +673,8 @@ proc reshape*[T](t: Tensor[T], shape: openArray[int]): Tensor[T] =
     &"reshape de {t.shape} para {newShape} muda o numel"
   let base = if t.isContiguous: t else: contiguous(t)
   view(base, newShape, contiguousStrides(newShape), base.offset,
-       if t.device == devCpu: identityMap(t.numel) else: @[])
+       if base.device == devCpu and base.requiresGrad:
+         identityMap(t.numel) else: @[])
 
 proc squeeze*[T](t: Tensor[T], dim = -999): Tensor[T] =
   var newShape: seq[int]
@@ -653,7 +704,7 @@ proc slice*[T](t: Tensor[T], dim, start, stop: int, step = 1): Tensor[T] =
   var strides = t.strides
   strides[nd] *= step
   var indexMap: seq[int]
-  if t.device == devCpu:
+  if t.device == devCpu and t.requiresGrad:
     indexMap = newSeq[int](numel(shape))
     for flat in 0 ..< indexMap.len:
       var inIdx = unravel(flat, shape)
@@ -672,7 +723,7 @@ proc select*[T](t: Tensor[T], dim, index: int): Tensor[T] =
       shape.add t.shape[i]
       strides.add t.strides[i]
   var indexMap: seq[int]
-  if t.device == devCpu:
+  if t.device == devCpu and t.requiresGrad:
     indexMap = newSeq[int](numel(shape))
     for flat in 0 ..< indexMap.len:
       let outIdx = unravel(flat, shape)
@@ -699,7 +750,7 @@ proc expand*[T](t: Tensor[T], shape: openArray[int]): Tensor[T] =
       doAssert d == shape[i] or d == 1
       strides[i] = if d == 1: 0 else: t.strides[i - shift]
   var indexMap: seq[int]
-  if t.device == devCpu:
+  if t.device == devCpu and t.requiresGrad:
     indexMap = newSeq[int](numel(shape))
     for flat in 0 ..< indexMap.len:
       indexMap[flat] = broadcastFlat(flat, shape, t.shape)
@@ -707,109 +758,438 @@ proc expand*[T](t: Tensor[T], shape: openArray[int]): Tensor[T] =
 
 # ------------------------------------------------------------- elementwise
 
-# Kernels elementwise em C emitido (mesmo motivo do matmul: restrict
-# deixa o compilador vetorizar; closure por elemento não vetoriza).
+# Kernels elementwise/redução em C emitido (mesmo motivo do matmul:
+# restrict deixa o compilador vetorizar; closure por elemento não
+# vetoriza). O `op` é despachado FORA do laço (switch -> laço
+# especializado por op): com o op dentro, relu/abs/escalar não
+# vetorizavam e o backward pagava `%`/`/` por elemento.
 # binary op: 0 add, 1 sub, 2 mul, 3 div.
 # binary mode: 0 ambos cheios, 1 b sufixo, 2 a sufixo,
 #              3 b escalar por linha, 4 a escalar por linha.
 # unary op: 0 relu, 1 gelu, 2 tanh, 3 sigmoid, 4 exp, 5 log,
 #           6 sqrt, 7 abs, 8 neg, 9 +escalar, 10 *escalar.
+# Transcendentais: libmvec AVX2 (glibc) quando presente, com
+# fallback escalar do libm; erro ~1 ulp (ver cabeçalho do módulo).
+# sqrt vetoriza com instrução exata (sqrtps/sqrtpd), sem errno.
 {.emit: """
 #include <math.h>
-#define TN_BINOP(OP, X, Y) ((OP)==0 ? (X)+(Y) : (OP)==1 ? (X)-(Y) : \
-                            (OP)==2 ? (X)*(Y) : (X)/(Y))
-#define TN_BIN(T, NAME) \
-static void NAME(int op, int mode, const T* __restrict__ a, \
-                 const T* __restrict__ b, T* __restrict__ o, \
-                 int n, int mod) { \
+#include <stdlib.h>
+#if defined(__AVX2__) && !defined(_MSC_VER)
+#include <immintrin.h>
+#define TN_AVX2 1
+#endif
+#if defined(TN_AVX2) && defined(__linux__) && defined(__GLIBC__)
+#define TN_VEC_MATH 1
+/* libmvec (glibc >= 2.22 exp/log, >= 2.35 tanh) via dlopen: sem
+   dependencia de link (-lmvec quebraria musl/glibc antiga) e com
+   fallback escalar do libm onde ela nao existir. dlopen/dlsym
+   fracos: antes da glibc 2.34 eles moram na libdl, que pode nao
+   estar linkada -- ai o ponteiro vem NULL e fica o escalar. */
+#include <dlfcn.h>
+void* dlopen(const char*, int) __attribute__((weak));
+void* dlsym(void*, const char*) __attribute__((weak));
+typedef __m256 (*tn_vf32_fn)(__m256);
+typedef __m256d (*tn_vf64_fn)(__m256d);
+static tn_vf32_fn tn_vtanhf, tn_vexpf, tn_vlogf;
+static tn_vf64_fn tn_vtanh, tn_vexp, tn_vlog;
+static int tn_vec_math_ok(void) {
+  static int cached = -1;
+  if (cached < 0) {
+    cached = 0;
+    if (!getenv("TORCHNIM_NO_VEC_MATH") && dlopen && dlsym) {
+      void* h = dlopen("libmvec.so.1", RTLD_LAZY | RTLD_LOCAL);
+      if (h) {
+        tn_vtanhf = (tn_vf32_fn) dlsym(h, "_ZGVcN8v_tanhf");
+        tn_vexpf = (tn_vf32_fn) dlsym(h, "_ZGVcN8v_expf");
+        tn_vlogf = (tn_vf32_fn) dlsym(h, "_ZGVcN8v_logf");
+        tn_vtanh = (tn_vf64_fn) dlsym(h, "_ZGVcN4v_tanh");
+        tn_vexp = (tn_vf64_fn) dlsym(h, "_ZGVcN4v_exp");
+        tn_vlog = (tn_vf64_fn) dlsym(h, "_ZGVcN4v_log");
+        cached = (tn_vtanhf && tn_vexpf && tn_vlogf &&
+                  tn_vtanh && tn_vexp && tn_vlog) ? 1 : 0;
+      }
+    }
+  }
+  return cached;
+}
+#endif
+
+#define TN_OP_ADD(X, Y) ((X) + (Y))
+#define TN_OP_SUB(X, Y) ((X) - (Y))
+#define TN_OP_MUL(X, Y) ((X) * (Y))
+#define TN_OP_DIV(X, Y) ((X) / (Y))
+#define TN_BIN_LOOP(T, OPNAME) \
   if (mode == 0) { \
-    for (int i = 0; i < n; i++) o[i] = TN_BINOP(op, a[i], b[i]); \
+    for (int i = 0; i < n; i++) o[i] = OPNAME(a[i], b[i]); \
   } else if (mode == 1) { \
     for (int s = 0; s < n; s += mod) \
       for (int j = 0; j < mod; j++) \
-        o[s+j] = TN_BINOP(op, a[s+j], b[j]); \
+        o[s+j] = OPNAME(a[s+j], b[j]); \
   } else if (mode == 2) { \
     for (int s = 0; s < n; s += mod) \
       for (int j = 0; j < mod; j++) \
-        o[s+j] = TN_BINOP(op, a[j], b[s+j]); \
+        o[s+j] = OPNAME(a[j], b[s+j]); \
   } else if (mode == 3) { \
     for (int r = 0; r < n / mod; r++) { \
       T bv = b[r]; \
       for (int j = 0; j < mod; j++) \
-        o[r*mod+j] = TN_BINOP(op, a[r*mod+j], bv); \
+        o[r*mod+j] = OPNAME(a[r*mod+j], bv); \
     } \
   } else { \
     for (int r = 0; r < n / mod; r++) { \
       T av = a[r]; \
       for (int j = 0; j < mod; j++) \
-        o[r*mod+j] = TN_BINOP(op, av, b[r*mod+j]); \
+        o[r*mod+j] = OPNAME(av, b[r*mod+j]); \
     } \
+  }
+#define TN_BIN(T, NAME) \
+static void NAME(int op, int mode, const T* __restrict__ a, \
+                 const T* __restrict__ b, T* __restrict__ o, \
+                 int n, int mod) { \
+  switch (op) { \
+    case 0: TN_BIN_LOOP(T, TN_OP_ADD); break; \
+    case 1: TN_BIN_LOOP(T, TN_OP_SUB); break; \
+    case 2: TN_BIN_LOOP(T, TN_OP_MUL); break; \
+    default: TN_BIN_LOOP(T, TN_OP_DIV); break; \
   } \
 }
+/* Backward binario: mesma ordem de acumulacao do laco plano antigo
+   (bit-identico), sem %// por elemento e com doA/doB constantes. */
+#define TN_DA_ADD(X, Y) (1)
+#define TN_DB_ADD(X, Y) (1)
+#define TN_DA_SUB(X, Y) (1)
+#define TN_DB_SUB(X, Y) (-1)
+#define TN_DA_MUL(X, Y) (Y)
+#define TN_DB_MUL(X, Y) (X)
+#define TN_DA_DIV(X, Y) (1 / (Y))
+#define TN_DB_DIV(X, Y) (-(X) / ((Y) * (Y)))
+#define TN_BB_STEP(T, DA, DB, DOA, DOB, AI, BI, I) \
+  { T x = a[AI], y = b[BI], gv = g[I]; \
+    if (DOA) ga[AI] += gv * DA(x, y); \
+    if (DOB) gb[BI] += gv * DB(x, y); }
+#define TN_BB_LOOP(T, DA, DB, DOA, DOB) \
+  if (mode == 0) { \
+    for (int i = 0; i < n; i++) TN_BB_STEP(T, DA, DB, DOA, DOB, i, i, i) \
+  } else if (mode == 1) { \
+    for (int s = 0; s < n; s += mod) \
+      for (int j = 0; j < mod; j++) \
+        TN_BB_STEP(T, DA, DB, DOA, DOB, s+j, j, s+j) \
+  } else if (mode == 2) { \
+    for (int s = 0; s < n; s += mod) \
+      for (int j = 0; j < mod; j++) \
+        TN_BB_STEP(T, DA, DB, DOA, DOB, j, s+j, s+j) \
+  } else if (mode == 3) { \
+    for (int r = 0; r < n / mod; r++) \
+      for (int j = 0; j < mod; j++) \
+        TN_BB_STEP(T, DA, DB, DOA, DOB, r*mod+j, r, r*mod+j) \
+  } else { \
+    for (int r = 0; r < n / mod; r++) \
+      for (int j = 0; j < mod; j++) \
+        TN_BB_STEP(T, DA, DB, DOA, DOB, r, r*mod+j, r*mod+j) \
+  }
+#define TN_BB_OP(T, DA, DB) \
+  if (doA && doB) { TN_BB_LOOP(T, DA, DB, 1, 1) } \
+  else if (doA) { TN_BB_LOOP(T, DA, DB, 1, 0) } \
+  else if (doB) { TN_BB_LOOP(T, DA, DB, 0, 1) }
 #define TN_BIN_BWD(T, NAME) \
 static void NAME(int op, int mode, const T* __restrict__ a, \
                  const T* __restrict__ b, const T* __restrict__ g, \
                  T* __restrict__ ga, T* __restrict__ gb, \
                  int n, int mod, int doA, int doB) { \
-  for (int i = 0; i < n; i++) { \
-    int ai = mode == 2 ? i % mod : mode == 4 ? i / mod : i; \
-    int bi = mode == 1 ? i % mod : mode == 3 ? i / mod : i; \
-    T x = a[ai], y = b[bi], gv = g[i]; \
-    if (doA) ga[ai] += gv * (op == 0 || op == 1 ? (T)1 : \
-                             op == 2 ? y : (T)1 / y); \
-    if (doB) gb[bi] += gv * (op == 0 ? (T)1 : op == 1 ? (T)-1 : \
-                             op == 2 ? x : -x / (y * y)); \
+  switch (op) { \
+    case 0: TN_BB_OP(T, TN_DA_ADD, TN_DB_ADD); break; \
+    case 1: TN_BB_OP(T, TN_DA_SUB, TN_DB_SUB); break; \
+    case 2: TN_BB_OP(T, TN_DA_MUL, TN_DB_MUL); break; \
+    default: TN_BB_OP(T, TN_DA_DIV, TN_DB_DIV); break; \
   } \
 }
-#define TN_UNARY(T, NAME, EXP, LOG, TANH, SQRT, FABS) \
-static T NAME##_f(int op, T x, T s) { \
+#define TN_UNARY_SCALAR(T, NAME, EXP, LOG, TANH, SQRT, FABS) \
+static void NAME##_scalar(int op, const T* __restrict__ a, \
+                          T* __restrict__ o, int n, T s) { \
   switch (op) { \
-    case 0: return x > 0 ? x : (T)0; \
-    case 1: return (T)0.5 * x * ((T)1 + TANH((T)0.7978845608028654 * \
-                        (x + (T)0.044715 * x * x * x))); \
-    case 2: return TANH(x); \
-    case 3: return (T)1 / ((T)1 + EXP(-x)); \
-    case 4: return EXP(x); \
-    case 5: return LOG(x); \
-    case 6: return SQRT(x); \
-    case 7: return FABS(x); \
-    case 8: return -x; \
-    case 9: return x + s; \
-    default: return x * s; \
+    case 0: for (int i = 0; i < n; i++) { T x = a[i]; \
+              o[i] = x > 0 ? x : (T)0; } break; \
+    case 1: for (int i = 0; i < n; i++) { T x = a[i]; \
+              o[i] = (T)0.5 * x * ((T)1 + TANH((T)0.7978845608028654 * \
+                        (x + (T)0.044715 * x * x * x))); } break; \
+    case 2: for (int i = 0; i < n; i++) o[i] = TANH(a[i]); break; \
+    case 3: for (int i = 0; i < n; i++) \
+              o[i] = (T)1 / ((T)1 + EXP(-a[i])); break; \
+    case 4: for (int i = 0; i < n; i++) o[i] = EXP(a[i]); break; \
+    case 5: for (int i = 0; i < n; i++) o[i] = LOG(a[i]); break; \
+    case 6: for (int i = 0; i < n; i++) o[i] = SQRT(a[i]); break; \
+    case 7: for (int i = 0; i < n; i++) o[i] = FABS(a[i]); break; \
+    case 8: for (int i = 0; i < n; i++) o[i] = -a[i]; break; \
+    case 9: for (int i = 0; i < n; i++) o[i] = a[i] + s; break; \
+    default: for (int i = 0; i < n; i++) o[i] = a[i] * s; break; \
   } \
 } \
-static T NAME##_df(int op, T x, T s) { \
+static void NAME##_bwd_scalar(int op, const T* __restrict__ a, \
+                              const T* __restrict__ g, \
+                              T* __restrict__ ga, int n, T s) { \
   switch (op) { \
-    case 0: return x > 0 ? (T)1 : (T)0; \
-    case 1: { \
-      T u = (T)0.7978845608028654 * (x + (T)0.044715 * x * x * x); \
-      T th = TANH(u); \
-      T du = (T)0.7978845608028654 * \
-             ((T)1 + (T)3 * (T)0.044715 * x * x); \
-      return (T)0.5 * ((T)1 + th) + \
-             (T)0.5 * x * ((T)1 - th * th) * du; \
-    } \
-    case 2: { T t = TANH(x); return (T)1 - t * t; } \
-    case 3: { T v = (T)1 / ((T)1 + EXP(-x)); return v * ((T)1 - v); } \
-    case 4: return EXP(x); \
-    case 5: return (T)1 / x; \
-    case 6: return (T)0.5 / SQRT(x); \
-    case 7: return x > 0 ? (T)1 : x < 0 ? (T)-1 : (T)0; \
-    case 8: return (T)-1; \
-    case 9: return (T)1; \
-    default: return s; \
+    case 0: for (int i = 0; i < n; i++) \
+              ga[i] += g[i] * (a[i] > 0 ? (T)1 : (T)0); break; \
+    case 1: for (int i = 0; i < n; i++) { T x = a[i]; \
+              T u = (T)0.7978845608028654 * \
+                    (x + (T)0.044715 * x * x * x); \
+              T th = TANH(u); \
+              T du = (T)0.7978845608028654 * \
+                     ((T)1 + (T)3 * (T)0.044715 * x * x); \
+              ga[i] += g[i] * ((T)0.5 * ((T)1 + th) + \
+                       (T)0.5 * x * ((T)1 - th * th) * du); } break; \
+    case 2: for (int i = 0; i < n; i++) { T t = TANH(a[i]); \
+              ga[i] += g[i] * ((T)1 - t * t); } break; \
+    case 3: for (int i = 0; i < n; i++) { \
+              T v = (T)1 / ((T)1 + EXP(-a[i])); \
+              ga[i] += g[i] * (v * ((T)1 - v)); } break; \
+    case 4: for (int i = 0; i < n; i++) ga[i] += g[i] * EXP(a[i]); \
+            break; \
+    case 5: for (int i = 0; i < n; i++) ga[i] += g[i] * ((T)1 / a[i]); \
+            break; \
+    case 6: for (int i = 0; i < n; i++) \
+              ga[i] += g[i] * ((T)0.5 / SQRT(a[i])); break; \
+    case 7: for (int i = 0; i < n; i++) { T x = a[i]; \
+              ga[i] += g[i] * (x > 0 ? (T)1 : x < 0 ? (T)-1 : (T)0); \
+            } break; \
+    case 8: for (int i = 0; i < n; i++) ga[i] += g[i] * (T)-1; break; \
+    case 9: for (int i = 0; i < n; i++) ga[i] += g[i] * (T)1; break; \
+    default: for (int i = 0; i < n; i++) ga[i] += g[i] * s; break; \
   } \
-} \
-static void NAME(int op, const T* __restrict__ a, T* __restrict__ o, \
-                 int n, T s) { \
-  for (int i = 0; i < n; i++) o[i] = NAME##_f(op, a[i], s); \
-} \
-static void NAME##_bwd(int op, const T* __restrict__ a, \
-                       const T* __restrict__ g, T* __restrict__ ga, \
-                       int n, T s) { \
-  for (int i = 0; i < n; i++) ga[i] += g[i] * NAME##_df(op, a[i], s); \
 }
-#define TN_SOFTMAX(T, NAME, EXP) \
+TN_BIN(float, tn_bin_f32)
+TN_BIN(double, tn_bin_f64)
+TN_BIN_BWD(float, tn_bin_bwd_f32)
+TN_BIN_BWD(double, tn_bin_bwd_f64)
+TN_UNARY_SCALAR(float, tn_unary_f32, expf, logf, tanhf, sqrtf, fabsf)
+TN_UNARY_SCALAR(double, tn_unary_f64, exp, log, tanh, sqrt, fabs)
+
+#ifdef TN_VEC_MATH
+/* Transcendentais vetorizados f32 (8 vias) e f64 (4 vias). */
+static void tn_unary_f32_vec(int op, const float* __restrict__ a,
+                             float* __restrict__ o, int n) {
+  const __m256 one = _mm256_set1_ps(1.0f);
+  const __m256 zero = _mm256_setzero_ps();
+  int i = 0;
+  for (; i + 8 <= n; i += 8) {
+    __m256 x = _mm256_loadu_ps(a + i);
+    __m256 y;
+    switch (op) {
+      case 1: { /* gelu */
+        __m256 u = _mm256_mul_ps(_mm256_set1_ps(0.7978845608028654f),
+          _mm256_add_ps(x, _mm256_mul_ps(_mm256_set1_ps(0.044715f),
+            _mm256_mul_ps(x, _mm256_mul_ps(x, x)))));
+        y = _mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(0.5f), x),
+              _mm256_add_ps(one, tn_vtanhf(u)));
+        break; }
+      case 2: y = tn_vtanhf(x); break;
+      case 3: y = _mm256_div_ps(one, _mm256_add_ps(one,
+                    tn_vexpf(_mm256_sub_ps(zero, x)))); break;
+      case 4: y = tn_vexpf(x); break;
+      default: y = tn_vlogf(x); break; /* 5 log */
+    }
+    _mm256_storeu_ps(o + i, y);
+  }
+  if (i < n) tn_unary_f32_scalar(op, a + i, o + i, n - i, 0.0f);
+}
+static void tn_unary_f32_bwd_vec(int op, const float* __restrict__ a,
+                                 const float* __restrict__ g,
+                                 float* __restrict__ ga, int n) {
+  const __m256 one = _mm256_set1_ps(1.0f);
+  const __m256 zero = _mm256_setzero_ps();
+  int i = 0;
+  for (; i + 8 <= n; i += 8) {
+    __m256 x = _mm256_loadu_ps(a + i);
+    __m256 gv = _mm256_loadu_ps(g + i);
+    __m256 d;
+    switch (op) {
+      case 1: { /* gelu */
+        __m256 u = _mm256_mul_ps(_mm256_set1_ps(0.7978845608028654f),
+          _mm256_add_ps(x, _mm256_mul_ps(_mm256_set1_ps(0.044715f),
+            _mm256_mul_ps(x, _mm256_mul_ps(x, x)))));
+        __m256 th = tn_vtanhf(u);
+        __m256 du = _mm256_mul_ps(_mm256_set1_ps(0.7978845608028654f),
+          _mm256_add_ps(one, _mm256_mul_ps(
+            _mm256_set1_ps(3.0f * 0.044715f), _mm256_mul_ps(x, x))));
+        d = _mm256_add_ps(
+              _mm256_mul_ps(_mm256_set1_ps(0.5f),
+                            _mm256_add_ps(one, th)),
+              _mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(0.5f), x),
+                _mm256_mul_ps(_mm256_sub_ps(one,
+                                _mm256_mul_ps(th, th)), du)));
+        break; }
+      case 2: { __m256 t = tn_vtanhf(x);
+        d = _mm256_sub_ps(one, _mm256_mul_ps(t, t)); break; }
+      case 3: { __m256 v = _mm256_div_ps(one, _mm256_add_ps(one,
+                    tn_vexpf(_mm256_sub_ps(zero, x))));
+        d = _mm256_mul_ps(v, _mm256_sub_ps(one, v)); break; }
+      default: d = tn_vexpf(x); break; /* 4 exp */
+    }
+    _mm256_storeu_ps(ga + i, _mm256_add_ps(
+      _mm256_loadu_ps(ga + i), _mm256_mul_ps(gv, d)));
+  }
+  if (i < n) tn_unary_f32_bwd_scalar(op, a + i, g + i, ga + i, n - i, 0.0f);
+}
+static void tn_unary_f64_vec(int op, const double* __restrict__ a,
+                             double* __restrict__ o, int n) {
+  const __m256d one = _mm256_set1_pd(1.0);
+  const __m256d zero = _mm256_setzero_pd();
+  int i = 0;
+  for (; i + 4 <= n; i += 4) {
+    __m256d x = _mm256_loadu_pd(a + i);
+    __m256d y;
+    switch (op) {
+      case 1: {
+        __m256d u = _mm256_mul_pd(_mm256_set1_pd(0.7978845608028654),
+          _mm256_add_pd(x, _mm256_mul_pd(_mm256_set1_pd(0.044715),
+            _mm256_mul_pd(x, _mm256_mul_pd(x, x)))));
+        y = _mm256_mul_pd(_mm256_mul_pd(_mm256_set1_pd(0.5), x),
+              _mm256_add_pd(one, tn_vtanh(u)));
+        break; }
+      case 2: y = tn_vtanh(x); break;
+      case 3: y = _mm256_div_pd(one, _mm256_add_pd(one,
+                    tn_vexp(_mm256_sub_pd(zero, x)))); break;
+      case 4: y = tn_vexp(x); break;
+      default: y = tn_vlog(x); break;
+    }
+    _mm256_storeu_pd(o + i, y);
+  }
+  if (i < n) tn_unary_f64_scalar(op, a + i, o + i, n - i, 0.0);
+}
+static void tn_unary_f64_bwd_vec(int op, const double* __restrict__ a,
+                                 const double* __restrict__ g,
+                                 double* __restrict__ ga, int n) {
+  const __m256d one = _mm256_set1_pd(1.0);
+  const __m256d zero = _mm256_setzero_pd();
+  int i = 0;
+  for (; i + 4 <= n; i += 4) {
+    __m256d x = _mm256_loadu_pd(a + i);
+    __m256d gv = _mm256_loadu_pd(g + i);
+    __m256d d;
+    switch (op) {
+      case 1: {
+        __m256d u = _mm256_mul_pd(_mm256_set1_pd(0.7978845608028654),
+          _mm256_add_pd(x, _mm256_mul_pd(_mm256_set1_pd(0.044715),
+            _mm256_mul_pd(x, _mm256_mul_pd(x, x)))));
+        __m256d th = tn_vtanh(u);
+        __m256d du = _mm256_mul_pd(_mm256_set1_pd(0.7978845608028654),
+          _mm256_add_pd(one, _mm256_mul_pd(
+            _mm256_set1_pd(3.0 * 0.044715), _mm256_mul_pd(x, x))));
+        d = _mm256_add_pd(
+              _mm256_mul_pd(_mm256_set1_pd(0.5),
+                            _mm256_add_pd(one, th)),
+              _mm256_mul_pd(_mm256_mul_pd(_mm256_set1_pd(0.5), x),
+                _mm256_mul_pd(_mm256_sub_pd(one,
+                                _mm256_mul_pd(th, th)), du)));
+        break; }
+      case 2: { __m256d t = tn_vtanh(x);
+        d = _mm256_sub_pd(one, _mm256_mul_pd(t, t)); break; }
+      case 3: { __m256d v = _mm256_div_pd(one, _mm256_add_pd(one,
+                    tn_vexp(_mm256_sub_pd(zero, x))));
+        d = _mm256_mul_pd(v, _mm256_sub_pd(one, v)); break; }
+      default: d = tn_vexp(x); break;
+    }
+    _mm256_storeu_pd(ga + i, _mm256_add_pd(
+      _mm256_loadu_pd(ga + i), _mm256_mul_pd(gv, d)));
+  }
+  if (i < n) tn_unary_f64_bwd_scalar(op, a + i, g + i, ga + i, n - i, 0.0);
+}
+#endif /* TN_VEC_MATH */
+
+static void tn_unary_f32(int op, const float* __restrict__ a,
+                         float* __restrict__ o, int n, float s) {
+#ifdef TN_VEC_MATH
+  if (op >= 1 && op <= 5 && n >= 8 && tn_vec_math_ok()) {
+    tn_unary_f32_vec(op, a, o, n);
+    return;
+  }
+#endif
+#ifdef TN_AVX2
+  if (op == 6 && n >= 8) { /* sqrt exato, sem errno do libm */
+    int i = 0;
+    for (; i + 8 <= n; i += 8)
+      _mm256_storeu_ps(o + i, _mm256_sqrt_ps(_mm256_loadu_ps(a + i)));
+    for (; i < n; i++) o[i] = sqrtf(a[i]);
+    return;
+  }
+#endif
+  tn_unary_f32_scalar(op, a, o, n, s);
+}
+static void tn_unary_f64(int op, const double* __restrict__ a,
+                         double* __restrict__ o, int n, double s) {
+#ifdef TN_VEC_MATH
+  if (op >= 1 && op <= 5 && n >= 4 && tn_vec_math_ok()) {
+    tn_unary_f64_vec(op, a, o, n);
+    return;
+  }
+#endif
+#ifdef TN_AVX2
+  if (op == 6 && n >= 4) {
+    int i = 0;
+    for (; i + 4 <= n; i += 4)
+      _mm256_storeu_pd(o + i, _mm256_sqrt_pd(_mm256_loadu_pd(a + i)));
+    for (; i < n; i++) o[i] = sqrt(a[i]);
+    return;
+  }
+#endif
+  tn_unary_f64_scalar(op, a, o, n, s);
+}
+static void tn_unary_f32_bwd(int op, const float* __restrict__ a,
+                             const float* __restrict__ g,
+                             float* __restrict__ ga, int n, float s) {
+#ifdef TN_VEC_MATH
+  if (op >= 1 && op <= 4 && n >= 8 && tn_vec_math_ok()) {
+    tn_unary_f32_bwd_vec(op, a, g, ga, n);
+    return;
+  }
+#endif
+  tn_unary_f32_bwd_scalar(op, a, g, ga, n, s);
+}
+static void tn_unary_f64_bwd(int op, const double* __restrict__ a,
+                             const double* __restrict__ g,
+                             double* __restrict__ ga, int n, double s) {
+#ifdef TN_VEC_MATH
+  if (op >= 1 && op <= 4 && n >= 4 && tn_vec_math_ok()) {
+    tn_unary_f64_bwd_vec(op, a, g, ga, n);
+    return;
+  }
+#endif
+  tn_unary_f64_bwd_scalar(op, a, g, ga, n, s);
+}
+
+/* Softmax por linha: exp vetorizado quando da; max e soma na ordem
+   sequencial antiga. */
+static void tn_softmax_exp_f32(const float* __restrict__ a,
+                               float* __restrict__ o, int n, float mx) {
+#ifdef TN_VEC_MATH
+  if (n >= 8 && tn_vec_math_ok()) {
+    __m256 vmx = _mm256_set1_ps(mx);
+    int i = 0;
+    for (; i + 8 <= n; i += 8)
+      _mm256_storeu_ps(o + i, tn_vexpf(
+        _mm256_sub_ps(_mm256_loadu_ps(a + i), vmx)));
+    for (; i < n; i++) o[i] = expf(a[i] - mx);
+    return;
+  }
+#endif
+  for (int i = 0; i < n; i++) o[i] = expf(a[i] - mx);
+}
+static void tn_softmax_exp_f64(const double* __restrict__ a,
+                               double* __restrict__ o, int n, double mx) {
+#ifdef TN_VEC_MATH
+  if (n >= 4 && tn_vec_math_ok()) {
+    __m256d vmx = _mm256_set1_pd(mx);
+    int i = 0;
+    for (; i + 4 <= n; i += 4)
+      _mm256_storeu_pd(o + i, tn_vexp(
+        _mm256_sub_pd(_mm256_loadu_pd(a + i), vmx)));
+    for (; i < n; i++) o[i] = exp(a[i] - mx);
+    return;
+  }
+#endif
+  for (int i = 0; i < n; i++) o[i] = exp(a[i] - mx);
+}
+#define TN_SOFTMAX(T, NAME, EXPROW) \
 static void NAME(const T* __restrict__ a, T* __restrict__ o, \
                  int rows, int last) { \
   for (int r = 0; r < rows; r++) { \
@@ -817,11 +1197,9 @@ static void NAME(const T* __restrict__ a, T* __restrict__ o, \
     T* orow = o + r * last; \
     T mx = arow[0]; \
     for (int j = 1; j < last; j++) if (arow[j] > mx) mx = arow[j]; \
+    EXPROW(arow, orow, last, mx); \
     T total = 0; \
-    for (int j = 0; j < last; j++) { \
-      orow[j] = EXP(arow[j] - mx); \
-      total += orow[j]; \
-    } \
+    for (int j = 0; j < last; j++) total += orow[j]; \
     T inv = (T)1 / total; \
     for (int j = 0; j < last; j++) orow[j] *= inv; \
   } \
@@ -839,14 +1217,239 @@ static void NAME##_bwd(const T* __restrict__ o, \
       garow[j] += orow[j] * (grow[j] - dot); \
   } \
 }
-TN_BIN(float, tn_bin_f32)
-TN_BIN(double, tn_bin_f64)
-TN_BIN_BWD(float, tn_bin_bwd_f32)
-TN_BIN_BWD(double, tn_bin_bwd_f64)
-TN_UNARY(float, tn_unary_f32, expf, logf, tanhf, sqrtf, fabsf)
-TN_UNARY(double, tn_unary_f64, exp, log, tanh, sqrt, fabs)
-TN_SOFTMAX(float, tn_softmax_f32, expf)
-TN_SOFTMAX(double, tn_softmax_f64, exp)
+TN_SOFTMAX(float, tn_softmax_f32, tn_softmax_exp_f32)
+TN_SOFTMAX(double, tn_softmax_f64, tn_softmax_exp_f64)
+
+/* Reducoes. Soma grande: acumuladores vetoriais em registrador
+   (ordem de soma muda; ver cabecalho). Max/argmax: empate fica com
+   o primeiro, como no caminho generico antigo. */
+#ifdef TN_AVX2
+static float tn_hsum_ps(__m256 v) {
+  __m128 s = _mm_add_ps(_mm256_castps256_ps128(v),
+                        _mm256_extractf128_ps(v, 1));
+  s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+  s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+  return _mm_cvtss_f32(s);
+}
+static double tn_hsum_pd(__m256d v) {
+  __m128d s = _mm_add_pd(_mm256_castpd256_pd128(v),
+                         _mm256_extractf128_pd(v, 1));
+  s = _mm_add_sd(s, _mm_shuffle_pd(s, s, 1));
+  return _mm_cvtsd_f64(s);
+}
+static float tn_sum_range_f32(const float* __restrict__ a, int n) {
+  __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+  __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
+  int i = 0;
+  for (; i + 32 <= n; i += 32) {
+    acc0 = _mm256_add_ps(acc0, _mm256_loadu_ps(a + i));
+    acc1 = _mm256_add_ps(acc1, _mm256_loadu_ps(a + i + 8));
+    acc2 = _mm256_add_ps(acc2, _mm256_loadu_ps(a + i + 16));
+    acc3 = _mm256_add_ps(acc3, _mm256_loadu_ps(a + i + 24));
+  }
+  for (; i + 8 <= n; i += 8)
+    acc0 = _mm256_add_ps(acc0, _mm256_loadu_ps(a + i));
+  float total = tn_hsum_ps(_mm256_add_ps(
+    _mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3)));
+  for (; i < n; i++) total += a[i];
+  return total;
+}
+static double tn_sum_range_f64(const double* __restrict__ a, int n) {
+  __m256d acc0 = _mm256_setzero_pd(), acc1 = _mm256_setzero_pd();
+  __m256d acc2 = _mm256_setzero_pd(), acc3 = _mm256_setzero_pd();
+  int i = 0;
+  for (; i + 16 <= n; i += 16) {
+    acc0 = _mm256_add_pd(acc0, _mm256_loadu_pd(a + i));
+    acc1 = _mm256_add_pd(acc1, _mm256_loadu_pd(a + i + 4));
+    acc2 = _mm256_add_pd(acc2, _mm256_loadu_pd(a + i + 8));
+    acc3 = _mm256_add_pd(acc3, _mm256_loadu_pd(a + i + 12));
+  }
+  for (; i + 4 <= n; i += 4)
+    acc0 = _mm256_add_pd(acc0, _mm256_loadu_pd(a + i));
+  double total = tn_hsum_pd(_mm256_add_pd(
+    _mm256_add_pd(acc0, acc1), _mm256_add_pd(acc2, acc3)));
+  for (; i < n; i++) total += a[i];
+  return total;
+}
+#else
+static float tn_sum_range_f32(const float* __restrict__ a, int n) {
+  float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+  int i = 0;
+  for (; i + 4 <= n; i += 4) {
+    s0 += a[i]; s1 += a[i+1]; s2 += a[i+2]; s3 += a[i+3];
+  }
+  float total = (s0 + s1) + (s2 + s3);
+  for (; i < n; i++) total += a[i];
+  return total;
+}
+static double tn_sum_range_f64(const double* __restrict__ a, int n) {
+  double s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+  int i = 0;
+  for (; i + 4 <= n; i += 4) {
+    s0 += a[i]; s1 += a[i+1]; s2 += a[i+2]; s3 += a[i+3];
+  }
+  double total = (s0 + s1) + (s2 + s3);
+  for (; i < n; i++) total += a[i];
+  return total;
+}
+#endif
+#define TN_REDUCE(T, NAME, SUMRANGE) \
+static T NAME##_sum_all(const T* __restrict__ a, int n, T scale) { \
+  return SUMRANGE(a, n) * scale; \
+} \
+static void NAME##_sum_last(const T* __restrict__ a, \
+                            T* __restrict__ o, int rows, int last, \
+                            T scale) { \
+  for (int r = 0; r < rows; r++) \
+    o[r] = SUMRANGE(a + r * last, last) * scale; \
+} \
+static void NAME##_sum_first(const T* __restrict__ a, \
+                             T* __restrict__ o, int rows, int cols, \
+                             T scale) { \
+  for (int j = 0; j < cols; j++) o[j] = 0; \
+  if (scale == (T)1) { \
+    for (int r = 0; r < rows; r++) { \
+      const T* arow = a + r * cols; \
+      for (int j = 0; j < cols; j++) o[j] += arow[j]; \
+    } \
+  } else { \
+    for (int r = 0; r < rows; r++) { \
+      const T* arow = a + r * cols; \
+      for (int j = 0; j < cols; j++) o[j] += arow[j] * scale; \
+    } \
+  } \
+} \
+static void NAME##_add_scalar(T* __restrict__ ga, int n, T v) { \
+  for (int i = 0; i < n; i++) ga[i] += v; \
+} \
+static void NAME##_bcast_last_bwd(const T* __restrict__ g, \
+                                  T* __restrict__ ga, int rows, \
+                                  int last, T scale) { \
+  for (int r = 0; r < rows; r++) { \
+    T v = g[r] * scale; \
+    T* garow = ga + r * last; \
+    for (int j = 0; j < last; j++) garow[j] += v; \
+  } \
+} \
+static void NAME##_bcast_first_bwd(const T* __restrict__ g, \
+                                   T* __restrict__ ga, int rows, \
+                                   int cols, T scale) { \
+  for (int r = 0; r < rows; r++) { \
+    T* garow = ga + r * cols; \
+    for (int j = 0; j < cols; j++) garow[j] += g[j] * scale; \
+  } \
+} \
+static void NAME##_max_last(const T* __restrict__ a, \
+                            T* __restrict__ o, int* __restrict__ arg, \
+                            int rows, int last) { \
+  for (int r = 0; r < rows; r++) { \
+    const T* arow = a + r * last; \
+    T mx = (T)-INFINITY; \
+    int am = 0; \
+    for (int j = 0; j < last; j++) \
+      if (arow[j] > mx) { mx = arow[j]; am = j; } \
+    o[r] = mx; \
+    arg[r] = am; \
+  } \
+} \
+static void NAME##_max_first(const T* __restrict__ a, \
+                             T* __restrict__ o, int* __restrict__ arg, \
+                             int rows, int cols) { \
+  for (int j = 0; j < cols; j++) { o[j] = (T)-INFINITY; arg[j] = 0; } \
+  for (int r = 0; r < rows; r++) { \
+    const T* arow = a + r * cols; \
+    for (int j = 0; j < cols; j++) \
+      if (arow[j] > o[j]) { o[j] = arow[j]; arg[j] = r; } \
+  } \
+}
+TN_REDUCE(float, tn_red_f32, tn_sum_range_f32)
+TN_REDUCE(double, tn_red_f64, tn_sum_range_f64)
+/* Max sem argmax (inferencia): vetoriza. NaN nao vence, como no
+   caminho com argmax (maxps com o acumulador no 2o operando). */
+#ifdef TN_AVX2
+static void tn_red_f32_max_last_val(const float* __restrict__ a,
+                                    float* __restrict__ o,
+                                    int rows, int last) {
+  for (int r = 0; r < rows; r++) {
+    const float* arow = a + r * last;
+    __m256 acc = _mm256_set1_ps(-INFINITY);
+    int j = 0;
+    for (; j + 8 <= last; j += 8)
+      acc = _mm256_max_ps(_mm256_loadu_ps(arow + j), acc);
+    __m128 s = _mm_max_ps(_mm256_castps256_ps128(acc),
+                          _mm256_extractf128_ps(acc, 1));
+    s = _mm_max_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_max_ss(s, _mm_shuffle_ps(s, s, 1));
+    float mx = _mm_cvtss_f32(s);
+    for (; j < last; j++) if (arow[j] > mx) mx = arow[j];
+    o[r] = mx;
+  }
+}
+static void tn_red_f64_max_last_val(const double* __restrict__ a,
+                                    double* __restrict__ o,
+                                    int rows, int last) {
+  for (int r = 0; r < rows; r++) {
+    const double* arow = a + r * last;
+    __m256d acc = _mm256_set1_pd(-INFINITY);
+    int j = 0;
+    for (; j + 4 <= last; j += 4)
+      acc = _mm256_max_pd(_mm256_loadu_pd(arow + j), acc);
+    __m128d s = _mm_max_pd(_mm256_castpd256_pd128(acc),
+                           _mm256_extractf128_pd(acc, 1));
+    s = _mm_max_sd(s, _mm_shuffle_pd(s, s, 1));
+    double mx = _mm_cvtsd_f64(s);
+    for (; j < last; j++) if (arow[j] > mx) mx = arow[j];
+    o[r] = mx;
+  }
+}
+static void tn_red_f32_max_first_val(const float* __restrict__ a,
+                                     float* __restrict__ o,
+                                     int rows, int cols) {
+  for (int j = 0; j < cols; j++) o[j] = -INFINITY;
+  for (int r = 0; r < rows; r++) {
+    const float* arow = a + r * cols;
+    int j = 0;
+    for (; j + 8 <= cols; j += 8)
+      _mm256_storeu_ps(o + j, _mm256_max_ps(
+        _mm256_loadu_ps(arow + j), _mm256_loadu_ps(o + j)));
+    for (; j < cols; j++) if (arow[j] > o[j]) o[j] = arow[j];
+  }
+}
+static void tn_red_f64_max_first_val(const double* __restrict__ a,
+                                     double* __restrict__ o,
+                                     int rows, int cols) {
+  for (int j = 0; j < cols; j++) o[j] = -INFINITY;
+  for (int r = 0; r < rows; r++) {
+    const double* arow = a + r * cols;
+    int j = 0;
+    for (; j + 4 <= cols; j += 4)
+      _mm256_storeu_pd(o + j, _mm256_max_pd(
+        _mm256_loadu_pd(arow + j), _mm256_loadu_pd(o + j)));
+    for (; j < cols; j++) if (arow[j] > o[j]) o[j] = arow[j];
+  }
+}
+#else
+#define TN_MAX_VAL(T, NAME) \
+static void NAME##_max_last_val(const T* __restrict__ a, \
+                                T* __restrict__ o, int rows, int last) { \
+  for (int r = 0; r < rows; r++) { \
+    const T* arow = a + r * last; \
+    T mx = (T)-INFINITY; \
+    for (int j = 0; j < last; j++) if (arow[j] > mx) mx = arow[j]; \
+    o[r] = mx; \
+  } \
+} \
+static void NAME##_max_first_val(const T* __restrict__ a, \
+                                 T* __restrict__ o, int rows, int cols) { \
+  for (int j = 0; j < cols; j++) o[j] = (T)-INFINITY; \
+  for (int r = 0; r < rows; r++) { \
+    const T* arow = a + r * cols; \
+    for (int j = 0; j < cols; j++) if (arow[j] > o[j]) o[j] = arow[j]; \
+  } \
+}
+TN_MAX_VAL(float, tn_red_f32)
+TN_MAX_VAL(double, tn_red_f64)
+#endif
 """.}
 
 proc tnBinF32(op, mode: cint, a, b, o: ptr UncheckedArray[float32],
@@ -923,16 +1526,129 @@ proc softmaxBwdKernel[T](o, g, ga: ptr UncheckedArray[T],
   else:
     tnSoftmaxBwdF64(o, g, ga, rows.cint, last.cint)
 
+# kernels de redução (tn_red_f32/f64_* no emit acima)
+proc tnSumAllF32(a: ptr UncheckedArray[float32], n: cint,
+                 scale: float32): float32
+  {.importc: "tn_red_f32_sum_all", nodecl.}
+proc tnSumAllF64(a: ptr UncheckedArray[float64], n: cint,
+                 scale: float64): float64
+  {.importc: "tn_red_f64_sum_all", nodecl.}
+proc tnSumLastF32(a, o: ptr UncheckedArray[float32], rows, last: cint,
+                  scale: float32)
+  {.importc: "tn_red_f32_sum_last", nodecl.}
+proc tnSumLastF64(a, o: ptr UncheckedArray[float64], rows, last: cint,
+                  scale: float64)
+  {.importc: "tn_red_f64_sum_last", nodecl.}
+proc tnSumFirstF32(a, o: ptr UncheckedArray[float32], rows, cols: cint,
+                   scale: float32)
+  {.importc: "tn_red_f32_sum_first", nodecl.}
+proc tnSumFirstF64(a, o: ptr UncheckedArray[float64], rows, cols: cint,
+                   scale: float64)
+  {.importc: "tn_red_f64_sum_first", nodecl.}
+proc tnAddScalarF32(ga: ptr UncheckedArray[float32], n: cint, v: float32)
+  {.importc: "tn_red_f32_add_scalar", nodecl.}
+proc tnAddScalarF64(ga: ptr UncheckedArray[float64], n: cint, v: float64)
+  {.importc: "tn_red_f64_add_scalar", nodecl.}
+proc tnBcastLastBwdF32(g, ga: ptr UncheckedArray[float32],
+                       rows, last: cint, scale: float32)
+  {.importc: "tn_red_f32_bcast_last_bwd", nodecl.}
+proc tnBcastLastBwdF64(g, ga: ptr UncheckedArray[float64],
+                       rows, last: cint, scale: float64)
+  {.importc: "tn_red_f64_bcast_last_bwd", nodecl.}
+proc tnBcastFirstBwdF32(g, ga: ptr UncheckedArray[float32],
+                        rows, cols: cint, scale: float32)
+  {.importc: "tn_red_f32_bcast_first_bwd", nodecl.}
+proc tnBcastFirstBwdF64(g, ga: ptr UncheckedArray[float64],
+                        rows, cols: cint, scale: float64)
+  {.importc: "tn_red_f64_bcast_first_bwd", nodecl.}
+proc tnMaxLastF32(a, o: ptr UncheckedArray[float32],
+                  arg: ptr UncheckedArray[cint], rows, last: cint)
+  {.importc: "tn_red_f32_max_last", nodecl.}
+proc tnMaxLastF64(a, o: ptr UncheckedArray[float64],
+                  arg: ptr UncheckedArray[cint], rows, last: cint)
+  {.importc: "tn_red_f64_max_last", nodecl.}
+proc tnMaxFirstF32(a, o: ptr UncheckedArray[float32],
+                   arg: ptr UncheckedArray[cint], rows, cols: cint)
+  {.importc: "tn_red_f32_max_first", nodecl.}
+proc tnMaxFirstF64(a, o: ptr UncheckedArray[float64],
+                   arg: ptr UncheckedArray[cint], rows, cols: cint)
+  {.importc: "tn_red_f64_max_first", nodecl.}
+
+proc sumAllKernel[T](a: ptr UncheckedArray[T], n: int, scale: T): T =
+  when T is float32: tnSumAllF32(a, n.cint, scale)
+  else: tnSumAllF64(a, n.cint, scale)
+
+proc sumLastKernel[T](a, o: ptr UncheckedArray[T], rows, last: int,
+                      scale: T) =
+  when T is float32:
+    tnSumLastF32(a, o, rows.cint, last.cint, scale)
+  else:
+    tnSumLastF64(a, o, rows.cint, last.cint, scale)
+
+proc sumFirstKernel[T](a, o: ptr UncheckedArray[T], rows, cols: int,
+                       scale: T) =
+  when T is float32:
+    tnSumFirstF32(a, o, rows.cint, cols.cint, scale)
+  else:
+    tnSumFirstF64(a, o, rows.cint, cols.cint, scale)
+
+proc addScalarKernel[T](ga: ptr UncheckedArray[T], n: int, v: T) =
+  when T is float32: tnAddScalarF32(ga, n.cint, v)
+  else: tnAddScalarF64(ga, n.cint, v)
+
+proc bcastLastBwdKernel[T](g, ga: ptr UncheckedArray[T], rows, last: int,
+                           scale: T) =
+  when T is float32:
+    tnBcastLastBwdF32(g, ga, rows.cint, last.cint, scale)
+  else:
+    tnBcastLastBwdF64(g, ga, rows.cint, last.cint, scale)
+
+proc bcastFirstBwdKernel[T](g, ga: ptr UncheckedArray[T], rows, cols: int,
+                            scale: T) =
+  when T is float32:
+    tnBcastFirstBwdF32(g, ga, rows.cint, cols.cint, scale)
+  else:
+    tnBcastFirstBwdF64(g, ga, rows.cint, cols.cint, scale)
+
+proc maxLastKernel[T](a, o: ptr UncheckedArray[T],
+                      arg: ptr UncheckedArray[cint], rows, last: int) =
+  when T is float32:
+    tnMaxLastF32(a, o, arg, rows.cint, last.cint)
+  else:
+    tnMaxLastF64(a, o, arg, rows.cint, last.cint)
+
+proc maxFirstKernel[T](a, o: ptr UncheckedArray[T],
+                       arg: ptr UncheckedArray[cint], rows, cols: int) =
+  when T is float32:
+    tnMaxFirstF32(a, o, arg, rows.cint, cols.cint)
+  else:
+    tnMaxFirstF64(a, o, arg, rows.cint, cols.cint)
+
+proc tnMaxLastValF32(a, o: ptr UncheckedArray[float32], rows, last: cint)
+  {.importc: "tn_red_f32_max_last_val", nodecl.}
+proc tnMaxLastValF64(a, o: ptr UncheckedArray[float64], rows, last: cint)
+  {.importc: "tn_red_f64_max_last_val", nodecl.}
+proc tnMaxFirstValF32(a, o: ptr UncheckedArray[float32], rows, cols: cint)
+  {.importc: "tn_red_f32_max_first_val", nodecl.}
+proc tnMaxFirstValF64(a, o: ptr UncheckedArray[float64], rows, cols: cint)
+  {.importc: "tn_red_f64_max_first_val", nodecl.}
+
+proc maxLastValKernel[T](a, o: ptr UncheckedArray[T], rows, last: int) =
+  when T is float32: tnMaxLastValF32(a, o, rows.cint, last.cint)
+  else: tnMaxLastValF64(a, o, rows.cint, last.cint)
+
+proc maxFirstValKernel[T](a, o: ptr UncheckedArray[T], rows, cols: int) =
+  when T is float32: tnMaxFirstValF32(a, o, rows.cint, cols.cint)
+  else: tnMaxFirstValF64(a, o, rows.cint, cols.cint)
+
 proc unary[T](a: Tensor[T], f, df: proc (x: T): T): Tensor[T] =
   doAssert a.device == devCpu,
     "clamp ainda não tem kernel CUDA"
-  var data = newSeq[T](a.numel)
+  var data = newSeqUninit[T](a.numel)
   for i in 0 ..< data.len:
     data[i] = f(a.getFlat(i))
   result = fromData(a.shape, data, a.requiresGrad)
-  result.parents = @[a]
-  let outT = result
-  result.backwardFn = proc () =
+  attachGraph(result, [a]):
     for i in 0 ..< outT.grad.len:
       a.grad[i] += outT.grad[i] * df(a.getFlat(i))
 
@@ -944,28 +1660,24 @@ proc unaryOp[T](a: Tensor[T], op: int, scalar = 0.0): Tensor[T] =
     cudabackend.tnCudaUnary(op.cint, devPtr(src), outDev,
                             src.numel.cint, T(scalar))
     result = fromDevData[T](src.shape, outDev, src.requiresGrad)
-    result.parents = @[src]
-    let outT = result
-    result.backwardFn = proc () =
+    attachGraph(result, [src]):
       if src.requiresGrad and src.numel > 0:
         cudabackend.tnCudaUnaryBwd(op.cint, devPtr(src),
                                    ensureGradDev(outT),
                                    ensureGradDev(src),
                                    src.numel.cint, T(scalar))
     return result
-  var data = newSeq[T](src.numel)
+  var data = newSeqUninit[T](src.numel)
   if src.numel > 0:
     unaryKernel(op, src.dataPtr,
                 cast[ptr UncheckedArray[T]](addr data[0]),
                 src.numel, T(scalar))
   result = fromData(src.shape, data, src.requiresGrad)
-  result.parents = @[src]
-  let outT = result
-  result.backwardFn = proc () =
+  attachGraph(result, [src]):
     if src.requiresGrad and src.numel > 0:
       unaryBwdKernel(op, src.dataPtr,
-                     cast[ptr UncheckedArray[T]](addr outT.grad[0]),
-                     cast[ptr UncheckedArray[T]](addr src.grad[0]),
+                     gradAddr(outT),
+                     gradAddr(src),
                      src.numel, T(scalar))
 
 proc relu*[T](a: Tensor[T]): Tensor[T] = unaryOp(a, 0)
@@ -1005,7 +1717,7 @@ proc clamp*[T](a: Tensor[T], lo, hi: float64): Tensor[T] =
 proc binary[T](a, b: Tensor[T], f, da, db: proc (x, y: T): T,
                op = -1): Tensor[T] =
   let outShape = broadcastShape(a.shape, b.shape)
-  var data = newSeq[T](numel(outShape))
+  var data = newSeqUninit[T](numel(outShape))
   let sameShape = a.shape == b.shape
   # caminho rápido: um lado é sufixo do shape de saída (bias [n],
   # máscara [T,T] sobre [B,nh,T,T]...) ou linha [1,n]
@@ -1050,9 +1762,7 @@ proc binary[T](a, b: Tensor[T], f, da, db: proc (x, y: T): T,
                                modv.cint)
       result = fromDevData[T](outShape, outDev,
                            a.requiresGrad or b.requiresGrad)
-      result.parents = @[ac, bc]
-      let outT = result
-      result.backwardFn = proc () =
+      attachGraph(result, [ac, bc]):
         cudabackend.tnCudaBinaryBwd(
           op.cint, mode.cint, devPtr(ac), devPtr(bc),
           ensureGradDev(outT),
@@ -1067,14 +1777,20 @@ proc binary[T](a, b: Tensor[T], f, da, db: proc (x, y: T): T,
                 data.len, modv)
       result = fromData(outShape, data,
                         a.requiresGrad or b.requiresGrad)
-      result.parents = @[a, b]
-      let outT = result
-      result.backwardFn = proc () =
-        binBwdKernel(op, mode, a.dataPtr, b.dataPtr,
-                     cast[ptr UncheckedArray[T]](addr outT.grad[0]),
-                     cast[ptr UncheckedArray[T]](addr a.grad[0]),
-                     cast[ptr UncheckedArray[T]](addr b.grad[0]),
-                     data.len, modv, a.requiresGrad, b.requiresGrad)
+      attachGraph(result, [a, b]):
+        # a == b (ex.: x*x): ga e gb são o mesmo buffer; o kernel
+        # assume restrict, então acumula em duas passadas.
+        let gp = gradAddr(outT)
+        let gap = gradAddr(a)
+        let gbp = gradAddr(b)
+        if cast[pointer](a) == cast[pointer](b):
+          binBwdKernel(op, mode, a.dataPtr, b.dataPtr, gp, gap, gbp,
+                       data.len, modv, a.requiresGrad, false)
+          binBwdKernel(op, mode, a.dataPtr, b.dataPtr, gp, gap, gbp,
+                       data.len, modv, false, b.requiresGrad)
+        else:
+          binBwdKernel(op, mode, a.dataPtr, b.dataPtr, gp, gap, gbp,
+                       data.len, modv, a.requiresGrad, b.requiresGrad)
       return result
   doAssert a.device == devCpu and b.device == devCpu,
     "broadcast CUDA: só mesmo shape, bias (sufixo) ou escalar por linha"
@@ -1089,9 +1805,7 @@ proc binary[T](a, b: Tensor[T], f, da, db: proc (x, y: T): T,
   for flat in 0 ..< data.len:
     data[flat] = f(a.getFlat(aIndex(flat)), b.getFlat(bIndex(flat)))
   result = fromData(outShape, data, a.requiresGrad or b.requiresGrad)
-  result.parents = @[a, b]
-  let outT = result
-  result.backwardFn = proc () =
+  attachGraph(result, [a, b]):
     for flat in 0 ..< outT.grad.len:
       let g = outT.grad[flat]
       if g == T(0): continue
@@ -1146,9 +1860,7 @@ proc reduce[T](a: Tensor[T], dim: int, keepdim: bool,
       cudabackend.tnCudaReduceAll(devPtr(src), outDev, src.numel.cint,
                                   T(scale))
       result = fromDevData[T](outShape, outDev, src.requiresGrad)
-      result.parents = @[src]
-      let outT = result
-      result.backwardFn = proc () =
+      attachGraph(result, [src]):
         if src.requiresGrad:
           cudabackend.tnCudaBroadcastGradAll(ensureGradDev(outT),
                                              ensureGradDev(src),
@@ -1165,9 +1877,7 @@ proc reduce[T](a: Tensor[T], dim: int, keepdim: bool,
     cudabackend.tnCudaReduceLast(devPtr(src), outDev, rows.cint,
                                  last.cint, T(scale))
     result = fromDevData[T](outShape, outDev, src.requiresGrad)
-    result.parents = @[src]
-    let outT = result
-    result.backwardFn = proc () =
+    attachGraph(result, [src]):
       if src.requiresGrad:
         cudabackend.tnCudaBroadcastGradLast(ensureGradDev(outT),
                                             ensureGradDev(src),
@@ -1180,22 +1890,25 @@ proc reduce[T](a: Tensor[T], dim: int, keepdim: bool,
     if keepdim:
       for _ in a.shape: outShape.add 1
     let ap = a.dataPtr
-    var s0, s1, s2, s3 = T(0)
-    var i = 0
-    while i + 3 < a.numel:
-      s0 += ap[i]; s1 += ap[i + 1]; s2 += ap[i + 2]; s3 += ap[i + 3]
-      i += 4
-    while i < a.numel:
-      s0 += ap[i]; i += 1
-    let total = ((s0 + s1) + (s2 + s3)) * T(scale)
+    var total: T
+    if a.numel >= 8192:
+      # acumuladores vetoriais: ordem de soma muda (declarado)
+      total = sumAllKernel(ap, a.numel, T(scale))
+    else:
+      var s0, s1, s2, s3 = T(0)
+      var i = 0
+      while i + 3 < a.numel:
+        s0 += ap[i]; s1 += ap[i + 1]; s2 += ap[i + 2]; s3 += ap[i + 3]
+        i += 4
+      while i < a.numel:
+        s0 += ap[i]; i += 1
+      total = ((s0 + s1) + (s2 + s3)) * T(scale)
     result = fromData(outShape, @[total], a.requiresGrad)
-    result.parents = @[a]
-    let outT = result
-    result.backwardFn = proc () =
-      if a.requiresGrad:
-        let g = outT.grad[0] * T(scale)
-        for j in 0 ..< a.numel:
-          a.grad[j] += g
+    attachGraph(result, [a]):
+      if a.requiresGrad and a.numel > 0:
+        addScalarKernel(
+          gradAddr(a), a.numel,
+          outT.grad[0] * T(scale))
     return result
   if dim != -999 and a.ndim > 0 and
      normalizeDim(dim, a.ndim) == a.ndim - 1 and a.isContiguous:
@@ -1204,22 +1917,45 @@ proc reduce[T](a: Tensor[T], dim: int, keepdim: bool,
     let rows = a.numel div last
     var outShape = a.shape[0 ..< a.ndim - 1]
     if keepdim: outShape.add 1
-    var data = newSeq[T](rows)
+    var data = newSeqUninit[T](rows)
     let ap = a.dataPtr
-    for r in 0 ..< rows:
-      var s = T(0)
-      for j in 0 ..< last:
-        s += ap[r * last + j]
-      data[r] = s * T(scale)
+    if last >= 32:
+      sumLastKernel(ap, cast[ptr UncheckedArray[T]](addr data[0]),
+                    rows, last, T(scale))
+    else:
+      # linha curta: soma sequencial, mesma ordem de antes
+      for r in 0 ..< rows:
+        var s = T(0)
+        for j in 0 ..< last:
+          s += ap[r * last + j]
+        data[r] = s * T(scale)
     result = fromData(outShape, data, a.requiresGrad)
-    result.parents = @[a]
-    let outT = result
-    result.backwardFn = proc () =
-      if a.requiresGrad:
-        for r in 0 ..< rows:
-          let g = outT.grad[r] * T(scale)
-          for j in 0 ..< last:
-            a.grad[r * last + j] += g
+    attachGraph(result, [a]):
+      if a.requiresGrad and a.numel > 0:
+        bcastLastBwdKernel(
+          gradAddr(outT),
+          gradAddr(a),
+          rows, last, T(scale))
+    return result
+  if dim != -999 and a.ndim > 1 and
+     normalizeDim(dim, a.ndim) == 0 and a.isContiguous:
+    # caminho rápido primeira dim: soma linhas inteiras (vetoriza;
+    # por saída a ordem é a das linhas, como no caminho genérico)
+    let rows = a.shape[0]
+    let cols = a.numel div rows
+    var outShape = a.shape[1 .. ^1]
+    if keepdim: outShape.insert(1, 0)
+    var data = newSeqUninit[T](cols)
+    sumFirstKernel(a.dataPtr,
+                   cast[ptr UncheckedArray[T]](addr data[0]),
+                   rows, cols, T(scale))
+    result = fromData(outShape, data, a.requiresGrad)
+    attachGraph(result, [a]):
+      if a.requiresGrad and a.numel > 0:
+        bcastFirstBwdKernel(
+          gradAddr(outT),
+          gradAddr(a),
+          rows, cols, T(scale))
     return result
   var outShape: seq[int]
   var n = 1
@@ -1252,9 +1988,7 @@ proc reduce[T](a: Tensor[T], dim: int, keepdim: bool,
         indexMap[flat] = ravel(idx, outShape)
     data[indexMap[flat]] += a.getFlat(flat) * T(scale)
   result = fromData(outShape, data, a.requiresGrad)
-  result.parents = @[a]
-  let outT = result
-  result.backwardFn = proc () =
+  attachGraph(result, [a]):
     for flat in 0 ..< a.numel:
       a.grad[flat] += outT.grad[indexMap[flat]] * T(scale)
 
@@ -1275,23 +2009,55 @@ proc max*[T](a: Tensor[T], dim: int, keepdim = false): Tensor[T] =
       if keepdim: outShape.add 1
     else:
       outShape.add d
-  var data = newSeq[T](numel(outShape))
-  var argmaxFlat = newSeq[int](numel(outShape))
-  for i in 0 ..< data.len: data[i] = T(-Inf)
-  for flat in 0 ..< a.numel:
-    var idx = unravel(flat, a.shape)
-    let outFlat = if keepdim:
-                    idx[nd] = 0; ravel(idx, outShape)
-                  else:
-                    idx.delete(nd); ravel(idx, outShape)
-    let v = a.getFlat(flat)
-    if v > data[outFlat]:
-      data[outFlat] = v
-      argmaxFlat[outFlat] = flat
+  var data = newSeqUninit[T](numel(outShape))
+  var argmaxFlat = if a.requiresGrad: newSeq[int](numel(outShape))
+                   else: newSeq[int]()
+  if a.isContiguous and a.numel > 0 and nd == a.ndim - 1:
+    # última dim: linhas contíguas, sem unravel por elemento
+    let last = a.shape[^1]
+    let rows = a.numel div last
+    if a.requiresGrad:
+      var arg = newSeqUninit[cint](rows)
+      maxLastKernel(a.dataPtr,
+                    cast[ptr UncheckedArray[T]](addr data[0]),
+                    cast[ptr UncheckedArray[cint]](addr arg[0]),
+                    rows, last)
+      for r in 0 ..< rows:
+        argmaxFlat[r] = r * last + int(arg[r])
+    else:
+      maxLastValKernel(a.dataPtr,
+                       cast[ptr UncheckedArray[T]](addr data[0]),
+                       rows, last)
+  elif a.isContiguous and a.numel > 0 and nd == 0 and a.ndim > 1:
+    let rows = a.shape[0]
+    let cols = a.numel div rows
+    if a.requiresGrad:
+      var arg = newSeqUninit[cint](cols)
+      maxFirstKernel(a.dataPtr,
+                     cast[ptr UncheckedArray[T]](addr data[0]),
+                     cast[ptr UncheckedArray[cint]](addr arg[0]),
+                     rows, cols)
+      for j in 0 ..< cols:
+        argmaxFlat[j] = int(arg[j]) * cols + j
+    else:
+      maxFirstValKernel(a.dataPtr,
+                        cast[ptr UncheckedArray[T]](addr data[0]),
+                        rows, cols)
+  else:
+    for i in 0 ..< data.len: data[i] = T(-Inf)
+    for flat in 0 ..< a.numel:
+      var idx = unravel(flat, a.shape)
+      let outFlat = if keepdim:
+                      idx[nd] = 0; ravel(idx, outShape)
+                    else:
+                      idx.delete(nd); ravel(idx, outShape)
+      let v = a.getFlat(flat)
+      if v > data[outFlat]:
+        data[outFlat] = v
+        if a.requiresGrad:
+          argmaxFlat[outFlat] = flat
   result = fromData(outShape, data, a.requiresGrad)
-  result.parents = @[a]
-  let outT = result
-  result.backwardFn = proc () =
+  attachGraph(result, [a]):
     for i in 0 ..< outT.grad.len:
       a.grad[argmaxFlat[i]] += outT.grad[i]
 
@@ -1302,7 +2068,31 @@ proc argmax*[T](a: Tensor[T], dim: int): seq[int] =
   for i, d in a.shape:
     if i != nd: outShape.add d
   result = newSeq[int](numel(outShape))
-  var best = newSeq[T](numel(outShape))
+  if a.device == devCpu and a.isContiguous and a.numel > 0 and
+     nd == a.ndim - 1:
+    let last = a.shape[^1]
+    let rows = a.numel div last
+    var vals = newSeqUninit[T](rows)
+    var arg = newSeqUninit[cint](rows)
+    maxLastKernel(a.dataPtr,
+                  cast[ptr UncheckedArray[T]](addr vals[0]),
+                  cast[ptr UncheckedArray[cint]](addr arg[0]),
+                  rows, last)
+    for r in 0 ..< rows: result[r] = int(arg[r])
+    return result
+  if a.device == devCpu and a.isContiguous and a.numel > 0 and
+     nd == 0 and a.ndim > 1:
+    let rows = a.shape[0]
+    let cols = a.numel div rows
+    var vals = newSeqUninit[T](cols)
+    var arg = newSeqUninit[cint](cols)
+    maxFirstKernel(a.dataPtr,
+                   cast[ptr UncheckedArray[T]](addr vals[0]),
+                   cast[ptr UncheckedArray[cint]](addr arg[0]),
+                   rows, cols)
+    for j in 0 ..< cols: result[j] = int(arg[j])
+    return result
+  var best = newSeqUninit[T](numel(outShape))
   for i in 0 ..< best.len: best[i] = T(-Inf)
   for flat in 0 ..< a.numel:
     var idx = unravel(flat, a.shape)
@@ -1324,9 +2114,7 @@ proc softmax*[T](a: Tensor[T], dim = -1): Tensor[T] =
     let outDev = cudabackend.devAlloc[T](src.numel)
     cudabackend.tnCudaSoftmax(devPtr(src), outDev, rows.cint, last.cint)
     result = fromDevData[T](src.shape, outDev, src.requiresGrad)
-    result.parents = @[src]
-    let outT = result
-    result.backwardFn = proc () =
+    attachGraph(result, [src]):
       if src.requiresGrad and src.numel > 0:
         cudabackend.tnCudaSoftmaxBwd(devPtr(outT), ensureGradDev(outT),
                                      ensureGradDev(src), rows.cint,
@@ -1336,22 +2124,20 @@ proc softmax*[T](a: Tensor[T], dim = -1): Tensor[T] =
     # caminho rápido última dim: linhas contíguas (atenção, CE)
     let last = a.shape[^1]
     let rows = a.numel div last
-    var data = newSeq[T](a.numel)
+    var data = newSeqUninit[T](a.numel)
     if a.numel > 0:
       softmaxKernel(a.dataPtr,
                     cast[ptr UncheckedArray[T]](addr data[0]),
                     rows, last)
     result = fromData(a.shape, data, a.requiresGrad)
-    result.parents = @[a]
-    let outT = result
-    result.backwardFn = proc () =
+    attachGraph(result, [a]):
       if a.requiresGrad and a.numel > 0:
         softmaxBwdKernel(
           cast[ptr UncheckedArray[T]](addr outT.storage.data[outT.offset]),
-          cast[ptr UncheckedArray[T]](addr outT.grad[0]),
-          cast[ptr UncheckedArray[T]](addr a.grad[0]), rows, last)
+          gradAddr(outT),
+          gradAddr(a), rows, last)
     return result
-  var data = newSeq[T](a.numel)
+  var data = newSeqUninit[T](a.numel)
   # para cada "linha" ao longo de nd: max, soma dos exp, normaliza
   for flat in 0 ..< a.numel:
     var idx = unravel(flat, a.shape)
@@ -1371,9 +2157,7 @@ proc softmax*[T](a: Tensor[T], dim = -1): Tensor[T] =
       let f = ravel(idx, a.shape)
       data[f] = T(float64(data[f]) / total)
   result = fromData(a.shape, data, a.requiresGrad)
-  result.parents = @[a]
-  let outT = result
-  result.backwardFn = proc () =
+  attachGraph(result, [a]):
     # dx_i = y_i * (g_i - sum_j g_j * y_j)
     for flat in 0 ..< a.numel:
       var idx = unravel(flat, a.shape)
@@ -1400,7 +2184,7 @@ proc cat*[T](tensors: openArray[Tensor[T]], dim = 0): Tensor[T] =
       if i != nd: doAssert t.shape[i] == outShape[i]
     total += t.shape[nd]
   outShape[nd] = total
-  var data = newSeq[T](numel(outShape))
+  var data = newSeqUninit[T](numel(outShape))
   var maps: seq[seq[int]]  # por tensor: posição dele -> posição na saída
   var offsetAlong = 0
   for t in tensors:
@@ -1416,10 +2200,8 @@ proc cat*[T](tensors: openArray[Tensor[T]], dim = 0): Tensor[T] =
   for t in tensors:
     if t.requiresGrad: anyGrad = true
   result = fromData(outShape, data, anyGrad)
-  result.parents = @tensors
-  let outT = result
-  let parentsCopy = @tensors
-  result.backwardFn = proc () =
+  let parentsCopy = if anyGrad: @tensors else: newSeq[Tensor[T]]()
+  attachGraph(result, tensors):
     for ti, t in parentsCopy:
       for flat in 0 ..< t.numel:
         t.grad[flat] += outT.grad[maps[ti][flat]]
@@ -2141,9 +2923,7 @@ proc matmul*[T](a, b: Tensor[T]): Tensor[T] =
                                     aStride.cint, bStride.cint)
     result = fromDevData[T](outShape, outDev,
                          ac.requiresGrad or bc.requiresGrad)
-    result.parents = @[ac, bc]
-    let outT = result
-    result.backwardFn = proc () =
+    attachGraph(result, [ac, bc]):
       # lote compartilhado (stride 0) acumula no mesmo grad: lança por
       # lote p/ serializar na stream e não correr atomic no kernel
       if ac.requiresGrad:
@@ -2195,12 +2975,10 @@ proc matmul*[T](a, b: Tensor[T]): Tensor[T] =
     let op = cast[ptr UncheckedArray[T]](addr data[0])
     mmKernel(ap, bp, op, m, k, n)
     result = fromData(@[m, n], data, a.requiresGrad or b.requiresGrad)
-    result.parents = @[a, b]
-    let outT = result
-    result.backwardFn = proc () =
-      let gp = cast[ptr UncheckedArray[T]](addr outT.grad[0])
-      let agp = cast[ptr UncheckedArray[T]](addr a.grad[0])
-      let bgp = cast[ptr UncheckedArray[T]](addr b.grad[0])
+    attachGraph(result, [a, b]):
+      let gp = gradAddr(outT)
+      let agp = gradAddr(a)
+      let bgp = gradAddr(b)
       if a.requiresGrad:
         mmTbKernel(gp, bp, agp, m, k, n)   # dA = dOut @ B^T
       if b.requiresGrad:
@@ -2236,12 +3014,10 @@ proc matmul*[T](a, b: Tensor[T]): Tensor[T] =
       mmKernel(offsetPtr(ap, aBase), offsetPtr(bp, bBase),
                offsetPtr(op, oBase), m, k, n)
     result = fromData(outShape, data, a.requiresGrad or b.requiresGrad)
-    result.parents = @[a, b]
-    let outT = result
-    result.backwardFn = proc () =
-      let gp = cast[ptr UncheckedArray[T]](addr outT.grad[0])
-      let agp = cast[ptr UncheckedArray[T]](addr a.grad[0])
-      let bgp = cast[ptr UncheckedArray[T]](addr b.grad[0])
+    attachGraph(result, [a, b]):
+      let gp = gradAddr(outT)
+      let agp = gradAddr(a)
+      let bgp = gradAddr(b)
       for batch in 0 ..< batches:
         let batchIdx = unravel(batch, batchShape)
         let aBase = batchFlat(a, batchIdx) * m * k
@@ -2268,9 +3044,7 @@ proc matmul*[T](a, b: Tensor[T]): Tensor[T] =
           data[oBase + i * n + j] += aik *
             b.storage.data[bBase + kk * b.strides[^2] + j * b.strides[^1]]
   result = fromData(outShape, data, a.requiresGrad or b.requiresGrad)
-  result.parents = @[a, b]
-  let outT = result
-  result.backwardFn = proc () =
+  attachGraph(result, [a, b]):
     for batch in 0 ..< batches:
       let batchIdx = unravel(batch, batchShape)
       let aBase = batchOffset(a, batchIdx, batchShape)
@@ -2309,9 +3083,7 @@ proc mseLoss*[T](pred, target: Tensor[T]): Tensor[T] =
     s += d * d
   result = fromData(newSeq[int](),
                     @[T(s / pred.numel.float64)], pred.requiresGrad)
-  result.parents = @[pred]
-  let outT = result
-  result.backwardFn = proc () =
+  attachGraph(result, [pred]):
     let n = pred.numel.float64
     for i in 0 ..< pred.numel:
       pred.grad[i] += outT.grad[0] *
@@ -2383,10 +3155,8 @@ proc gatherFlat*[T](t: Tensor[T], indices: openArray[int],
       if idx >= 0:
         data[i] = t.getFlat(idx)
   result = fromData(@outShape, data, t.requiresGrad)
-  result.parents = @[t]
-  let outT = result
-  let idxCopy = @indices
-  result.backwardFn = proc () =
+  let idxCopy = if t.requiresGrad: @indices else: newSeq[int]()
+  attachGraph(result, [t]):
     for i, idx in idxCopy:
       if idx >= 0:
         t.grad[idx] += outT.grad[i]
@@ -2429,10 +3199,8 @@ proc indexSelect*[T](t: Tensor[T], dim: int,
               addr t.storage.data[t.offset + idx * rowSize],
               rowSize * sizeof(T))
     result = fromData(outShape, data, t.requiresGrad)
-    result.parents = @[t]
-    let outT = result
-    let idxCopy = @indices
-    result.backwardFn = proc () =
+    let idxCopy = if t.requiresGrad: @indices else: newSeq[int]()
+    attachGraph(result, [t]):
       for i, idx in idxCopy:
         for j in 0 ..< rowSize:
           t.grad[idx * rowSize + j] += outT.grad[i * rowSize + j]
@@ -2486,9 +3254,8 @@ proc node*[T](shape: openArray[int], data: seq[T],
     doAssert p.device == devCpu, "node customizado é CPU na v1"
     if p.requiresGrad: anyGrad = true
   result = fromData(@shape, data, anyGrad)
-  result.parents = @parents
-  let outT = result
-  result.backwardFn = proc () = backwardFn(outT.grad)
+  attachGraph(result, parents):
+    backwardFn(outT.grad)
 
 proc dataPtr*[T](t: Tensor[T]): ptr UncheckedArray[T] =
   ## Ponteiro cru pros dados CPU (tensor contíguo). Para kernels CPU.
@@ -2497,9 +3264,13 @@ proc dataPtr*[T](t: Tensor[T]): ptr UncheckedArray[T] =
   cast[ptr UncheckedArray[T]](addr t.storage.data[t.offset])
 
 proc gradPtr*[T](t: Tensor[T]): ptr UncheckedArray[T] =
+  ## Ponteiro cru pro gradiente CPU (materializa zerado se preciso).
   if t.device == devCuda:
     syncGrad(t)
-  cast[ptr UncheckedArray[T]](addr t.grad[0])
+  ensureGrad(t)
+  if t.grad.len == 0:
+    return nil
+  gradAddr(t)
 
 proc dataPtrCuda*[T](t: Tensor[T]): ptr T =
   ## Ponteiro cru pros dados na GPU (tensor contíguo). P/ otimizadores.

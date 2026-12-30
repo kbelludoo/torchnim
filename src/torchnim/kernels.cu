@@ -989,17 +989,36 @@ __shared__ __align__(16) unsigned char megaShmem[16384];
 //     16, o índice é transposto (bh = idx % (B*H), t = idx/(B*H))
 //     e cada warp/block varre t variado. Medido 2026-12-30:
 //     atenção fwd+bwd = ~81% do step no perfil (matmul ~10%).
+//  32 attn backward warp-por-j (fatia 2026-12-30, attn_bwd era
+//     ~57% do step com OPT=31): bloco cobre (bh, tile de t);
+//     Q/dY/dQ do tile em shared, dK/dV em registrador por warp
+//     (1 atomicAdd shared/par (t,j) em vez de 2), dQ com store
+//     comum (tile exclusivo do bloco), flush dK/dV atômico
+//     1x/tile. dot[t] segue da passada global prévia.
+//  64 como 32, mas dot[t] calculado dentro do bloco (1a passada
+//     sobre Q/dY em shared), sem a passada global de dot nem o
+//     grid.sync() dela. Implica warp-por-j. No warp-por-j o dot
+//     interno também liga sozinho com T >= 256 (medido: ganha na
+//     config maior, perde na v1 T=128).
+// 128 warp-por-j com 2 j's intercalados por warp (ILP; opt-in:
+//     ganhou na config maior com dot interno, inconclusivo na
+//     v1 por throttling da sessão). Default: 63.
+//     TN_MEGA_SPLITS, no caminho warp-por-j, força o tile de t
+//     (8/16/32, se couber na shared); no caminho 1, o nº de
+//     fatias de t como antes.
 __device__ unsigned long long megaProfAcc[32];
 enum MegaProf {
   MP_ZERO = 0, MP_SAMPLE, MP_EMBED, MP_LN_FWD, MP_MATMUL_FWD,
   MP_SPLIT, MP_ATTN_FWD, MP_MERGE, MP_RESID, MP_GELU_FWD, MP_CE,
   MP_MATMUL_BWD, MP_LN_BWD, MP_BIAS_GRAD, MP_GELU_BWD,
   MP_SCATTER_DY, MP_ZERO_DKDV, MP_ATTN_BWD, MP_PACK_DQKV,
-  MP_DX_ADD, MP_EMBED_BWD, MP_ADAM, MP_COUNT
+  MP_DX_ADD, MP_EMBED_BWD, MP_ADAM, MP_ATTN_DOT, MP_COUNT
 };
 enum MegaOpt {
   MO_ATTN_BWD_SHARED = 1, MO_ATTN_FWD_TILE = 2,
-  MO_FASTMATH = 4, MO_ELEM = 8, MO_BALANCE = 16
+  MO_FASTMATH = 4, MO_ELEM = 8, MO_BALANCE = 16,
+  MO_ATTN_BWD_WARPJ = 32, MO_ATTN_BWD_DOTIN = 64,
+  MO_ATTN_BWD_2J = 128
 };
 #ifndef TN_MEGA_MINBLOCKS
 #define TN_MEGA_MINBLOCKS 2
@@ -1743,6 +1762,171 @@ __device__ void attnBackwardShared(const float* Q, const float* K,
   }
 }
 
+// Atenção backward warp-por-j: bloco cobre (bh, tile de TT
+// linhas t); Q/dY/dQ do tile ficam em shared (stride HS+4 p/
+// espalhar os bancos dos atomicAdd de dQ entre warps, ordem de
+// tt rotacionada por warp pelo mesmo motivo) e cada warp é dono
+// de JJ colunas j, com K/V e dK/dV em registrador — 1 atomicAdd
+// shared por par (t,j) (só dQ) contra 2 no caminho por tile de
+// j, e nenhum load global por par (Q/dY vêm da shared; K/V são
+// lidos 1x por (j,tile)). dQ sai com store comum (o tile é
+// exclusivo do bloco); dK/dV flush atômico global 1x por tile
+// (DK/DV zerados antes). dot[t] vem de dotBuf (passada global)
+// ou, com internalDot, de uma 1a passada do próprio bloco sobre
+// Q/dY em shared (lane 0 acumula dotS[tt] atômico; ordem de
+// soma não-determinística, como nos outros atomics daqui).
+// Tiles de t mais pesados (t maior = mais j) primeiro quando
+// balance, p/ a cauda do grid-stride ser leve. Requer HS
+// potência de 2 <= 128; TT cai p/ caber nos 16 KiB de shared.
+template <int JJ>
+__device__ void attnBackwardWarpJ(const float* Q, const float* K,
+                                  const float* V, const float* DY,
+                                  const float* probs,
+                                  const float* dotBuf, float* DQ,
+                                  float* DK, float* DV, int B,
+                                  int T, int H, int HS,
+                                  float attnScale, int fast,
+                                  int balance, int internalDot,
+                                  int ttOverride) {
+  int TT = 32;
+  while (TT > 8 && 3 * TT * (HS + 4) + 3 * TT > 4096) TT >>= 1;
+  if (ttOverride >= 8 && ttOverride <= 32 &&
+      (ttOverride & (ttOverride - 1)) == 0 &&
+      3 * ttOverride * (HS + 4) + 3 * ttOverride <= 4096)
+    TT = ttOverride;
+  const int stride = HS + 4;
+  float* Qs = (float*)megaShmem;
+  float* DYs = Qs + TT * stride;
+  float* DQs = DYs + TT * stride;
+  float* mxS = DQs + TT * stride;
+  float* invS = mxS + TT;
+  float* dotS = invS + TT;
+  const int tid256 = threadIdx.y * 16 + threadIdx.x;
+  const int warp = tid256 >> 5;
+  const int lane = tid256 & 31;
+  int hsShift = 0;
+  while ((1 << hsShift) < HS) hsShift++;
+  const int tiles = (T + TT - 1) / TT;
+  const int assigns = B * H * tiles;
+  const int rotStep = TT / 8 > 0 ? TT / 8 : 1;
+  for (int g = blockIdx.x; g < assigns; g += gridDim.x) {
+    const int bh = balance ? g % (B * H) : g / tiles;
+    const int tileIdx = balance ? g / (B * H) : g % tiles;
+    const int tile = balance ? (tiles - 1 - tileIdx) : tileIdx;
+    const int t0 = tile * TT;
+    const int tEnd = min(T, t0 + TT);
+    for (int i = tid256; i < TT * HS; i += 256) {
+      const int tt = i >> hsShift, d = i & (HS - 1);
+      const int t = t0 + tt;
+      Qs[tt * stride + d] =
+          t < T ? Q[(bh * T + t) * HS + d] : 0.0f;
+      DYs[tt * stride + d] =
+          t < T ? DY[(bh * T + t) * HS + d] : 0.0f;
+      DQs[tt * stride + d] = 0.0f;
+    }
+    if (tid256 < TT) {
+      const int t = t0 + tid256;
+      if (t < T) {
+        const int r = bh * T + t;
+        mxS[tid256] = probs[r * 2];
+        invS[tid256] = 1.0f / probs[r * 2 + 1];
+        dotS[tid256] = internalDot ? 0.0f : dotBuf[r];
+      } else {
+        mxS[tid256] = 0.0f;
+        invS[tid256] = 0.0f;
+        dotS[tid256] = 0.0f;
+      }
+    }
+    __syncthreads();
+    // passadas sobre j: pass=0 só dot interno (se houver),
+    // pass=1 acumula dQ/dK/dV.
+    for (int pass = internalDot ? 0 : 1; pass < 2; pass++) {
+      for (int jBase = 0; jBase < tEnd; jBase += 8 * JJ) {
+        float kreg[JJ][4], vreg[JJ][4];
+        float dk[JJ][4], dv[JJ][4];
+        int js[JJ];
+        #pragma unroll
+        for (int jj = 0; jj < JJ; jj++) {
+          js[jj] = jBase + jj * 8 + warp;
+          #pragma unroll
+          for (int c = 0; c < 4; c++) {
+            const int d = lane + c * 32;
+            const bool ok = js[jj] < tEnd && d < HS;
+            kreg[jj][c] =
+                ok ? K[(bh * T + js[jj]) * HS + d] : 0.0f;
+            vreg[jj][c] =
+                ok ? V[(bh * T + js[jj]) * HS + d] : 0.0f;
+            dk[jj][c] = 0.0f;
+            dv[jj][c] = 0.0f;
+          }
+        }
+        for (int i = 0; i < TT; i++) {
+          const int tt = (i + warp * rotStep) & (TT - 1);
+          const int t = t0 + tt;
+          if (t >= T) continue;
+          #pragma unroll
+          for (int jj = 0; jj < JJ; jj++) {
+            if (js[jj] > t) continue;
+            float qv[4], dyv[4];
+            float s1 = 0.0f, s2 = 0.0f;
+            #pragma unroll
+            for (int c = 0; c < 4; c++) {
+              const int d = lane + c * 32;
+              qv[c] = d < HS ? Qs[tt * stride + d] : 0.0f;
+              dyv[c] = d < HS ? DYs[tt * stride + d] : 0.0f;
+              s1 += qv[c] * kreg[jj][c];
+              s2 += dyv[c] * vreg[jj][c];
+            }
+            const float p =
+                megaExpf(warpSum(s1) * attnScale - mxS[tt], fast) *
+                invS[tt];
+            const float s2sum = warpSum(s2);
+            if (pass == 0) {
+              if (lane == 0) atomicAdd(&dotS[tt], p * s2sum);
+            } else {
+              const float ds =
+                  p * (s2sum - dotS[tt]) * attnScale;
+              #pragma unroll
+              for (int c = 0; c < 4; c++) {
+                const int d = lane + c * 32;
+                if (d < HS) {
+                  dk[jj][c] += ds * qv[c];
+                  dv[jj][c] += p * dyv[c];
+                  atomicAdd(&DQs[tt * stride + d],
+                            ds * kreg[jj][c]);
+                }
+              }
+            }
+          }
+        }
+        if (pass == 1) {
+          #pragma unroll
+          for (int jj = 0; jj < JJ; jj++) {
+            if (js[jj] >= tEnd) continue;
+            #pragma unroll
+            for (int c = 0; c < 4; c++) {
+              const int d = lane + c * 32;
+              if (d < HS) {
+                atomicAdd(&DK[(bh * T + js[jj]) * HS + d],
+                          dk[jj][c]);
+                atomicAdd(&DV[(bh * T + js[jj]) * HS + d],
+                          dv[jj][c]);
+              }
+            }
+          }
+        }
+      }
+      __syncthreads();
+    }
+    for (int i = tid256; i < TT * HS; i += 256) {
+      const int tt = i >> hsShift, d = i & (HS - 1);
+      const int t = t0 + tt;
+      if (t < T) DQ[(bh * T + t) * HS + d] = DQs[tt * stride + d];
+    }
+    __syncthreads();
+  }
+}
+
 }  // namespace mega
 
 __global__ void __launch_bounds__(256, TN_MEGA_MINBLOCKS) megaTrainKernel(const int* corpus, int corpusLen,
@@ -2147,11 +2331,22 @@ __global__ void __launch_bounds__(256, TN_MEGA_MINBLOCKS) megaTrainKernel(const 
         scratch[S_DV + i] = 0.0f;
       }
       PHASE(MP_ZERO_DKDV);
-      if ((optFlags & MO_ATTN_BWD_SHARED) && HS <= 128 &&
-          (HS & (HS - 1)) == 0) {
+      const int useWarpJ =
+          (optFlags & (MO_ATTN_BWD_WARPJ | MO_ATTN_BWD_DOTIN)) &&
+          HS <= 128 && (HS & (HS - 1)) == 0;
+      // Dot interno: forçado pelo bit 64 e automático no
+      // warp-por-j com T >= 256 (medido 2026-12-30: na config
+      // maior ele corta a passada global de dot, ~25% do step;
+      // na v1 T=128 a passada separada é mais rápida).
+      const int dotInternal =
+          useWarpJ &&
+          ((optFlags & MO_ATTN_BWD_DOTIN) || T >= 256);
+      if (((optFlags & MO_ATTN_BWD_SHARED) || useWarpJ) &&
+          HS <= 128 && (HS & (HS - 1)) == 0) {
         // dot[t] pré-computado warp-por-linha em S_DQKV (morto
-        // nesta fase; o pack de dqkv escreve por cima depois)
-        {
+        // nesta fase; o pack de dqkv escreve por cima depois).
+        // Com dot interno (64) a passada e o sync dela somem.
+        if (!dotInternal) {
           const int lane = tid & 31;
           const int warp = tid >> 5;
           const int nwarps = nthreads >> 5;
@@ -2178,14 +2373,31 @@ __global__ void __launch_bounds__(256, TN_MEGA_MINBLOCKS) megaTrainKernel(const 
             }
             if (lane == 0) scratch[S_DQKV + r] = dot;
           }
+          PHASE(MP_ATTN_DOT); // sync real: dotBuf lido por outros blocos
         }
-        PHASE(MP_ATTN_BWD); // sync real: dotBuf lido por outros blocos
-        attnBackwardShared(act + A_Q, act + A_K, act + A_V,
-                           scratch + S_DYH, act + A_PROBS,
-                           scratch + S_DQKV, scratch + S_DQ,
-                           scratch + S_DK, scratch + S_DV, B, T, H,
-                           HS, attnScale, fastMath, balance,
-                           attnSplits);
+        if (useWarpJ) {
+          if (optFlags & MO_ATTN_BWD_2J)
+            attnBackwardWarpJ<2>(
+                act + A_Q, act + A_K, act + A_V, scratch + S_DYH,
+                act + A_PROBS, scratch + S_DQKV, scratch + S_DQ,
+                scratch + S_DK, scratch + S_DV, B, T, H, HS,
+                attnScale, fastMath, balance, dotInternal,
+                attnSplits);
+          else
+            attnBackwardWarpJ<1>(
+                act + A_Q, act + A_K, act + A_V, scratch + S_DYH,
+                act + A_PROBS, scratch + S_DQKV, scratch + S_DQ,
+                scratch + S_DK, scratch + S_DV, B, T, H, HS,
+                attnScale, fastMath, balance, dotInternal,
+                attnSplits);
+        } else {
+          attnBackwardShared(act + A_Q, act + A_K, act + A_V,
+                             scratch + S_DYH, act + A_PROBS,
+                             scratch + S_DQKV, scratch + S_DQ,
+                             scratch + S_DK, scratch + S_DV, B, T, H,
+                             HS, attnScale, fastMath, balance,
+                             attnSplits);
+        }
       } else {
         const int lane = tid & 31;
         const int warp = tid >> 5;
@@ -2388,7 +2600,7 @@ int tnCudaMegaTrain(const int* corpus, int corpusLen, int vocab,
   if (outBlocks) *outBlocks = grid;
   // TN_MEGA_OPT: bitmask de otimizações (default todas; 0 =
   // caminho original). TN_MEGA_PROF=1: perfil por fase.
-  int optFlags = 31;
+  int optFlags = 63;  // 31 + warp-por-j (32); ver bits acima
   if (const char* env = getenv("TN_MEGA_OPT")) optFlags = atoi(env);
   int profOn = 0;
   if (const char* env = getenv("TN_MEGA_PROF")) profOn = atoi(env);

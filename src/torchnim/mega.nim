@@ -47,6 +47,13 @@
 ## 38,8 -> 26,7 ms/step; gpt_mega 100 steps: 0,041 -> 0,027
 ## s/step com validação igual (2,8235). Detalhe e ressalvas em
 ## PROF-RESUMO.md; bench em examples/mega_prof_bench.cu.
+## Atenção backward warp-por-j (2026-12-30, default ligado):
+## bloco cobre (bh, tile de t) com Q/dY/dQ em shared e dK/dV em
+## registrador; dot[t] dentro do bloco quando T >= 256. Mesma
+## sessão T4: v1 26,0 -> 24,8 ms/step (attn_bwd+dot 14,5 ->
+## 13,0), config maior 304,7 -> 279,8 (attn 201 -> 175);
+## test_mega_cuda verde, validação gpt_mega comparável.
+## Detalhe em ATTN-BWD-RESUMO.md.
 ##
 ## Layout dos pesos no buffer plano (espelho de kernels.cu):
 ##   tokEmb [V*C] | posEmb [T*C] | Lx bloco | lnF [2*C]

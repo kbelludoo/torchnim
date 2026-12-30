@@ -60,7 +60,7 @@ static const char* kPhaseNames[] = {
     "residual",    "gelu_fwd",    "ce",          "matmul_bwd",
     "ln_bwd",      "bias_grad",   "gelu_bwd",    "scatter_dy",
     "zero_dkdv",   "attn_bwd",    "pack_dqkv",   "dx_add",
-    "embed_bwd",   "adam"};
+    "embed_bwd",   "adam",        "attn_dot"};
 
 int main(int argc, char** argv) {
   int steps = 150, warmup = 10;

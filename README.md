@@ -39,7 +39,7 @@ Depois, no seu código: `import torchnim`.
   determinístico e salvar/carregar pesos (`saveStateDict`/`loadStateDict`;
   **safetensors** ler/escrever com `saveSafetensors`/`loadSafetensors`,
   F32/F64, metadata, erro claro em dtype errado — fase 5)
-- **50 testes CPU** (16 tensor + 11 nn + 6 transformer + 6 safetensors + 11 ONNX) (+ testes GPU em `tests/test_cuda.nim`, `tests/test_gpt_cuda.nim` e `tests/test_mega_cuda.nim`, com skip limpo sem GPU), incluindo gradcheck (analítico vs numérico, erro < 1e-6) de
+- **59 testes CPU** (16 tensor + 11 nn + 6 transformer + 6 safetensors + 11 ONNX + 9 elementwise/redução) (+ testes GPU em `tests/test_cuda.nim`, `tests/test_gpt_cuda.nim` e `tests/test_mega_cuda.nim`, com skip limpo sem GPU), incluindo gradcheck (analítico vs numérico, erro < 1e-6) de
   views/broadcast/elementwise/reduções/softmax/cat/matmul em lote, Conv2d,
   pooling, Embedding, LayerNorm, CrossEntropy e indexSelect
 - **MNIST de verdade** (`examples/mnist.nim`, baixa o dataset na 1ª vez):
@@ -86,7 +86,24 @@ Depois, no seu código: `import torchnim`.
   ~13× para ~2–5× conforme o caminho.
   Elementwise com threads foi medido e **piorou** (16M f32: ~35 ms
   sem threads vs ~117 ms com 4, limitado por memória), então threads
-  ficam só no matmul. Sem PyTorch nesta máquina para comparar —
+  ficam só no matmul (reconfirmado com pool passivo em protótipo:
+  cpu +10–30% por wall −10–15% em host disputado).
+  **Elementwise/redução CPU (2026-12-30):** o gargalo não era o
+  kernel — era o grafo. Toda op montava parents+closure e alocava
+  data+grad zerados mesmo sem gradiente; laço de inferência
+  acumulava ~96 MB/rep de add 8M f32 (RSS 322→3.203 MB em 30 reps).
+  Agora op sem gradiente na CPU não monta grafo nem aloca grad
+  (`t.grad` vazio, como `.grad is None`; `ensureGrad` sob demanda),
+  saída nasce sem zero, view sem gradiente não constrói mapa de
+  índices, kernels despachados fora do laço, transcendentais via
+  libmvec AVX2/dlopen no Linux/glibc (~1 ulp; `TORCHNIM_NO_VEC_MATH=1`
+  desliga), soma vetorial e `sum`/`max`/`argmax` primeira/última dim
+  diretos. Bench `benchmarks/bench_elementwise_cpu.nim` (cpu-time,
+  A/B intercalado, host disputado): add 8M 214,2 → **6,9 ms cpu**,
+  relu 132,6 → **6,1**, tanh 268,2 → **22,2**, soma primeira dim
+  448,8 → **2,3**, max última dim 291,7 → **1,3**, mul fwd+bwd
+  54,8 → **18,3**. Parte do ganho é a retenção do grafo sumir (com
+  `freeGraph` manual o add antigo já caía para ~10 ms). Sem PyTorch nesta máquina para comparar —
   baseline é o próprio torchnim anterior, declarado. Na GPU (Tesla T4) matmul 1024×1024
   entre **279 e 439 GFLOPS** nas rodadas medidas; protótipo WMMA
   (tensor cores FP16, `examples/wmma_bench.cu`) mediu **4.276,9 GFLOPS**
@@ -222,7 +239,21 @@ duas configs, loss step50 1,1435 → **1,1360** (f32: 1,1361),
 0,051 → **0,041 s/step** (grid cooperativo 80 mantido com
 `launch_bounds(256,2)`); `gpt_mega` 200 steps: validação 3,088 →
 2,758. Ressalva: split-K usa `atomicAdd` no gradiente, ordem de soma
-não determinística entre execuções.
+não determinística entre execuções. **Fases não-matmul**: perfil por
+fase (`TN_MEGA_PROF=1`) mostrou atenção backward ~56% e forward ~25%
+do step (matmul ~11%); otimizações ligadas por default, bitmask
+`TN_MEGA_OPT` (0 = caminho original): balanceamento causal da atenção,
+dK/dV e tile K/V em shared, fast-math e elementwise float4. Mesma
+sessão T4: bench 38,8 → **26,7 ms/step** (config v1), 412,7 → 303,9
+(config maior), `gpt_mega` 100 steps 0,041 → **0,027 s/step** com
+validação igual (2,8235); `test_mega_cuda` verde com OPT=31 e OPT=0.
+Detalhe e ressalvas em `PROF-RESUMO.md`, bench em
+`examples/mega_prof_bench.cu`. **Atenção backward warp-por-j**
+(2026-12-30, default): Q/dY/dQ do tile de t em shared, dK/dV em
+registrador por warp, dot[t] dentro do bloco com T ≥ 256; mesma
+sessão T4: v1 26,0 → **24,8 ms/step**, config maior 304,7 →
+**279,8 ms/step**, `test_mega_cuda` verde e validação do
+`gpt_mega` comparável (2,82–2,84). Detalhe em `ATTN-BWD-RESUMO.md`.
 **BitLinear no transformer**: `initGPT(..., bitLinear = true)` roda os
 Linears dos blocos ternários 1,58-bit com STE; no teste de padrão,
 loss 0,0050 vs 0,0031 do float (150 steps).

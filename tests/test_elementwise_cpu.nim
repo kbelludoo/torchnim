@@ -1,0 +1,170 @@
+## Elementwise/redução CPU: inferência sem grafo/grad, kernels
+## especializados (forward+backward), libmvec, reduções vetoriais e
+## fast-paths de max/argmax. Rodar: nim c -r -d:release --mm:orc
+## tests/test_elementwise_cpu.nim (TORCHNIM_NO_VEC_MATH=1 também).
+import std/[math, random, unittest]
+import ../src/torchnim
+
+suite "elementwise/redução CPU":
+  test "inferência não aloca grad nem monta grafo":
+    var rng = initRand(1)
+    let a = randn[float32](@[1000], rng, 0.5, false)
+    let b = randn[float32](@[1000], rng, 0.5, false)
+    let y = relu(a * b + 1.5)
+    check y.grad.len == 0
+    check a.grad.len == 0
+    check sum(y).grad.len == 0
+    check y.reshape(@[10, 100]).grad.len == 0
+    for i in 0 ..< 1000:
+      check abs(float64(y.getFlat(i)) -
+                max(0.0, float64(a.getFlat(i)) *
+                         float64(b.getFlat(i)) + 1.5)) < 1e-6
+
+  test "requiresGrad ligado à mão: zeroGrad/backward materializam":
+    let a = tensor(@[1.0'f32, 2.0, 3.0])
+    a.requiresGrad = true
+    zeroGrad([a])
+    check a.grad == @[0.0'f32, 0, 0]
+    sum(a * a).backward()
+    check a.grad == @[2.0'f32, 4, 6]
+
+  test "backward binário: modos broadcast e ímpares":
+    # sufixo (bias), escalar por linha e mesmo shape, tamanho ímpar
+    var rng = initRand(2)
+    let a = randn[float64](@[37, 53], rng, 0.5, true)
+    let bias = randn[float64](@[53], rng, 0.5, true)
+    let col = randn[float64](@[37, 1], rng, 0.5, true)
+    zeroGrad([a, bias, col])
+    sum((a + bias) * col - a / (bias + 3.0)).backward()
+    # referência ingênua em float64
+    var ga = newSeq[float64](37 * 53)
+    var gbias = newSeq[float64](53)
+    var gcol = newSeq[float64](37)
+    for r in 0 ..< 37:
+      for j in 0 ..< 53:
+        let x = float64(a[r, j])
+        let bb = float64(bias[j])
+        let c = float64(col[r, 0])
+        ga[r * 53 + j] += c - 1.0 / (bb + 3.0)
+        gbias[j] += c + x / ((bb + 3.0) * (bb + 3.0))
+        gcol[r] += x + bb
+    for i in 0 ..< ga.len:
+      check abs(float64(a.grad[i]) - ga[i]) < 1e-9
+    for j in 0 ..< 53:
+      check abs(float64(bias.grad[j]) - gbias[j]) < 1e-9
+    for r in 0 ..< 37:
+      check abs(float64(col.grad[r]) - gcol[r]) < 1e-9
+
+  test "unárias vetorizadas: valor e backward (cauda ímpar)":
+    var rng = initRand(3)
+    let n = 100_003  # não múltiplo de 8/4: exercita a cauda
+    let a = randn[float32](@[n], rng, 0.7, false)
+    for (y, f) in [(tanh(a), proc (x: float64): float64 = tanh(x)),
+                   (exp(a), proc (x: float64): float64 = exp(x)),
+                   (sigmoid(a),
+                    proc (x: float64): float64 = 1.0 / (1.0 + exp(-x))),
+                   (gelu(a), proc (x: float64): float64 =
+                      0.5 * x * (1.0 + tanh(0.7978845608028654 *
+                        (x + 0.044715 * x * x * x))))]:
+      var mx = 0.0
+      for i in 0 ..< n:
+        mx = max(mx, abs(float64(y.getFlat(i)) -
+                         f(float64(a.getFlat(i)))))
+      check mx < 2e-6  # libmvec ~1 ulp; escalar também passa
+    let pos = relu(a) + 0.5
+    let lg = log(pos)
+    let sq = sqrt(pos)
+    for i in 0 ..< n:
+      let x = float64(pos.getFlat(i))
+      check abs(float64(lg.getFlat(i)) - ln(x)) < 2e-6
+      check abs(float64(sq.getFlat(i)) - sqrt(x)) < 1e-6
+    # backward de tanh/sigmoid contra derivada analítica
+    let g = randn[float32](@[n], rng, 0.5, true)
+    zeroGrad([g])
+    sum(tanh(g) + sigmoid(g)).backward()
+    for i in 0 ..< n:
+      let x = float64(g.getFlat(i))
+      let t = tanh(x)
+      let s = 1.0 / (1.0 + exp(-x))
+      check abs(float64(g.grad[i]) -
+                ((1.0 - t * t) + s * (1.0 - s))) < 2e-6
+
+  test "soma grande vetorial contra referência float64":
+    var rng = initRand(4)
+    let a = randn[float32](@[1_000_003], rng, 1.0, true)
+    var ref64 = 0.0
+    for i in 0 ..< a.numel:
+      ref64 += float64(a.getFlat(i))
+    let total = sum(a)
+    # ordem vetorial: erro bem abaixo do sequencial float32
+    check abs(float64(total.item) - ref64) < 0.05
+    zeroGrad([a])
+    total.backward()
+    for i in [0, 1, 500_000, 1_000_002]:
+      check a.grad[i] == 1.0'f32
+
+  test "sum/mean última e primeira dim, com backward":
+    var rng = initRand(5)
+    let a = randn[float64](@[41, 67], rng, 0.5, true)
+    let last = sum(a, dim = -1)
+    let first = sum(a, dim = 0)
+    let meanFirst = mean(a, dim = 0)
+    for r in 0 ..< 41:
+      var s = 0.0
+      for j in 0 ..< 67: s += float64(a[r, j])
+      check abs(float64(last.getFlat(r)) - s) < 1e-9
+    for j in 0 ..< 67:
+      var s = 0.0
+      for r in 0 ..< 41: s += float64(a[r, j])
+      check abs(float64(first.getFlat(j)) - s) < 1e-9
+      check abs(float64(meanFirst.getFlat(j)) - s / 41.0) < 1e-9
+    check sum(a, dim = 0, keepdim = true).shape == @[1, 67]
+    zeroGrad([a])
+    (sum(last) + sum(first)).backward()
+    for i in 0 ..< a.numel:
+      check abs(float64(a.grad[i]) - 2.0) < 1e-12
+
+  test "max/argmax última e primeira dim, empate e backward":
+    let a = tensor(@[@[1.0'f32, 5, 5, 2], @[7, 0, 7, 1],
+                     @[3, 3, 2, 9]])
+    check max(a, dim = -1).data == @[5.0'f32, 7, 9]
+    check argmax(a, dim = -1) == @[1, 0, 3]  # empate: primeiro
+    check max(a, dim = 0).data == @[7.0'f32, 5, 7, 9]
+    check argmax(a, dim = 0) == @[1, 0, 1, 2]
+    check max(a, dim = 1, keepdim = true).shape == @[3, 1]
+    let g = tensor(@[@[1.0'f32, 5, 5, 2], @[7, 0, 7, 1]],
+                    requiresGrad = true)
+    zeroGrad([g])
+    sum(max(g, dim = -1)).backward()
+    check g.grad == @[0.0'f32, 1, 0, 0, 1, 0, 0, 0]
+    zeroGrad([g])
+    sum(max(g, dim = 0)).backward()
+    check g.grad == @[0.0'f32, 1, 0, 1, 1, 0, 1, 0]
+
+  test "view sem gradiente e com gradiente":
+    var rng = initRand(6)
+    let a = randn[float32](@[30, 40], rng, 0.5, false)
+    let t = a.t
+    check t.shape == @[40, 30]
+    check t.getFlat(1) == a.getFlat(40)
+    check sum(t).item == sum(a).item or
+          abs(float64(sum(t).item) - float64(sum(a).item)) < 1e-3
+    let g = randn[float64](@[6, 5], rng, 0.5, true)
+    zeroGrad([g])
+    sum(g.t * g.t).backward()
+    for i in 0 ..< g.numel:
+      check abs(float64(g.grad[i]) - 2.0 * float64(g.getFlat(i))) < 1e-9
+
+  test "softmax linhas somam 1 (exp vetorizado)":
+    var rng = initRand(7)
+    let a = randn[float32](@[128, 257], rng, 1.0, true)
+    let y = softmax(a)
+    for r in 0 ..< 128:
+      var s = 0.0
+      for j in 0 ..< 257: s += float64(y[r, j])
+      check abs(s - 1.0) < 1e-5
+    zeroGrad([a])
+    sum(y * y).backward()
+    var gsum = 0.0
+    for i in 0 ..< a.numel: gsum += abs(float64(a.grad[i]))
+    check gsum > 0.0
