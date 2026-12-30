@@ -290,3 +290,14 @@ e **não toca nos kernels provados** — é sugestão para quem chama;
 o comportamento padrão não muda. Aprende com o tempo medido via
 `aprender`. Teste: `tests/test_mini_ia.nim`.
 **Log da mini IA:** cada aprendizado anexa uma linha legível em `mini_ia.log` (`ts= entradas= ajuste= resultado= pesos=<hex ternário>`), pra IA/programador ler depois; ao abrir com `miniIaComLog()` ela retoma os pesos da última linha válida e não perde o que coletou. Zerar: apagar o arquivo ou `zerarLog()`. Biblioteca não escreve sozinha: o log só liga quando o programa pede `miniIaComLog(caminho)`.
+
+**Exemplo de ligação no loop:** `examples/mini_ia_loop.nim` mostra um
+programa ligando o aprendizado de verdade, sem mudar a biblioteca:
+mede a forma de um matmul real, pede a sugestão (caminho/threads/
+bloco — sugestão para quem chama, o kernel não muda por chamada),
+roda o matmul, confere o resultado contra o cálculo ingênuo em Nim
+puro e chama `aprender` com o sinal medido (matmul correto e mais
+rápido que o ingênuo, mesmas matrizes), gravando no log que o próprio
+programa pediu via `miniIaComLog(caminho)` e provando a retomada dos
+pesos ao reabrir. Rodar:
+`nim c -r -d:release examples/mini_ia_loop.nim [log]`.
