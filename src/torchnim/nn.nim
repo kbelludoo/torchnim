@@ -4,6 +4,106 @@
 import std/[math, random]
 import ./tensor
 
+# Kernel da inferência BitLinear empacotada em C emitido: decodifica
+# os códigos de 2 bits (-1/0/+1) direto no FMA, sem materializar o
+# peso float (antes: unpack escalar em Nim + matmul, ~208 cpu_ms num
+# 4096x4096 m=1 contra ~15 do matmul float). m <= 4 funde decode+FMA
+# com um acumulador vetorial por linha de x; m maior decodifica a
+# matriz inteira vetorizado e cai no GEMM existente. A ordem de soma
+# muda contra o caminho antigo (acumuladores vetoriais): diferença
+# de arredondamento float, declarada no bench/README.
+{.emit: """
+#if defined(__AVX2__) && !defined(_MSC_VER)
+#include <immintrin.h>
+#define TN_NN_AVX2 1
+#endif
+/* Decodifica 8 codigos (2 bytes) para float -1/0/+1. */
+#ifdef TN_NN_AVX2
+static __m256 tn_dec8(const unsigned char* p) {
+  unsigned w = (unsigned)p[0] | ((unsigned)p[1] << 8);
+  __m256i v = _mm256_set1_epi32((int)w);
+  __m256i sh = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
+  __m256i code = _mm256_and_si256(_mm256_srlv_epi32(v, sh),
+                                  _mm256_set1_epi32(3));
+  return _mm256_cvtepi32_ps(
+    _mm256_sub_epi32(code, _mm256_set1_epi32(1)));
+}
+static float tn_hsum256(__m256 v) {
+  __m128 s = _mm_add_ps(_mm256_castps256_ps128(v),
+                        _mm256_extractf128_ps(v, 1));
+  s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+  s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+  return _mm_cvtss_f32(s);
+}
+#endif
+/* out[mi*rows + r] = scale[r] * sum_c q[r,c]*x[mi,c] + bias[r],
+   q do pacote de 2 bits (indice i=r*cols+c, byte i/4, shift
+   2*(i%4), codigo q+1). Exige cols % 4 == 0 (linha alinhada em
+   byte) e m <= 4. */
+static void tn_packed_ternary_f32(const unsigned char* __restrict__ pk,
+    const float* __restrict__ x, const float* __restrict__ scales,
+    const float* __restrict__ bias, float* __restrict__ out,
+    int m, int rows, int cols) {
+  int rowBytes = cols / 4;
+  for (int r = 0; r < rows; r++) {
+    const unsigned char* prow = pk + (long)r * rowBytes;
+    float acc[4] = {0, 0, 0, 0};
+    int c = 0;
+#ifdef TN_NN_AVX2
+    __m256 vacc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(),
+                      _mm256_setzero_ps(), _mm256_setzero_ps()};
+    for (; c + 8 <= cols; c += 8) {
+      __m256 q = tn_dec8(prow + c / 4);
+      for (int mi = 0; mi < m; mi++)
+        vacc[mi] = _mm256_fmadd_ps(
+          q, _mm256_loadu_ps(x + (long)mi * cols + c), vacc[mi]);
+    }
+    for (int mi = 0; mi < m; mi++) acc[mi] = tn_hsum256(vacc[mi]);
+#endif
+    for (; c < cols; c++) {
+      int code = (prow[c / 4] >> (2 * (c % 4))) & 3;
+      float q = (float)(code - 1);
+      if (q != 0.0f)
+        for (int mi = 0; mi < m; mi++)
+          acc[mi] += q * x[(long)mi * cols + c];
+    }
+    for (int mi = 0; mi < m; mi++)
+      out[(long)mi * rows + r] = acc[mi] * scales[r] + bias[r];
+  }
+}
+/* Decodifica a matriz inteira p/ float ja multiplicada pela escala
+   da linha (caminho m grande: decode vetorizado + GEMM). */
+static void tn_unpack_ternary_f32(const unsigned char* __restrict__ pk,
+    const float* __restrict__ scales, float* __restrict__ out,
+    int rows, int cols) {
+  for (int r = 0; r < rows; r++) {
+    float sc = scales[r];
+    const unsigned char* prow = pk + (long)r * (cols / 4);
+    float* orow = out + (long)r * cols;
+    int c = 0;
+#ifdef TN_NN_AVX2
+    __m256 vsc = _mm256_set1_ps(sc);
+    for (; c + 8 <= cols; c += 8)
+      _mm256_storeu_ps(orow + c,
+                       _mm256_mul_ps(tn_dec8(prow + c / 4), vsc));
+#endif
+    for (; c < cols; c++) {
+      int code = (prow[c / 4] >> (2 * (c % 4))) & 3;
+      orow[c] = (float)(code - 1) * sc;
+    }
+  }
+}
+""".}
+
+proc tnPackedTernaryF32(pk: ptr byte, x, scales, bias,
+                        outp: ptr UncheckedArray[float32],
+                        m, rows, cols: cint)
+  {.importc: "tn_packed_ternary_f32", nodecl.}
+proc tnUnpackTernaryF32(pk: ptr byte, scales,
+                        outp: ptr UncheckedArray[float32],
+                        rows, cols: cint)
+  {.importc: "tn_unpack_ternary_f32", nodecl.}
+
 # ------------------------------------------------------------------ Conv2d
 
 type
@@ -323,7 +423,30 @@ proc unpackWeights*[T](p: PackedBitLinear[T]): Tensor[T] =
   tensor(q, @[p.outFeatures, p.inFeatures])
 
 proc forwardPacked*[T](p: PackedBitLinear[T], x: Tensor[T]): Tensor[T] =
-  ## Inferência a partir do pacote de 2 bits/peso (dequant + matmul).
+  ## Inferência a partir do pacote de 2 bits/peso. CPU float32 sem
+  ## gradiente e x 2D contíguo: kernel direto do pacote (m <= 4) ou
+  ## decode vetorizado + GEMM (m maior), sem materializar peso via
+  ## laço escalar. Demais casos: dequant + matmul como antes.
+  when T is float32:
+    if x.device == devCpu and not x.requiresGrad and x.ndim == 2 and
+       x.isContiguous and x.shape[1] == p.inFeatures and
+       p.inFeatures mod 4 == 0 and p.packed.len > 0:
+      let m = x.shape[0]
+      let pk = cast[ptr byte](addr p.packed[0])
+      let scales = cast[ptr UncheckedArray[float32]](
+        addr p.scales[0])
+      if m <= 4:
+        result = zeros[float32](@[m, p.outFeatures])
+        let bias = cast[ptr UncheckedArray[float32]](
+          addr p.bias[0])
+        tnPackedTernaryF32(pk, x.dataPtr, scales, bias,
+                           result.dataPtr, m.cint,
+                           p.outFeatures.cint, p.inFeatures.cint)
+        return result
+      var w = zeros[float32](@[p.outFeatures, p.inFeatures])
+      tnUnpackTernaryF32(pk, scales, w.dataPtr,
+                         p.outFeatures.cint, p.inFeatures.cint)
+      return matmul(x, contiguous(w.t)) + tensor(p.bias)
   var w = unpackWeights(p)
   var b = tensor(p.bias)
   if x.device == devCuda:

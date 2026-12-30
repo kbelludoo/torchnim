@@ -224,7 +224,15 @@ b1.58 — escala por linha (média dos `|w|`), treino com STE
 (straight-through: forward ternário, gradiente direto pro peso mestre float),
 inferência empacotada em **2 bits/peso** (`packWeights`/`forwardPacked`;
 camada 128×128: 5.120 B vs 66.048 B float32, ~7,8%). Funciona na CPU e na
-GPU (dequant + matmul).
+GPU (dequant + matmul). **Inferência empacotada CPU (2026-12-30):**
+kernel direto do pacote de 2 bits (decode fundido no FMA, m ≤ 4;
+decode vetorizado + GEMM acima disso), sem materializar o peso
+float via laço escalar. Bench `benchmarks/bench_bitlinear_cpu.nim`
+(cpu-time, A/B intercalado, host disputado): 4096×4096 m=1
+219,0 → **3,0 ms cpu**, m=4 228,0 → **4,0**, m=32 239,3 →
+**186,4** (ainda dominado por decode+transposta+GEMM; próximo
+alvo), 512×1024 m=1 3,6 → **0,09**. Checksum difere ~2e-5
+(ordem de soma vetorial), declarado.
 
 **Float64 na GPU** (noite 2): kernels templados `T=float/double`,
 allocator em bytes, Adam f64 — erro vs CPU no teste T4: loss 0,00,
