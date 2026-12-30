@@ -6,6 +6,71 @@ import std/math
 import ./tensor
 import ./cuda as cudabackend
 
+# Kernels CPU em C emitido (mesmo motivo do elementwise em tensor.nim:
+# restrict + laço especializado por variante deixa o compilador
+# vetorizar; o laço Nim escalar com matemática float64 por elemento
+# custava ~50 cpu_ms num AdamW f32 de 4M). A fórmula é a mesma do
+# laço antigo, na mesma ordem: Adam calcula em float64 e arredonda
+# m/v/data para T ao gravar; SGD calcula em T. Branches de
+# momentum/weightDecay/adamw são resolvidos fora do laço.
+{.emit: """
+#include <math.h>
+#define TN_SGD_LOOP(T, WD, MOM) \
+  for (int i = 0; i < n; i++) { \
+    T g = grad[i]; \
+    if (WD) g += wd * data[i]; \
+    if (MOM) { vel[i] = mom * vel[i] + g; g = vel[i]; } \
+    data[i] -= lr * g; \
+  }
+#define TN_SGD(T, NAME) \
+static void NAME(T* __restrict__ data, const T* __restrict__ grad, \
+                 T* __restrict__ vel, int n, T lr, T mom, T wd) { \
+  if (wd != (T)0 && mom != (T)0) { TN_SGD_LOOP(T, 1, 1) } \
+  else if (mom != (T)0) { TN_SGD_LOOP(T, 0, 1) } \
+  else if (wd != (T)0) { TN_SGD_LOOP(T, 1, 0) } \
+  else { TN_SGD_LOOP(T, 0, 0) } \
+}
+TN_SGD(float, tn_sgd_f32)
+TN_SGD(double, tn_sgd_f64)
+/* mode: 0 = sem decay, 1 = AdamW (decay desacoplado antes),
+   2 = L2 no gradiente. decay = (T)(lr*wd) no modo 1. */
+#define TN_ADAM_LOOP(T, MODE) \
+  for (int i = 0; i < n; i++) { \
+    if (MODE == 1) data[i] -= decay * data[i]; \
+    double g = (double)grad[i]; \
+    if (MODE == 2) g += wd * (double)data[i]; \
+    m[i] = (T)(b1 * (double)m[i] + (1.0 - b1) * g); \
+    v[i] = (T)(b2 * (double)v[i] + (1.0 - b2) * g * g); \
+    double mHat = (double)m[i] / bc1; \
+    double vHat = (double)v[i] / bc2; \
+    data[i] -= (T)(lr * mHat / (sqrt(vHat) + eps)); \
+  }
+#define TN_ADAM(T, NAME) \
+static void NAME(T* __restrict__ data, const T* __restrict__ grad, \
+                 T* __restrict__ m, T* __restrict__ v, int n, \
+                 double lr, double b1, double b2, double eps, \
+                 double wd, T decay, double bc1, double bc2, \
+                 int mode) { \
+  if (mode == 1) { TN_ADAM_LOOP(T, 1) } \
+  else if (mode == 2) { TN_ADAM_LOOP(T, 2) } \
+  else { TN_ADAM_LOOP(T, 0) } \
+}
+TN_ADAM(float, tn_adam_f32)
+TN_ADAM(double, tn_adam_f64)
+""".}
+
+proc tnSgdF32(data, grad, vel: ptr UncheckedArray[float32], n: cint,
+              lr, mom, wd: float32) {.importc: "tn_sgd_f32", nodecl.}
+proc tnSgdF64(data, grad, vel: ptr UncheckedArray[float64], n: cint,
+              lr, mom, wd: float64) {.importc: "tn_sgd_f64", nodecl.}
+proc tnAdamF32(data, grad, m, v: ptr UncheckedArray[float32], n: cint,
+               lr, b1, b2, eps, wd: float64, decay: float32,
+               bc1, bc2: float64, mode: cint)
+  {.importc: "tn_adam_f32", nodecl.}
+proc tnAdamF64(data, grad, m, v: ptr UncheckedArray[float64], n: cint,
+               lr, b1, b2, eps, wd, decay, bc1, bc2: float64,
+               mode: cint) {.importc: "tn_adam_f64", nodecl.}
+
 type
   SGD*[T: float32 | float64] = object
     params*: seq[Tensor[T]]
@@ -36,17 +101,16 @@ proc step*[T](opt: var SGD[T]) =
     doAssert p.device == devCpu,
       "SGD com momentum é CPU; na GPU use sgdStep ou AdamW"
     doAssert p.isContiguous
+    if p.numel == 0: continue
     let data = p.dataPtr
     let grad = p.gradPtr
     let vel = cast[ptr UncheckedArray[T]](addr opt.velocity[pi][0])
-    for i in 0 ..< p.numel:
-      var g = grad[i]
-      if opt.weightDecay != 0.0:
-        g += T(opt.weightDecay) * data[i]
-      if opt.momentum != 0.0:
-        vel[i] = T(opt.momentum) * vel[i] + g
-        g = vel[i]
-      data[i] -= T(opt.lr) * g
+    when T is float32:
+      tnSgdF32(data, grad, vel, p.numel.cint, T(opt.lr),
+               T(opt.momentum), T(opt.weightDecay))
+    else:
+      tnSgdF64(data, grad, vel, p.numel.cint, T(opt.lr),
+               T(opt.momentum), T(opt.weightDecay))
 
 proc zeroGrad*[T](opt: SGD[T]) = zeroGrad(opt.params)
 
@@ -86,20 +150,23 @@ proc step*[T](opt: var Adam[T]) =
         T(biasCorr1), T(biasCorr2),
         opt.adamw.cint)
       continue
+    if p.numel == 0: continue
     let data = p.dataPtr
     let grad = p.gradPtr
     let m = cast[ptr UncheckedArray[T]](addr opt.m[pi][0])
     let v = cast[ptr UncheckedArray[T]](addr opt.v[pi][0])
-    for i in 0 ..< p.numel:
-      if opt.adamw and opt.weightDecay != 0.0:
-        data[i] -= T(opt.lr * opt.weightDecay) * data[i]
-      var g = float64(grad[i])
-      if not opt.adamw and opt.weightDecay != 0.0:
-        g += opt.weightDecay * float64(data[i])
-      m[i] = T(opt.beta1 * float64(m[i]) + (1.0 - opt.beta1) * g)
-      v[i] = T(opt.beta2 * float64(v[i]) + (1.0 - opt.beta2) * g * g)
-      let mHat = float64(m[i]) / biasCorr1
-      let vHat = float64(v[i]) / biasCorr2
-      data[i] -= T(opt.lr * mHat / (sqrt(vHat) + opt.eps))
+    let mode = if opt.weightDecay == 0.0: 0
+               elif opt.adamw: 1
+               else: 2
+    when T is float32:
+      tnAdamF32(data, grad, m, v, p.numel.cint, opt.lr, opt.beta1,
+                opt.beta2, opt.eps, opt.weightDecay,
+                T(opt.lr * opt.weightDecay), biasCorr1, biasCorr2,
+                mode.cint)
+    else:
+      tnAdamF64(data, grad, m, v, p.numel.cint, opt.lr, opt.beta1,
+                opt.beta2, opt.eps, opt.weightDecay,
+                opt.lr * opt.weightDecay, biasCorr1, biasCorr2,
+                mode.cint)
 
 proc zeroGrad*[T](opt: Adam[T]) = zeroGrad(opt.params)

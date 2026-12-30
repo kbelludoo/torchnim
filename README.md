@@ -103,7 +103,15 @@ Depois, no seu código: `import torchnim`.
   relu 132,6 → **6,1**, tanh 268,2 → **22,2**, soma primeira dim
   448,8 → **2,3**, max última dim 291,7 → **1,3**, mul fwd+bwd
   54,8 → **18,3**. Parte do ganho é a retenção do grafo sumir (com
-  `freeGraph` manual o add antigo já caía para ~10 ms). Sem PyTorch nesta máquina para comparar —
+  `freeGraph` manual o add antigo já caía para ~10 ms).
+  **Otimizadores CPU (2026-12-30):** Adam/AdamW/SGD eram laço Nim
+  escalar (Adam com matemática float64 por elemento); agora são
+  kernels C emitidos com `restrict` e variante resolvida fora do
+  laço, mesma fórmula e mesma ordem (checksum idêntico caso a
+  caso). Bench `benchmarks/bench_optim_cpu.nim` (cpu-time, A/B
+  intercalado, host disputado): AdamW f32 4M 70,6 → **13,0 ms
+  cpu**, Adam L2 f32 4M 51,5 → **12,5**, AdamW f64 2M 25,4 →
+  **4,8**, SGD momentum+wd f32 4M 26,7 → **5,4**. Sem PyTorch nesta máquina para comparar —
   baseline é o próprio torchnim anterior, declarado. Na GPU (Tesla T4) matmul 1024×1024
   entre **279 e 439 GFLOPS** nas rodadas medidas; protótipo WMMA
   (tensor cores FP16, `examples/wmma_bench.cu`) mediu **4.276,9 GFLOPS**
