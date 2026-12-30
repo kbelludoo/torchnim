@@ -175,6 +175,11 @@ Depois, no seu código: `import torchnim`.
   acima de 262k elementos): transposta 1024×1024 f32
   5,3 → **1,3–1,6 cpu_ms**, permute 64×32×128 0,78 → **0,14**
   (host disputado, checksum idêntico).
+  **Pooling (2026-12-30):** max/avg pool CPU eram laço Nim com
+  `ravel`/`getFlat` por elemento; kernel C com threads por fatia:
+  64×32×28×28 k2 fwd+bwd max 61,0 → **3,8 cpu_ms**, avg
+  102,8 → **5,2** (checksum idêntico; bench
+  `benchmarks/bench_pool_cpu.nim`).
   **Treino ternário (2026-12-30):** quantizar o peso era laço
   escalar float64 + cópia do tensor (~24,9 cpu_ms num 1024²) e o
   STE era grafo de ops compostas: step BitLinear 64×1024×1024

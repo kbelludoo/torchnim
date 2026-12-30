@@ -176,6 +176,168 @@ proc cuda*[T](c: Conv2d[T]): Conv2d[T] =
 
 # ----------------------------------------------------------------- pooling
 
+{.emit: """
+
+/* Pooling 2D em C emitido: o laco Nim com ravel/getFlat por
+   elemento custava 69 (max) a 119 (avg) cpu_ms num
+   64x32x28x28 k2 fwd+bwd. Threads por fatia (n*ch) acima de
+   262k elementos de entrada. Empate no max: primeiro vence,
+   como antes. */
+#include <stdlib.h>
+typedef void (*tn_task_fn)(void* ctx, int task);
+void tn_parfor(tn_task_fn fn, void* ctx, int ntasks, long long work);
+int tn_gemm_threads(void);
+static int tn_pool_par_ok(long long elems) {
+  const char* e = getenv("TORCHNIM_EW_THREADS");
+  if (e && e[0] == '0') return 0;
+  return elems >= 262144 && tn_gemm_threads() > 1;
+}
+#define TN_POOL(T, NAME) \
+typedef struct { \
+  const T* x; T* y; int* arg; const T* g; T* gx; \
+  int slices, h, w, hout, wout, kernel, stride, is_max, chunk; \
+} NAME##_ctx; \
+static void NAME##_fwd_slices(const T* x, T* y, int* arg, \
+                              int s0, int s1, int h, int w, \
+                              int hout, int wout, int kernel, \
+                              int stride, int is_max) { \
+  for (int s = s0; s < s1; s++) { \
+    const T* xs = x + (long)s * h * w; \
+    T* ys = y + (long)s * hout * wout; \
+    int* args = arg + (long)s * hout * wout; \
+    for (int ho = 0; ho < hout; ho++) { \
+      for (int wo = 0; wo < wout; wo++) { \
+        int hi0 = ho * stride, wi0 = wo * stride; \
+        T best = xs[hi0 * w + wi0]; \
+        int bestIdx = hi0 * w + wi0; \
+        T total = 0; \
+        for (int ki = 0; ki < kernel; ki++) { \
+          const T* xrow = xs + (hi0 + ki) * w + wi0; \
+          for (int kj = 0; kj < kernel; kj++) { \
+            T v = xrow[kj]; \
+            total += v; \
+            if (v > best) { \
+              best = v; \
+              bestIdx = (hi0 + ki) * w + wi0 + kj; \
+            } \
+          } \
+        } \
+        int oi = ho * wout + wo; \
+        ys[oi] = is_max ? best \
+                        : total / (T)(kernel * kernel); \
+        args[oi] = bestIdx; \
+      } \
+    } \
+  } \
+} \
+static void NAME##_bwd_slices(const T* g, const int* arg, T* gx, \
+                              int s0, int s1, int h, int w, \
+                              int hout, int wout, int kernel, \
+                              int stride, int is_max) { \
+  for (int s = s0; s < s1; s++) { \
+    const T* gs = g + (long)s * hout * wout; \
+    T* gxs = gx + (long)s * h * w; \
+    if (is_max) { \
+      const int* args = arg + (long)s * hout * wout; \
+      for (int i = 0; i < hout * wout; i++) \
+        gxs[args[i]] += gs[i]; \
+    } else { \
+      T inv = (T)1 / (T)(kernel * kernel); \
+      for (int ho = 0; ho < hout; ho++) \
+        for (int wo = 0; wo < wout; wo++) { \
+          T gv = gs[ho * wout + wo] * inv; \
+          int hi0 = ho * stride, wi0 = wo * stride; \
+          for (int ki = 0; ki < kernel; ki++) { \
+            T* gxrow = gxs + (hi0 + ki) * w + wi0; \
+            for (int kj = 0; kj < kernel; kj++) \
+              gxrow[kj] += gv; \
+          } \
+        } \
+    } \
+  } \
+} \
+static void NAME##_fwd_task(void* vctx, int task) { \
+  NAME##_ctx* c = (NAME##_ctx*)vctx; \
+  int begin = task * c->chunk; \
+  int end = begin + c->chunk < c->slices ? begin + c->chunk \
+                                         : c->slices; \
+  if (begin < end) \
+    NAME##_fwd_slices(c->x, c->y, c->arg, begin, end, c->h, \
+                      c->w, c->hout, c->wout, c->kernel, \
+                      c->stride, c->is_max); \
+} \
+static void NAME##_bwd_task(void* vctx, int task) { \
+  NAME##_ctx* c = (NAME##_ctx*)vctx; \
+  int begin = task * c->chunk; \
+  int end = begin + c->chunk < c->slices ? begin + c->chunk \
+                                         : c->slices; \
+  if (begin < end) \
+    NAME##_bwd_slices(c->g, c->arg, c->gx, begin, end, c->h, \
+                      c->w, c->hout, c->wout, c->kernel, \
+                      c->stride, c->is_max); \
+} \
+static void NAME##_fwd(const T* x, T* y, int* arg, int slices, \
+                       int h, int w, int hout, int wout, \
+                       int kernel, int stride, int is_max) { \
+  long long elems = (long long)slices * h * w; \
+  if (!tn_pool_par_ok(elems)) { \
+    NAME##_fwd_slices(x, y, arg, 0, slices, h, w, hout, wout, \
+                      kernel, stride, is_max); \
+    return; \
+  } \
+  NAME##_ctx c; \
+  c.x = x; c.y = y; c.arg = arg; c.slices = slices; \
+  c.h = h; c.w = w; c.hout = hout; c.wout = wout; \
+  c.kernel = kernel; c.stride = stride; c.is_max = is_max; \
+  int want = tn_gemm_threads() * 2; \
+  c.chunk = (slices + want - 1) / want; \
+  if (c.chunk < 1) c.chunk = 1; \
+  tn_parfor(NAME##_fwd_task, &c, (slices + c.chunk - 1) / c.chunk, \
+            elems); \
+} \
+static void NAME##_bwd(const T* g, const int* arg, T* gx, \
+                       int slices, int h, int w, int hout, \
+                       int wout, int kernel, int stride, \
+                       int is_max) { \
+  long long elems = (long long)slices * h * w; \
+  if (!tn_pool_par_ok(elems)) { \
+    NAME##_bwd_slices(g, arg, gx, 0, slices, h, w, hout, wout, \
+                      kernel, stride, is_max); \
+    return; \
+  } \
+  NAME##_ctx c; \
+  c.g = g; c.arg = arg; c.gx = gx; c.slices = slices; \
+  c.h = h; c.w = w; c.hout = hout; c.wout = wout; \
+  c.kernel = kernel; c.stride = stride; c.is_max = is_max; \
+  int want = tn_gemm_threads() * 2; \
+  c.chunk = (slices + want - 1) / want; \
+  if (c.chunk < 1) c.chunk = 1; \
+  tn_parfor(NAME##_bwd_task, &c, (slices + c.chunk - 1) / c.chunk, \
+            elems); \
+}
+TN_POOL(float, tn_pool_f32)
+TN_POOL(double, tn_pool_f64)
+""".}
+
+proc tnPoolFwdF32(x, y: ptr UncheckedArray[float32],
+                  arg: ptr UncheckedArray[cint],
+                  slices, h, w, hout, wout, kernel, stride,
+                  isMax: cint) {.importc: "tn_pool_f32_fwd", nodecl.}
+proc tnPoolFwdF64(x, y: ptr UncheckedArray[float64],
+                  arg: ptr UncheckedArray[cint],
+                  slices, h, w, hout, wout, kernel, stride,
+                  isMax: cint) {.importc: "tn_pool_f64_fwd", nodecl.}
+proc tnPoolBwdF32(g: ptr UncheckedArray[float32],
+                  arg: ptr UncheckedArray[cint],
+                  gx: ptr UncheckedArray[float32],
+                  slices, h, w, hout, wout, kernel, stride,
+                  isMax: cint) {.importc: "tn_pool_f32_bwd", nodecl.}
+proc tnPoolBwdF64(g: ptr UncheckedArray[float64],
+                  arg: ptr UncheckedArray[cint],
+                  gx: ptr UncheckedArray[float64],
+                  slices, h, w, hout, wout, kernel, stride,
+                  isMax: cint) {.importc: "tn_pool_f64_bwd", nodecl.}
+
 proc pool2d[T](x: Tensor[T], kernel, stride: int,
                isMax: bool): Tensor[T] =
   doAssert x.ndim == 4
@@ -183,43 +345,36 @@ proc pool2d[T](x: Tensor[T], kernel, stride: int,
   let hout = (h - kernel) div stride + 1
   let wout = (w - kernel) div stride + 1
   doAssert hout > 0 and wout > 0
-  var data = newSeq[T](n * ch * hout * wout)
-  var argmaxIdx = newSeq[int](data.len)
-  for ni in 0 ..< n:
-    for ci in 0 ..< ch:
-      for ho in 0 ..< hout:
-        for wo in 0 ..< wout:
-          let outFlat = ravel(@[ni, ci, ho, wo], @[n, ch, hout, wout])
-          var best = T(-Inf)
-          var total = T(0)
-          for ki in 0 ..< kernel:
-            for kj in 0 ..< kernel:
-              let inFlat = ravel(@[ni, ci, ho * stride + ki,
-                                   wo * stride + kj], x.shape)
-              let v = x.getFlat(inFlat)
-              total += v
-              if v > best:
-                best = v
-                argmaxIdx[outFlat] = inFlat
-          data[outFlat] = if isMax: best
-                          else: total / T(kernel * kernel)
+  let xc = contiguous(x)
+  var data = newSeqUninit[T](n * ch * hout * wout)
+  var argmaxIdx = newSeqUninit[cint](data.len)
+  let slices = n * ch
+  when T is float32:
+    tnPoolFwdF32(xc.dataPtr,
+                 cast[ptr UncheckedArray[T]](addr data[0]),
+                 cast[ptr UncheckedArray[cint]](addr argmaxIdx[0]),
+                 slices.cint, h.cint, w.cint, hout.cint,
+                 wout.cint, kernel.cint, stride.cint, isMax.cint)
+  else:
+    tnPoolFwdF64(xc.dataPtr,
+                 cast[ptr UncheckedArray[T]](addr data[0]),
+                 cast[ptr UncheckedArray[cint]](addr argmaxIdx[0]),
+                 slices.cint, h.cint, w.cint, hout.cint,
+                 wout.cint, kernel.cint, stride.cint, isMax.cint)
   node(@[n, ch, hout, wout], data, [x], proc (grad: seq[T]) =
     if x.requiresGrad:
-      if isMax:
-        for i in 0 ..< grad.len:
-          x.grad[argmaxIdx[i]] += grad[i]
+      when T is float32:
+        tnPoolBwdF32(
+          cast[ptr UncheckedArray[T]](unsafeAddr grad[0]),
+          cast[ptr UncheckedArray[cint]](addr argmaxIdx[0]),
+          x.gradPtr, slices.cint, h.cint, w.cint, hout.cint,
+          wout.cint, kernel.cint, stride.cint, isMax.cint)
       else:
-        # média: cada janela distribui grad/(k*k) pros seus elementos
-        for ni in 0 ..< n:
-          for ci in 0 ..< ch:
-            for ho in 0 ..< hout:
-              for wo in 0 ..< wout:
-                let g = grad[ravel(@[ni, ci, ho, wo],
-                                   @[n, ch, hout, wout])] / T(kernel * kernel)
-                for ki in 0 ..< kernel:
-                  for kj in 0 ..< kernel:
-                    x.grad[ravel(@[ni, ci, ho * stride + ki,
-                                   wo * stride + kj], x.shape)] += g)
+        tnPoolBwdF64(
+          cast[ptr UncheckedArray[T]](unsafeAddr grad[0]),
+          cast[ptr UncheckedArray[cint]](addr argmaxIdx[0]),
+          x.gradPtr, slices.cint, h.cint, w.cint, hout.cint,
+          wout.cint, kernel.cint, stride.cint, isMax.cint))
 
 proc maxPool2d*[T](x: Tensor[T], kernel: int, stride = -1): Tensor[T] =
   pool2d(x, kernel, if stride < 0: kernel else: stride, true)
