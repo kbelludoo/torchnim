@@ -26,12 +26,18 @@
 import std/[math, random, sequtils, sets, strformat, strutils]
 import ./cuda as cudabackend
 
-# Fase 4 (performance CPU): kernels em C emitido com OpenMP no matmul
+# Fase 4 (performance CPU): kernels em C emitido com threads no matmul
 # (elementwise com threads foi medido e piorou: é limitado por memória)
-# e AVX2/FMA em x86_64. Compilar com -d:torchnimNoThreads desliga o
-# OpenMP; -d:torchnimNoAvx2 desliga AVX2/FMA (CPU anterior a ~2013).
-# Sem as flags os pragmas são ignorados e o código continua correto,
-# só mais lento. macOS fica fora do OpenMP (clang sem libomp padrão).
+# e AVX2/FMA em x86_64, com AVX-512 quando ele mede mais rápido que o
+# AVX2 na máquina (sonda no primeiro GEMM grande; TORCHNIM_GEMM=avx2|
+# avx512 força). No Linux as threads são um pool próprio de pthreads
+# com espera passiva: o spin do OpenMP/libgomp queimava cpu-time e
+# roubava núcleo em máquina disputada (medido; ver o emit do GEMM).
+# Fora do Linux segue OpenMP. Compilar com -d:torchnimNoThreads
+# desliga as threads; -d:torchnimNoAvx2 desliga AVX2/FMA (CPU
+# anterior a ~2013). Sem as flags o código continua correto, só mais
+# lento. macOS fica fora das threads (clang sem libomp padrão).
+# Número de threads: OMP_NUM_THREADS ou núcleos online.
 when not defined(vcc) and not defined(macosx) and
      not defined(torchnimNoThreads):
   {.passC: "-fopenmp".}
@@ -1452,10 +1458,10 @@ proc batchGradBase[T](t: Tensor[T], batchIdx: seq[int],
 # (AVX2/FMA via intrinsics quando disponíveis, genérico fora disso).
 # Um kernel só pros três sentidos: forward C+=A@B, dA=G@B^T e
 # dB=A^T@G são o mesmo GEMM com transposição no packing. Dois
-# caminhos: bloqueado (OpenMP por bloco de colunas, sem barreiras)
+# caminhos: bloqueado (tarefa por bloco de colunas, sem barreiras)
 # e packing único compartilhado com tarefas jc×ic (serial, trabalho
 # pequeno ou blocos de coluna insuficientes para as threads).
-# OpenMP quando o trabalho passa de ~2M de multiplicações.
+# Threads quando o trabalho passa de ~2M de multiplicações.
 # Acumula em `o` com += (backward soma gradiente).
 {.emit: """
 #if defined(__AVX2__) && defined(__FMA__)
@@ -1464,11 +1470,25 @@ proc batchGradBase[T](t: Tensor[T], batchIdx: seq[int],
 #endif
 #include <stdlib.h>
 #include <string.h>
-#ifdef _OPENMP
+/* Paralelismo do GEMM. No Linux, pool proprio de pthreads com espera
+   passiva (condvar): o OpenMP/libgomp gira (spin) nas barreiras e,
+   em maquina compartilhada/disputada, as threads girando queimam
+   cpu-time e roubam nucleo de quem trabalha -- medido nesta maquina:
+   4 threads, cpu_ms por GEMM 512 caiu de ~28-34 para ~11 so com
+   GOMP_SPINCOUNT=1000, e 1024x1024x64 de ~41-49 para ~5-7. Como o
+   libgomp le o ambiente na carga da biblioteca (putEnv no programa
+   chega tarde, medido), a correcao e nao usar OpenMP no Linux.
+   Fora do Linux segue OpenMP quando compilado com -fopenmp
+   (Windows/MSVC), senao serial. -d:torchnimNoThreads desliga tudo
+   (sem -fopenmp nao ha pool nem OpenMP). Numero de threads:
+   OMP_NUM_THREADS se definido, senao nucleos online (teto 64). */
+#if defined(__linux__) && defined(_OPENMP)
+#define TN_USE_POOL 1
+#include <pthread.h>
+#include <unistd.h>
+#include <time.h>
+#elif defined(_OPENMP)
 #include <omp.h>
-#define TN_MAX_THREADS omp_get_max_threads()
-#else
-#define TN_MAX_THREADS 1
 #endif
 #if defined(_MSC_VER)
 #define TN_TLS __declspec(thread)
@@ -1476,6 +1496,129 @@ proc batchGradBase[T](t: Tensor[T], batchIdx: seq[int],
 #else
 #define TN_TLS __thread
 #define TN_RESTRICT __restrict__
+#endif
+
+static int tn_gemm_threads(void) {
+  static int cached = -1;
+  if (cached < 0) {
+    cached = 1;
+#ifdef TN_USE_POOL
+    const char* e = getenv("OMP_NUM_THREADS");
+    if (e) { int v = atoi(e); if (v > 0) cached = v; }
+    else {
+      long n = sysconf(_SC_NPROCESSORS_ONLN);
+      if (n > 0) cached = (int)n;
+    }
+    if (cached > 64) cached = 64;
+#elif defined(_OPENMP)
+    cached = omp_get_max_threads();
+#endif
+  }
+  return cached;
+}
+
+typedef void (*tn_task_fn)(void* ctx, int task);
+
+#ifdef TN_USE_POOL
+/* Pool preguiçoso: criado no primeiro GEMM grande. Um job por vez
+   (job_mu serializa GEMMs concorrentes de threads do usuario; cada
+   job usa todas as threads). Quem chama tambem trabalha. Chamada
+   de dentro de um worker (aninhada) roda serial no proprio worker.
+   Workers esperam em condvar: zero spin. */
+static TN_TLS int tn_in_pool_worker = 0;
+typedef struct {
+  pthread_mutex_t mu;
+  pthread_cond_t cv_work;
+  pthread_cond_t cv_done;
+  pthread_mutex_t job_mu;
+  tn_task_fn fn;
+  void* ctx;
+  int ntasks;
+  int next;
+  int done;
+  unsigned gen;
+  int started;
+} tn_pool_t;
+static tn_pool_t tn_pool = {
+  PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER,
+  PTHREAD_COND_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+  0, 0, 0, 0, 0, 0, 0
+};
+static void* tn_pool_worker(void* arg) {
+  (void)arg;
+  tn_in_pool_worker = 1;
+  unsigned seen = 0;
+  pthread_mutex_lock(&tn_pool.mu);
+  for (;;) {
+    while (tn_pool.gen == seen)
+      pthread_cond_wait(&tn_pool.cv_work, &tn_pool.mu);
+    seen = tn_pool.gen;
+    tn_task_fn fn = tn_pool.fn;
+    void* ctx = tn_pool.ctx;
+    int nt = tn_pool.ntasks;
+    for (;;) {
+      if (tn_pool.gen != seen || tn_pool.next >= nt) break;
+      int t = tn_pool.next++;
+      pthread_mutex_unlock(&tn_pool.mu);
+      fn(ctx, t);
+      pthread_mutex_lock(&tn_pool.mu);
+      if (++tn_pool.done == nt)
+        pthread_cond_signal(&tn_pool.cv_done);
+    }
+  }
+  return 0;
+}
+static void tn_parfor(tn_task_fn fn, void* ctx, int ntasks,
+                      long long work) {
+  if (ntasks <= 1 || work < 2097152 || tn_gemm_threads() <= 1 ||
+      tn_in_pool_worker) {
+    for (int t = 0; t < ntasks; t++) fn(ctx, t);
+    return;
+  }
+  pthread_mutex_lock(&tn_pool.job_mu);
+  if (!tn_pool.started) {
+    tn_pool.started = 1;
+    int want = tn_gemm_threads() - 1;
+    for (int i = 0; i < want; i++) {
+      pthread_t th;
+      if (pthread_create(&th, 0, tn_pool_worker, 0) == 0)
+        pthread_detach(th);
+    }
+  }
+  pthread_mutex_lock(&tn_pool.mu);
+  tn_pool.fn = fn;
+  tn_pool.ctx = ctx;
+  tn_pool.ntasks = ntasks;
+  tn_pool.next = 0;
+  tn_pool.done = 0;
+  tn_pool.gen++;
+  pthread_cond_broadcast(&tn_pool.cv_work);
+  for (;;) {
+    if (tn_pool.next >= ntasks) break;
+    int t = tn_pool.next++;
+    pthread_mutex_unlock(&tn_pool.mu);
+    fn(ctx, t);
+    pthread_mutex_lock(&tn_pool.mu);
+    if (++tn_pool.done == ntasks)
+      pthread_cond_signal(&tn_pool.cv_done);
+  }
+  while (tn_pool.done < ntasks)
+    pthread_cond_wait(&tn_pool.cv_done, &tn_pool.mu);
+  pthread_mutex_unlock(&tn_pool.mu);
+  pthread_mutex_unlock(&tn_pool.job_mu);
+}
+#else
+static void tn_parfor(tn_task_fn fn, void* ctx, int ntasks,
+                      long long work) {
+  if (ntasks <= 1 || work < 2097152 || tn_gemm_threads() <= 1) {
+    for (int t = 0; t < ntasks; t++) fn(ctx, t);
+    return;
+  }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1)
+#endif
+  for (int t = 0; t < ntasks; t++) fn(ctx, t);
+}
 #endif
 
 #define TN_GEMM(T, PFX, MR, NR, MC, KC, NC, ATTR, VEC, LOAD, STORE, BCAST, FMADD) \
@@ -1585,55 +1728,66 @@ static ATTR void PFX##_micro(const T* TN_RESTRICT pa, \
       } \
   } \
 } \
+typedef struct { \
+  const T* a; int lda; int ta; const T* b; int ldb; int tb; \
+  T* c; int m; int k; int n; \
+} PFX##_blocked_ctx; \
+static ATTR void PFX##_blocked_task(void* vctx, int task) { \
+  PFX##_blocked_ctx* x = (PFX##_blocked_ctx*)vctx; \
+  const T* a = x->a; const T* b = x->b; T* c = x->c; \
+  int lda = x->lda, ta = x->ta, ldb = x->ldb, tb = x->tb; \
+  int m = x->m, k = x->k, n = x->n; \
+  int jc = task * NC; \
+  int nc = n - jc < NC ? n - jc : NC; \
+  /* buffers de packing reaproveitados por thread: malloc de \
+     KC*NC*sizeof(T) por chamada cai em mmap/munmap no glibc e \
+     paga falta de pagina a cada GEMM. Reentrada na mesma thread \
+     cai no malloc. */ \
+  static TN_TLS T* tn_tls_pb = 0; \
+  static TN_TLS T* tn_tls_pa = 0; \
+  static TN_TLS int tn_tls_busy = 0; \
+  int tn_own = !tn_tls_busy; \
+  T* pb; T* pa; \
+  if (tn_own) { \
+    tn_tls_busy = 1; \
+    if (!tn_tls_pb) tn_tls_pb = (T*)malloc(sizeof(T) * KC * NC); \
+    if (!tn_tls_pa) tn_tls_pa = (T*)malloc(sizeof(T) * MC * KC); \
+    pb = tn_tls_pb; pa = tn_tls_pa; \
+  } else { \
+    pb = (T*)malloc(sizeof(T) * KC * NC); \
+    pa = (T*)malloc(sizeof(T) * MC * KC); \
+  } \
+  for (int pc = 0; pc < k; pc += KC) { \
+    int kc = k - pc < KC ? k - pc : KC; \
+    PFX##_pack_b(tb ? b + jc * ldb + pc : b + pc * ldb + jc, \
+                 ldb, tb, kc, nc, pb); \
+    for (int ic = 0; ic < m; ic += MC) { \
+      int mc = m - ic < MC ? m - ic : MC; \
+      PFX##_pack_a(ta ? a + pc * lda + ic : a + ic * lda + pc, \
+                   lda, ta, mc, kc, pa); \
+      for (int j = 0; j < nc; j += NR) { \
+        int cols = nc - j < NR ? nc - j : NR; \
+        for (int i = 0; i < mc; i += MR) { \
+          int rows = mc - i < MR ? mc - i : MR; \
+          PFX##_micro(pa + (i / MR) * kc * MR, pb + (j / NR) * kc * NR, \
+                      c + (ic + i) * n + jc + j, n, rows, cols, kc); \
+        } \
+      } \
+    } \
+  } \
+  if (tn_own) tn_tls_busy = 0; \
+  else { free(pb); free(pa); } \
+} \
 static ATTR void PFX##_gemm_blocked(const T* a, int lda, int ta, \
                        const T* b, int ldb, int tb, T* c, \
                        int m, int k, int n) { \
   if (m <= 0 || k <= 0 || n <= 0) return; \
-  _Pragma("omp parallel if((long long)m * k * n >= 2097152)") \
-  { \
-    /* buffers de packing reaproveitados por thread: malloc de \
-       KC*NC*sizeof(T) por chamada cai em mmap/munmap no glibc e \
-       paga falta de pagina a cada GEMM. Reentrada na mesma thread \
-       (OpenMP aninhado) cai no malloc. */ \
-    static TN_TLS T* tn_tls_pb = 0; \
-    static TN_TLS T* tn_tls_pa = 0; \
-    static TN_TLS int tn_tls_busy = 0; \
-    int tn_own = !tn_tls_busy; \
-    T* pb; T* pa; \
-    if (tn_own) { \
-      tn_tls_busy = 1; \
-      if (!tn_tls_pb) tn_tls_pb = (T*)malloc(sizeof(T) * KC * NC); \
-      if (!tn_tls_pa) tn_tls_pa = (T*)malloc(sizeof(T) * MC * KC); \
-      pb = tn_tls_pb; pa = tn_tls_pa; \
-    } else { \
-      pb = (T*)malloc(sizeof(T) * KC * NC); \
-      pa = (T*)malloc(sizeof(T) * MC * KC); \
-    } \
-    _Pragma("omp for schedule(static)") \
-    for (int jc = 0; jc < n; jc += NC) { \
-      int nc = n - jc < NC ? n - jc : NC; \
-      for (int pc = 0; pc < k; pc += KC) { \
-        int kc = k - pc < KC ? k - pc : KC; \
-        PFX##_pack_b(tb ? b + jc * ldb + pc : b + pc * ldb + jc, \
-                     ldb, tb, kc, nc, pb); \
-        for (int ic = 0; ic < m; ic += MC) { \
-          int mc = m - ic < MC ? m - ic : MC; \
-          PFX##_pack_a(ta ? a + pc * lda + ic : a + ic * lda + pc, \
-                       lda, ta, mc, kc, pa); \
-          for (int j = 0; j < nc; j += NR) { \
-            int cols = nc - j < NR ? nc - j : NR; \
-            for (int i = 0; i < mc; i += MR) { \
-              int rows = mc - i < MR ? mc - i : MR; \
-              PFX##_micro(pa + (i / MR) * kc * MR, pb + (j / NR) * kc * NR, \
-                          c + (ic + i) * n + jc + j, n, rows, cols, kc); \
-            } \
-          } \
-        } \
-      } \
-    } \
-    if (tn_own) tn_tls_busy = 0; \
-    else { free(pb); free(pa); } \
-  } \
+  PFX##_blocked_ctx ctx; \
+  ctx.a = a; ctx.lda = lda; ctx.ta = ta; \
+  ctx.b = b; ctx.ldb = ldb; ctx.tb = tb; \
+  ctx.c = c; ctx.m = m; ctx.k = k; ctx.n = n; \
+  tn_parfor((tn_task_fn)PFX##_blocked_task, &ctx, \
+            (n + NC - 1) / NC, (long long)m * k * n); \
 } \
 /* Caminho com packing unico compartilhado: por bloco de k, A e B \
    sao packados uma vez so (em paralelo) e o trabalho e dividido \
@@ -1642,6 +1796,52 @@ static ATTR void PFX##_gemm_blocked(const T* a, int lda, int ta, \
    com trabalho enorme) e cada thread repackava A inteiro. \
    Buffers reaproveitados por thread chamadora (crescem sob \
    demanda); reentrada cai no malloc. */ \
+typedef struct { \
+  const T* a; int lda; int ta; const T* b; int ldb; int tb; \
+  T* c; int m; int k; int n; \
+  T* pa_all; T* pb_all; int nic; int njc; int pc; int kc; \
+} PFX##_packed_ctx; \
+static ATTR void PFX##_packed_pack_task(void* vctx, int t) { \
+  PFX##_packed_ctx* x = (PFX##_packed_ctx*)vctx; \
+  enum { mc_pad = ((MC + MR - 1) / MR) * MR, \
+         nc_pad = ((NC + NR - 1) / NR) * NR }; \
+  if (t < x->nic) { \
+    int ic = t * MC; \
+    int mc = x->m - ic < MC ? x->m - ic : MC; \
+    PFX##_pack_a(x->ta ? x->a + x->pc * x->lda + ic \
+                       : x->a + ic * x->lda + x->pc, \
+                 x->lda, x->ta, mc, x->kc, \
+                 x->pa_all + (long long)t * mc_pad * x->kc); \
+  } else { \
+    int jc = (t - x->nic) * NC; \
+    int nc = x->n - jc < NC ? x->n - jc : NC; \
+    PFX##_pack_b(x->tb ? x->b + jc * x->ldb + x->pc \
+                       : x->b + x->pc * x->ldb + jc, \
+                 x->ldb, x->tb, x->kc, nc, \
+                 x->pb_all + (long long)(t - x->nic) * nc_pad * x->kc); \
+  } \
+} \
+static ATTR void PFX##_packed_compute_task(void* vctx, int t) { \
+  PFX##_packed_ctx* x = (PFX##_packed_ctx*)vctx; \
+  enum { mc_pad = ((MC + MR - 1) / MR) * MR, \
+         nc_pad = ((NC + NR - 1) / NR) * NR }; \
+  int jc = (t / x->nic) * NC; \
+  int ic = (t % x->nic) * MC; \
+  int nc = x->n - jc < NC ? x->n - jc : NC; \
+  int mc = x->m - ic < MC ? x->m - ic : MC; \
+  const T* pa = x->pa_all + (long long)(ic / MC) * mc_pad * x->kc; \
+  const T* pb = x->pb_all + (long long)(jc / NC) * nc_pad * x->kc; \
+  for (int j = 0; j < nc; j += NR) { \
+    int cols = nc - j < NR ? nc - j : NR; \
+    for (int i = 0; i < mc; i += MR) { \
+      int rows = mc - i < MR ? mc - i : MR; \
+      PFX##_micro(pa + (i / MR) * x->kc * MR, \
+                  pb + (j / NR) * x->kc * NR, \
+                  x->c + (ic + i) * x->n + jc + j, x->n, \
+                  rows, cols, x->kc); \
+    } \
+  } \
+} \
 static ATTR void PFX##_gemm_packed(const T* a, int lda, int ta, \
                        const T* b, int ldb, int tb, T* c, \
                        int m, int k, int n) { \
@@ -1666,46 +1866,21 @@ static ATTR void PFX##_gemm_packed(const T* a, int lda, int ta, \
     } \
     buf = tn_tls_pa_all; \
   } else buf = (T*)malloc(sizeof(T) * need); \
-  T* pa_all = buf; \
-  T* pb_all = buf + (long long)KC * nic * mc_pad; \
+  PFX##_packed_ctx ctx; \
+  ctx.a = a; ctx.lda = lda; ctx.ta = ta; \
+  ctx.b = b; ctx.ldb = ldb; ctx.tb = tb; \
+  ctx.c = c; ctx.m = m; ctx.k = k; ctx.n = n; \
+  ctx.pa_all = buf; \
+  ctx.pb_all = buf + (long long)KC * nic * mc_pad; \
+  ctx.nic = nic; ctx.njc = njc; \
+  long long work = (long long)m * k * n; \
   for (int pc = 0; pc < k; pc += KC) { \
-    int kc = k - pc < KC ? k - pc : KC; \
-    _Pragma("omp parallel if((long long)m * k * n >= 2097152)") \
-    { \
-      _Pragma("omp for schedule(dynamic,1)") \
-      for (int t = 0; t < nic + njc; t++) { \
-        if (t < nic) { \
-          int ic = t * MC; \
-          int mc = m - ic < MC ? m - ic : MC; \
-          PFX##_pack_a(ta ? a + pc * lda + ic : a + ic * lda + pc, \
-                       lda, ta, mc, kc, \
-                       pa_all + (long long)t * mc_pad * kc); \
-        } else { \
-          int jc = (t - nic) * NC; \
-          int nc = n - jc < NC ? n - jc : NC; \
-          PFX##_pack_b(tb ? b + jc * ldb + pc : b + pc * ldb + jc, \
-                       ldb, tb, kc, nc, \
-                       pb_all + (long long)(t - nic) * nc_pad * kc); \
-        } \
-      } \
-      _Pragma("omp for schedule(dynamic,1)") \
-      for (int t = 0; t < njc * nic; t++) { \
-        int jc = (t / nic) * NC; \
-        int ic = (t % nic) * MC; \
-        int nc = n - jc < NC ? n - jc : NC; \
-        int mc = m - ic < MC ? m - ic : MC; \
-        const T* pa = pa_all + (long long)(ic / MC) * mc_pad * kc; \
-        const T* pb = pb_all + (long long)(jc / NC) * nc_pad * kc; \
-        for (int j = 0; j < nc; j += NR) { \
-          int cols = nc - j < NR ? nc - j : NR; \
-          for (int i = 0; i < mc; i += MR) { \
-            int rows = mc - i < MR ? mc - i : MR; \
-            PFX##_micro(pa + (i / MR) * kc * MR, pb + (j / NR) * kc * NR, \
-                        c + (ic + i) * n + jc + j, n, rows, cols, kc); \
-          } \
-        } \
-      } \
-    } \
+    ctx.pc = pc; \
+    ctx.kc = k - pc < KC ? k - pc : KC; \
+    tn_parfor((tn_task_fn)PFX##_packed_pack_task, &ctx, \
+              nic + njc, work); \
+    tn_parfor((tn_task_fn)PFX##_packed_compute_task, &ctx, \
+              njc * nic, work); \
   } \
   if (tn_own) tn_tls_busy_all = 0; \
   else free(buf); \
@@ -1718,9 +1893,11 @@ static ATTR void PFX##_gemm(const T* a, int lda, int ta, const T* b, int ldb, \
      para as threads: ai ele e o unico que paraleliza). Com \
      threads de sobra para os blocos jc, o bloqueado vence: sem \
      barreiras entre packing e compute, cada thread e independente \
-     (medido: packed perde ~2x em wall com 4 threads nesta maquina \
-     compartilhada). Acima de 8 MiB de painel, bloqueado sempre. */ \
-  int tn_threads = TN_MAX_THREADS; \
+     (medido com OpenMP: packed perdia ~2x em wall com 4 threads \
+     nesta maquina compartilhada; com o pool passivo a barreira \
+     barateou, mas o bloqueado continua sem repack de B por ic). \
+     Acima de 8 MiB de painel, bloqueado sempre. */ \
+  int tn_threads = tn_gemm_threads(); \
   if ((long long)(m + n) * KC * (int)sizeof(T) <= 8 * 1024 * 1024 && \
       (tn_threads == 1 || (long long)m * k * n < 2097152 || \
        (n + NC - 1) / NC < tn_threads)) \
@@ -1745,29 +1922,132 @@ TN_GEMM(float, tn_f32, 6, 16, 72, 256, 128, , __m256,
 TN_GEMM(double, tn_f64, 6, 8, 72, 256, 128, , __m256d,
         _mm256_loadu_pd, _mm256_storeu_pd, _mm256_set1_pd, _mm256_fmadd_pd)
 /* KC=512 no AVX-512 (L2 maior nas CPUs com AVX-512): medido ganho
-   em 512/1024 f32 e 512 f64; AVX2/escalar ficam com KC=256. */
+   em 512/1024 f32 e 512 f64; AVX2/escalar ficam com KC=256
+   (KC=512 no AVX2 foi medido e piorou retangular/f64). */
 TN_GEMM(float, tn512_f32, 6, 32, 72, 512, 128, TN_ATTR512, __m512,
         _mm512_loadu_ps, _mm512_storeu_ps, _mm512_set1_ps, _mm512_fmadd_ps)
 TN_GEMM(double, tn512_f64, 6, 16, 72, 512, 128, TN_ATTR512, __m512d,
         _mm512_loadu_pd, _mm512_storeu_pd, _mm512_set1_pd, _mm512_fmadd_pd)
-static int tn_has_avx512(void) {
+/* AVX-512 nem sempre vence: CPU com 1 unidade FMA de 512 bits
+   (varias Xeon) + downclock de licenca AVX-512 pode ficar atras
+   do AVX2 -- medido nesta maquina (Xeon Platinum 8321HC, host
+   disputado): teto FMA puro em cpu-time ~38-41 GFLOPS AVX-512
+   contra ~53 AVX2, e o GEMM AVX2 ganhou do AVX-512 em quase
+   todas as formas f32 1-thread. Nao da para saber o numero de
+   unidades FMA pelo CPUID, entao o dispatch mede: no primeiro
+   GEMM grande, sonda curta de throughput FMA (intercalada,
+   cpu-time, mesmo numero de flops nos dois lados) e so escolhe
+   AVX-512 se ele for >~9% mais rapido. Custo unico ~poucos ms
+   de cpu no primeiro GEMM grande; GEMM pequeno usa AVX2 sem
+   sondar (evita downclock a toa). TORCHNIM_GEMM=avx2|avx512
+   forca o caminho (reprodutibilidade de bench). Fora do Linux
+   mantem o comportamento anterior: AVX-512 se a CPU tiver. */
+#if defined(__linux__)
+#include <time.h>
+#include <stdio.h>
+/* Recorrencia multiplicativa a=a*b+c e escrita em volatile de
+   proposito: sem efeito colateral o GCC moveu a sonda AVX-512
+   para fora da janela cronometrada (medido: 0,001 ms e escolha
+   sempre AVX-512). 8 acumuladores independentes escondem a
+   latencia do FMA e medem throughput. */
+static volatile float tn_probe_sink;
+static double tn_cpu_now(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
+  return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+static float tn_probe256(int iters) {
+  __m256 a0 = _mm256_set1_ps(1.0001f), a1 = _mm256_set1_ps(0.9999f);
+  __m256 a2 = _mm256_set1_ps(1.0002f), a3 = _mm256_set1_ps(0.9998f);
+  __m256 a4 = _mm256_set1_ps(1.0003f), a5 = _mm256_set1_ps(0.9997f);
+  __m256 a6 = _mm256_set1_ps(1.0004f), a7 = _mm256_set1_ps(0.9996f);
+  __m256 b = _mm256_set1_ps(1.00001f), c = _mm256_set1_ps(0.5f);
+  for (int i = 0; i < iters; i++) {
+    a0 = _mm256_fmadd_ps(a0, b, c); a1 = _mm256_fmadd_ps(a1, b, c);
+    a2 = _mm256_fmadd_ps(a2, b, c); a3 = _mm256_fmadd_ps(a3, b, c);
+    a4 = _mm256_fmadd_ps(a4, b, c); a5 = _mm256_fmadd_ps(a5, b, c);
+    a6 = _mm256_fmadd_ps(a6, b, c); a7 = _mm256_fmadd_ps(a7, b, c);
+  }
+  float out[8];
+  _mm256_storeu_ps(out, _mm256_add_ps(
+      _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)),
+      _mm256_add_ps(_mm256_add_ps(a4, a5), _mm256_add_ps(a6, a7))));
+  tn_probe_sink = out[0];
+  return out[0];
+}
+__attribute__((target("avx512f,fma")))
+static float tn_probe512(int iters) {
+  __m512 a0 = _mm512_set1_ps(1.0001f), a1 = _mm512_set1_ps(0.9999f);
+  __m512 a2 = _mm512_set1_ps(1.0002f), a3 = _mm512_set1_ps(0.9998f);
+  __m512 a4 = _mm512_set1_ps(1.0003f), a5 = _mm512_set1_ps(0.9997f);
+  __m512 a6 = _mm512_set1_ps(1.0004f), a7 = _mm512_set1_ps(0.9996f);
+  __m512 b = _mm512_set1_ps(1.00001f), c = _mm512_set1_ps(0.5f);
+  for (int i = 0; i < iters; i++) {
+    a0 = _mm512_fmadd_ps(a0, b, c); a1 = _mm512_fmadd_ps(a1, b, c);
+    a2 = _mm512_fmadd_ps(a2, b, c); a3 = _mm512_fmadd_ps(a3, b, c);
+    a4 = _mm512_fmadd_ps(a4, b, c); a5 = _mm512_fmadd_ps(a5, b, c);
+    a6 = _mm512_fmadd_ps(a6, b, c); a7 = _mm512_fmadd_ps(a7, b, c);
+  }
+  float out[16];
+  _mm512_storeu_ps(out, _mm512_add_ps(
+      _mm512_add_ps(_mm512_add_ps(a0, a1), _mm512_add_ps(a2, a3)),
+      _mm512_add_ps(_mm512_add_ps(a4, a5), _mm512_add_ps(a6, a7))));
+  tn_probe_sink = out[0];
+  return out[0];
+}
+#endif
+static int tn_use_avx512(long long work) {
   static int cached = -1;
-  if (cached < 0)
-    cached = (__builtin_cpu_supports("avx512f") &&
-              __builtin_cpu_supports("fma")) ? 1 : 0;
+  if (cached >= 0) return cached;
+  if (!(__builtin_cpu_supports("avx512f") &&
+        __builtin_cpu_supports("fma"))) {
+    cached = 0;
+    return 0;
+  }
+  const char* e = getenv("TORCHNIM_GEMM");
+  if (e && !strcmp(e, "avx512")) { cached = 1; return 1; }
+  if (e && !strcmp(e, "avx2")) { cached = 0; return 0; }
+#if defined(__linux__)
+  if (work < 2097152) return 0;
+  float sink = tn_probe256(20000) + tn_probe512(10000);
+  double best256 = 1e30, best512 = 1e30;
+  for (int r = 0; r < 2; r++) {
+    double t0, dt;
+    if (r == 0) {
+      t0 = tn_cpu_now(); sink += tn_probe256(200000);
+      dt = tn_cpu_now() - t0; if (dt < best256) best256 = dt;
+      t0 = tn_cpu_now(); sink += tn_probe512(100000);
+      dt = tn_cpu_now() - t0; if (dt < best512) best512 = dt;
+    } else {
+      t0 = tn_cpu_now(); sink += tn_probe512(100000);
+      dt = tn_cpu_now() - t0; if (dt < best512) best512 = dt;
+      t0 = tn_cpu_now(); sink += tn_probe256(200000);
+      dt = tn_cpu_now() - t0; if (dt < best256) best256 = dt;
+    }
+  }
+  if (sink == 12345.678f) cached = 0;
+  else cached = (best512 < best256 * 0.92) ? 1 : 0;
+  if (getenv("TORCHNIM_GEMM_DEBUG"))
+    fprintf(stderr, "torchnim gemm probe: avx2 %.3f ms avx512 %.3f ms"
+            " -> %s\n", best256 * 1e3, best512 * 1e3,
+            cached ? "avx512" : "avx2");
+#else
+  (void)work;
+  cached = 1;
+#endif
   return cached;
 }
 #define TN_DISPATCH(T, PFX, P512) \
 static void PFX##_mm(const T* a, const T* b, T* o, int m, int k, int n) { \
-  if (tn_has_avx512()) P512##_mm_impl(a, b, o, m, k, n); \
+  if (tn_use_avx512((long long)m * k * n)) P512##_mm_impl(a, b, o, m, k, n); \
   else PFX##_mm_impl(a, b, o, m, k, n); \
 } \
 static void PFX##_mmtb(const T* g, const T* b, T* o, int m, int k, int n) { \
-  if (tn_has_avx512()) P512##_mmtb_impl(g, b, o, m, k, n); \
+  if (tn_use_avx512((long long)m * k * n)) P512##_mmtb_impl(g, b, o, m, k, n); \
   else PFX##_mmtb_impl(g, b, o, m, k, n); \
 } \
 static void PFX##_mmta(const T* a, const T* g, T* o, int m, int k, int n) { \
-  if (tn_has_avx512()) P512##_mmta_impl(a, g, o, m, k, n); \
+  if (tn_use_avx512((long long)m * k * n)) P512##_mmta_impl(a, g, o, m, k, n); \
   else PFX##_mmta_impl(a, g, o, m, k, n); \
 }
 TN_DISPATCH(float, tn_f32, tn512_f32)

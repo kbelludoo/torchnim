@@ -51,9 +51,19 @@ Depois, no seu código: `import torchnim`.
   Conv2d roda im2col (`gatherFlat` CUDA) + matmul na placa.
 - Kernels CPU via C emitido pelo Nim, fase 4: GEMM estilo GotoBLAS com
   **packing** de A/B em painéis, **microkernel 6×16 (f32) / 6×8 (f64)**
-  com acumuladores em registrador via intrinsics **AVX2/FMA**,
-  **OpenMP** por bloco de colunas (`-d:torchnimNoThreads`/
+  com acumuladores em registrador via intrinsics **AVX2/FMA** e variante
+  **AVX-512 6×32/6×16** escolhida por **sonda de throughput** no
+  primeiro GEMM grande (CPU com 1 unidade FMA de 512 bits + downclock
+  pode perder pro AVX2 — nesta máquina o teto FMA puro em cpu-time foi
+  ~38–41 GFLOPS AVX-512 contra ~53 AVX2; `TORCHNIM_GEMM=avx2|avx512`
+  força, `TORCHNIM_GEMM_DEBUG=1` mostra a sonda). Threads: no Linux um
+  **pool próprio de pthreads com espera passiva** (o spin do
+  OpenMP/libgomp queimava cpu-time e roubava núcleo em máquina
+  disputada; fora do Linux segue OpenMP), número via
+  `OMP_NUM_THREADS` ou núcleos online (`-d:torchnimNoThreads`/
   `-d:torchnimNoAvx2` desligam; sem AVX2 o mesmo desenho roda escalar).
+  Bench reproduzível em cpu-time + wall:
+  `benchmarks/bench_gemm_cpu.nim` (intercalar binários A/B por forma).
   Um kernel só pros três sentidos: forward, dA=G@Bᵀ e dB=Aᵀ@G são o
   mesmo GEMM com transposição no packing. Medido na mesma máquina
   compartilhada (4 núcleos), melhor de 15/7 repetições, antes → depois:
@@ -62,7 +72,16 @@ Depois, no seu código: `import torchnim`.
   forward+backward 512 f32 115,9 → **~23 ms**, 1024 f32 892 → **~196 ms**
   (checksum idêntico). Com AVX-512 nesta máquina: 512 f32 até
   **149,7 GFLOPS**, 1024 f32 até **141,0**, 1024 f64 até **127,7**,
-  fwd+bwd 1024 f32 **~85 ms**. Ainda atrás do BLAS do PyTorch
+  fwd+bwd 1024 f32 **~85 ms** (máquina livre, wall). Depois, com o
+  host bem disputado (steal + treino em paralelo; wall não comparável,
+  régua em **cpu-time**, A/B intercalado forma a forma, mediana de 2):
+  pool passivo + sonda AVX2/AVX-512 cortaram o cpu_ms por GEMM com
+  4 threads em **65%** (512 f32: 28,8 → 10,1 ms), **36%** (1024 f32:
+  105 → 67), **82–90%** nos retangulares 64×1024×1024 e
+  1024×1024×64 e **97%** no 128×512×128 (25,2 → 0,68; era quase tudo
+  spin do OpenMP); com 1 thread, a sonda escolhendo AVX2 cortou
+  **23%** no 512 f32 (10,6 → 8,2 ms) e 6–15% nas demais formas f32
+  (f64 ~empate). Ainda atrás do BLAS do PyTorch
   (253,6 GFLOPS no 512, medido no Kaggle), mas o buraco caiu de
   ~13× para ~2–5× conforme o caminho.
   Elementwise com threads foi medido e **piorou** (16M f32: ~35 ms
