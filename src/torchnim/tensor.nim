@@ -1451,8 +1451,11 @@ proc batchGradBase[T](t: Tensor[T], batchIdx: seq[int],
 # em painéis + microkernel MRxNR com acumuladores em registrador
 # (AVX2/FMA via intrinsics quando disponíveis, genérico fora disso).
 # Um kernel só pros três sentidos: forward C+=A@B, dA=G@B^T e
-# dB=A^T@G são o mesmo GEMM com transposição no packing. OpenMP por
-# bloco de colunas quando o trabalho passa de ~2M de multiplicações.
+# dB=A^T@G são o mesmo GEMM com transposição no packing. Dois
+# caminhos: bloqueado (OpenMP por bloco de colunas, sem barreiras)
+# e packing único compartilhado com tarefas jc×ic (serial, trabalho
+# pequeno ou blocos de coluna insuficientes para as threads).
+# OpenMP quando o trabalho passa de ~2M de multiplicações.
 # Acumula em `o` com += (backward soma gradiente).
 {.emit: """
 #if defined(__AVX2__) && defined(__FMA__)
@@ -1461,29 +1464,69 @@ proc batchGradBase[T](t: Tensor[T], batchIdx: seq[int],
 #endif
 #include <stdlib.h>
 #include <string.h>
+#ifdef _OPENMP
+#include <omp.h>
+#define TN_MAX_THREADS omp_get_max_threads()
+#else
+#define TN_MAX_THREADS 1
+#endif
+#if defined(_MSC_VER)
+#define TN_TLS __declspec(thread)
+#define TN_RESTRICT __restrict
+#else
+#define TN_TLS __thread
+#define TN_RESTRICT __restrict__
+#endif
 
 #define TN_GEMM(T, PFX, MR, NR, MC, KC, NC, ATTR, VEC, LOAD, STORE, BCAST, FMADD) \
-static void PFX##_pack_b(const T* b, int ldb, int tb, int k, int n, T* pb) { \
+static ATTR void PFX##_pack_b(const T* TN_RESTRICT b, int ldb, int tb, \
+                              int k, int n, T* TN_RESTRICT pb) { \
   for (int j = 0; j < n; j += NR) { \
     int cols = n - j < NR ? n - j : NR; \
-    for (int kk = 0; kk < k; kk++) { \
-      T* dst = pb + (j / NR) * k * NR + kk * NR; \
-      for (int jj = 0; jj < NR; jj++) \
-        dst[jj] = jj < cols ? (tb ? b[(j + jj) * ldb + kk] : b[kk * ldb + j + jj]) : 0; \
+    T* panel = pb + (j / NR) * k * NR; \
+    if (cols == NR && !tb) { \
+      for (int kk = 0; kk < k; kk++) \
+        memcpy(panel + kk * NR, b + kk * ldb + j, sizeof(T) * NR); \
+    } else if (cols == NR && tb) { \
+      for (int kk = 0; kk < k; kk++) { \
+        T* dst = panel + kk * NR; \
+        for (int jj = 0; jj < NR; jj++) dst[jj] = b[(j + jj) * ldb + kk]; \
+      } \
+    } else { \
+      for (int kk = 0; kk < k; kk++) { \
+        T* dst = panel + kk * NR; \
+        for (int jj = 0; jj < NR; jj++) \
+          dst[jj] = jj < cols ? (tb ? b[(j + jj) * ldb + kk] \
+                                    : b[kk * ldb + j + jj]) : 0; \
+      } \
     } \
   } \
 } \
-static void PFX##_pack_a(const T* a, int lda, int ta, int m, int k, T* pa) { \
+static ATTR void PFX##_pack_a(const T* TN_RESTRICT a, int lda, int ta, \
+                              int m, int k, T* TN_RESTRICT pa) { \
   for (int i = 0; i < m; i += MR) { \
     int rows = m - i < MR ? m - i : MR; \
-    for (int kk = 0; kk < k; kk++) { \
-      T* dst = pa + (i / MR) * k * MR + kk * MR; \
-      for (int r = 0; r < MR; r++) \
-        dst[r] = r < rows ? (ta ? a[kk * lda + i + r] : a[(i + r) * lda + kk]) : 0; \
+    T* panel = pa + (i / MR) * k * MR; \
+    if (rows == MR && ta) { \
+      for (int kk = 0; kk < k; kk++) \
+        memcpy(panel + kk * MR, a + kk * lda + i, sizeof(T) * MR); \
+    } else if (rows == MR && !ta) { \
+      for (int kk = 0; kk < k; kk++) { \
+        T* dst = panel + kk * MR; \
+        for (int r = 0; r < MR; r++) dst[r] = a[(i + r) * lda + kk]; \
+      } \
+    } else { \
+      for (int kk = 0; kk < k; kk++) { \
+        T* dst = panel + kk * MR; \
+        for (int r = 0; r < MR; r++) \
+          dst[r] = r < rows ? (ta ? a[kk * lda + i + r] \
+                                  : a[(i + r) * lda + kk]) : 0; \
+      } \
     } \
   } \
 } \
-static ATTR void PFX##_micro(const T* pa, const T* pb, T* c, int ldc, \
+static ATTR void PFX##_micro(const T* TN_RESTRICT pa, \
+                        const T* TN_RESTRICT pb, T* TN_RESTRICT c, int ldc, \
                         int rows, int cols, int k) { \
   if (rows == MR && cols == NR) { \
     VEC acc[MR][NR / (int)(sizeof(VEC) / sizeof(T))]; \
@@ -1504,20 +1547,68 @@ static ATTR void PFX##_micro(const T* pa, const T* pb, T* c, int ldc, \
       for (int j = 0; j < NR / (int)(sizeof(VEC) / sizeof(T)); j++) \
         STORE(c + r * ldc + j * (int)(sizeof(VEC) / sizeof(T)), acc[r][j]); \
   } else { \
-    for (int kk = 0; kk < k; kk++) \
-      for (int r = 0; r < rows; r++) { \
-        T av = pa[kk * MR + r]; \
-        for (int j = 0; j < cols; j++) c[r * ldc + j] += av * pb[kk * NR + j]; \
+    /* Borda (rows<MR ou cols<NR): o packing preenche pa/pb com \
+       zeros, entao calcula o tile cheio MRxNR no caminho vetorial \
+       e so grava rows x cols. Antes era escalar elemento a \
+       elemento, o que derrubava tamanhos nao multiplos de MR/NR. */ \
+    enum { vw_ = (int)(sizeof(VEC) / sizeof(T)), nv_ = NR / vw_ }; \
+    VEC acc[MR][nv_]; \
+    T tmp[NR]; \
+    for (int r = 0; r < MR; r++) \
+      for (int j = 0; j < nv_; j++) { \
+        if (r < rows && (j + 1) * vw_ <= cols) \
+          acc[r][j] = LOAD(c + r * ldc + j * vw_); \
+        else if (r < rows && j * vw_ < cols) { \
+          memset(tmp, 0, sizeof(tmp)); \
+          memcpy(tmp, c + r * ldc + j * vw_, \
+                 sizeof(T) * (cols - j * vw_)); \
+          acc[r][j] = LOAD(tmp); \
+        } else acc[r][j] = BCAST(0); \
+      } \
+    for (int kk = 0; kk < k; kk++) { \
+      VEC bv[nv_]; \
+      for (int j = 0; j < nv_; j++) bv[j] = LOAD(pb + kk * NR + j * vw_); \
+      for (int r = 0; r < MR; r++) { \
+        VEC av = BCAST(pa[kk * MR + r]); \
+        for (int j = 0; j < nv_; j++) \
+          acc[r][j] = FMADD(av, bv[j], acc[r][j]); \
+      } \
+    } \
+    for (int r = 0; r < rows; r++) \
+      for (int j = 0; j < nv_; j++) { \
+        if ((j + 1) * vw_ <= cols) STORE(c + r * ldc + j * vw_, acc[r][j]); \
+        else if (j * vw_ < cols) { \
+          STORE(tmp, acc[r][j]); \
+          memcpy(c + r * ldc + j * vw_, tmp, \
+                 sizeof(T) * (cols - j * vw_)); \
+        } \
       } \
   } \
 } \
-static ATTR void PFX##_gemm(const T* a, int lda, int ta, const T* b, int ldb, \
-                       int tb, T* c, int m, int k, int n) { \
+static ATTR void PFX##_gemm_blocked(const T* a, int lda, int ta, \
+                       const T* b, int ldb, int tb, T* c, \
+                       int m, int k, int n) { \
   if (m <= 0 || k <= 0 || n <= 0) return; \
   _Pragma("omp parallel if((long long)m * k * n >= 2097152)") \
   { \
-    T* pb = (T*)malloc(sizeof(T) * KC * NC); \
-    T* pa = (T*)malloc(sizeof(T) * MC * KC); \
+    /* buffers de packing reaproveitados por thread: malloc de \
+       KC*NC*sizeof(T) por chamada cai em mmap/munmap no glibc e \
+       paga falta de pagina a cada GEMM. Reentrada na mesma thread \
+       (OpenMP aninhado) cai no malloc. */ \
+    static TN_TLS T* tn_tls_pb = 0; \
+    static TN_TLS T* tn_tls_pa = 0; \
+    static TN_TLS int tn_tls_busy = 0; \
+    int tn_own = !tn_tls_busy; \
+    T* pb; T* pa; \
+    if (tn_own) { \
+      tn_tls_busy = 1; \
+      if (!tn_tls_pb) tn_tls_pb = (T*)malloc(sizeof(T) * KC * NC); \
+      if (!tn_tls_pa) tn_tls_pa = (T*)malloc(sizeof(T) * MC * KC); \
+      pb = tn_tls_pb; pa = tn_tls_pa; \
+    } else { \
+      pb = (T*)malloc(sizeof(T) * KC * NC); \
+      pa = (T*)malloc(sizeof(T) * MC * KC); \
+    } \
     _Pragma("omp for schedule(static)") \
     for (int jc = 0; jc < n; jc += NC) { \
       int nc = n - jc < NC ? n - jc : NC; \
@@ -1540,8 +1631,102 @@ static ATTR void PFX##_gemm(const T* a, int lda, int ta, const T* b, int ldb, \
         } \
       } \
     } \
-    free(pb); free(pa); \
+    if (tn_own) tn_tls_busy = 0; \
+    else { free(pb); free(pa); } \
   } \
+} \
+/* Caminho com packing unico compartilhado: por bloco de k, A e B \
+   sao packados uma vez so (em paralelo) e o trabalho e dividido \
+   em tarefas jc x ic. No caminho bloqueado o paralelismo era so \
+   sobre jc (n/NC blocos: 512x512 = 4, n pequeno = serial mesmo \
+   com trabalho enorme) e cada thread repackava A inteiro. \
+   Buffers reaproveitados por thread chamadora (crescem sob \
+   demanda); reentrada cai no malloc. */ \
+static ATTR void PFX##_gemm_packed(const T* a, int lda, int ta, \
+                       const T* b, int ldb, int tb, T* c, \
+                       int m, int k, int n) { \
+  static TN_TLS T* tn_tls_pa_all = 0; \
+  static TN_TLS long long tn_tls_cap = 0; \
+  static TN_TLS int tn_tls_busy_all = 0; \
+  /* stride de painel com padding ate o multiplo de MR/NR: o \
+     packing da borda escreve o tile cheio com zeros */ \
+  enum { mc_pad = ((MC + MR - 1) / MR) * MR, \
+         nc_pad = ((NC + NR - 1) / NR) * NR }; \
+  int njc = (n + NC - 1) / NC; \
+  int nic = (m + MC - 1) / MC; \
+  long long need = (long long)KC * (nic * mc_pad + njc * nc_pad); \
+  int tn_own = !tn_tls_busy_all; \
+  T* buf; \
+  if (tn_own) { \
+    tn_tls_busy_all = 1; \
+    if (need > tn_tls_cap) { \
+      free(tn_tls_pa_all); \
+      tn_tls_pa_all = (T*)malloc(sizeof(T) * need); \
+      tn_tls_cap = need; \
+    } \
+    buf = tn_tls_pa_all; \
+  } else buf = (T*)malloc(sizeof(T) * need); \
+  T* pa_all = buf; \
+  T* pb_all = buf + (long long)KC * nic * mc_pad; \
+  for (int pc = 0; pc < k; pc += KC) { \
+    int kc = k - pc < KC ? k - pc : KC; \
+    _Pragma("omp parallel if((long long)m * k * n >= 2097152)") \
+    { \
+      _Pragma("omp for schedule(dynamic,1)") \
+      for (int t = 0; t < nic + njc; t++) { \
+        if (t < nic) { \
+          int ic = t * MC; \
+          int mc = m - ic < MC ? m - ic : MC; \
+          PFX##_pack_a(ta ? a + pc * lda + ic : a + ic * lda + pc, \
+                       lda, ta, mc, kc, \
+                       pa_all + (long long)t * mc_pad * kc); \
+        } else { \
+          int jc = (t - nic) * NC; \
+          int nc = n - jc < NC ? n - jc : NC; \
+          PFX##_pack_b(tb ? b + jc * ldb + pc : b + pc * ldb + jc, \
+                       ldb, tb, kc, nc, \
+                       pb_all + (long long)(t - nic) * nc_pad * kc); \
+        } \
+      } \
+      _Pragma("omp for schedule(dynamic,1)") \
+      for (int t = 0; t < njc * nic; t++) { \
+        int jc = (t / nic) * NC; \
+        int ic = (t % nic) * MC; \
+        int nc = n - jc < NC ? n - jc : NC; \
+        int mc = m - ic < MC ? m - ic : MC; \
+        const T* pa = pa_all + (long long)(ic / MC) * mc_pad * kc; \
+        const T* pb = pb_all + (long long)(jc / NC) * nc_pad * kc; \
+        for (int j = 0; j < nc; j += NR) { \
+          int cols = nc - j < NR ? nc - j : NR; \
+          for (int i = 0; i < mc; i += MR) { \
+            int rows = mc - i < MR ? mc - i : MR; \
+            PFX##_micro(pa + (i / MR) * kc * MR, pb + (j / NR) * kc * NR, \
+                        c + (ic + i) * n + jc + j, n, rows, cols, kc); \
+          } \
+        } \
+      } \
+    } \
+  } \
+  if (tn_own) tn_tls_busy_all = 0; \
+  else free(buf); \
+} \
+static ATTR void PFX##_gemm(const T* a, int lda, int ta, const T* b, int ldb, \
+                       int tb, T* c, int m, int k, int n) { \
+  if (m <= 0 || k <= 0 || n <= 0) return; \
+  /* Caminho compartilhado quando o painel packado cabe em ~8 MiB E \
+     (serial, trabalho pequeno, ou blocos de coluna insuficientes \
+     para as threads: ai ele e o unico que paraleliza). Com \
+     threads de sobra para os blocos jc, o bloqueado vence: sem \
+     barreiras entre packing e compute, cada thread e independente \
+     (medido: packed perde ~2x em wall com 4 threads nesta maquina \
+     compartilhada). Acima de 8 MiB de painel, bloqueado sempre. */ \
+  int tn_threads = TN_MAX_THREADS; \
+  if ((long long)(m + n) * KC * (int)sizeof(T) <= 8 * 1024 * 1024 && \
+      (tn_threads == 1 || (long long)m * k * n < 2097152 || \
+       (n + NC - 1) / NC < tn_threads)) \
+    PFX##_gemm_packed(a, lda, ta, b, ldb, tb, c, m, k, n); \
+  else \
+    PFX##_gemm_blocked(a, lda, ta, b, ldb, tb, c, m, k, n); \
 } \
 static ATTR void PFX##_mm_impl(const T* a, const T* b, T* o, int m, int k, int n) { \
   PFX##_gemm(a, k, 0, b, n, 0, o, m, k, n); \
@@ -1559,9 +1744,11 @@ TN_GEMM(float, tn_f32, 6, 16, 72, 256, 128, , __m256,
         _mm256_loadu_ps, _mm256_storeu_ps, _mm256_set1_ps, _mm256_fmadd_ps)
 TN_GEMM(double, tn_f64, 6, 8, 72, 256, 128, , __m256d,
         _mm256_loadu_pd, _mm256_storeu_pd, _mm256_set1_pd, _mm256_fmadd_pd)
-TN_GEMM(float, tn512_f32, 6, 32, 72, 256, 128, TN_ATTR512, __m512,
+/* KC=512 no AVX-512 (L2 maior nas CPUs com AVX-512): medido ganho
+   em 512/1024 f32 e 512 f64; AVX2/escalar ficam com KC=256. */
+TN_GEMM(float, tn512_f32, 6, 32, 72, 512, 128, TN_ATTR512, __m512,
         _mm512_loadu_ps, _mm512_storeu_ps, _mm512_set1_ps, _mm512_fmadd_ps)
-TN_GEMM(double, tn512_f64, 6, 16, 72, 256, 128, TN_ATTR512, __m512d,
+TN_GEMM(double, tn512_f64, 6, 16, 72, 512, 128, TN_ATTR512, __m512d,
         _mm512_loadu_pd, _mm512_storeu_pd, _mm512_set1_pd, _mm512_fmadd_pd)
 static int tn_has_avx512(void) {
   static int cached = -1;

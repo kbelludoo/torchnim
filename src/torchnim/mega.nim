@@ -26,6 +26,15 @@
 ## 8 heads, ctx 256, batch 32 (~4,83M parâmetros): buffers fixos
 ## ~1,7 GiB no total.
 ##
+## Matmul das fases em WMMA (tensor cores FP16, acumulador f32,
+## staging f32->half em shared): tile 128x128 com tiles bastantes,
+## 64x128 + split-K nos gradientes de peso (dW), variante ragged
+## p/ shapes não alinhados (ex.: vocab 95) e fallback half2 fora
+## do dispatch (batch != 1 ou ponteiro sem alinhamento 16B). O
+## split-K acumula com atomicAdd: ordem de soma do gradiente não
+## determinística entre execuções (loss pode variar na última
+## casa). Medição isolada em examples/mega_wmma_bench.cu.
+##
 ## Layout dos pesos no buffer plano (espelho de kernels.cu):
 ##   tokEmb [V*C] | posEmb [T*C] | Lx bloco | lnF [2*C]
 ##   bloco: ln1 w/b, cAttn W/b, cProj W/b, ln2 w/b, mlpFc W/b,

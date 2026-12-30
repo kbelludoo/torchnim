@@ -963,7 +963,199 @@ __device__ __forceinline__ unsigned xorshift32(unsigned x) {
   return x;
 }
 
-// Matmul tiled 64x64 FP16 (tiles half, FMA half2, acumulador
+// Shared único do megakernel (16 KiB): todas as variantes de
+// matmul reusam o mesmo buffer. __shared__ separado por
+// instanciação de template somaria no kernel (3x16 KiB do WMMA
+// + 4,7 KiB do half2 > 48 KiB: ptxas recusa), e as fases são
+// separadas por grid.sync(), sem uso simultâneo.
+__shared__ __align__(16) unsigned char megaShmem[16384];
+
+// Matmul WMMA (tensor cores FP16, acumulador f32) p/ o megakernel:
+// staging f32->half em shared (ativações/pesos mudam a cada step,
+// sem cache half), fragmentos 16x16x16, epílogo direto quando não
+// há bias/accumulate e via shared 64x64 quando há. RAGGED: staging
+// e epílogo predicados p/ shapes não alinhados (ex.: vocab 95);
+// float4 só com stride múltiplo de 4 e dentro dos limites.
+// splitK>1 (só accumulate): K fatiado entre blocos e epílogo
+// atomicAdd — ordem de soma não determinística no gradiente
+// (zerado no início do step; cada dW é escrito por uma fase só).
+// Medido em examples/mega_wmma_bench.cu (T4, grid residente):
+// matmul/step v1 20,8 -> 4,5 ms e config maior 91,1 -> 26,2 ms
+// no dispatch híbrido abaixo; erro RMS relativo vs f32 ~2,8e-4,
+// menor que o half2 (~3,5e-4: produto arredondado p/ half antes
+// de somar; no WMMA o produto half*half é exato em f32).
+template <int BM, int BN, int WM, int WN, bool RAGGED = false>
+__device__ void matmulWmma(const float* A, const float* Bm, float* Cm,
+                               int M, int K, int N, int transA, int transB,
+                               int accumulate, const float* bias,
+                               int splitK) {
+  using namespace nvcuda;
+  // staging As[BM][24]+Bs[16][BN+8] half (<=10,5 KiB) OU epílogo
+  // epi[64][64] float no megaShmem, nunca ao mesmo tempo
+  __half (*As)[24] = reinterpret_cast<__half (*)[24]>(megaShmem);
+  __half (*Bs)[BN + 8] =
+      reinterpret_cast<__half (*)[BN + 8]>(megaShmem + BM * 24 * 2);
+  float (*epi)[64] = reinterpret_cast<float (*)[64]>(megaShmem);
+  const int tid = threadIdx.y * 16 + threadIdx.x;
+  const int warp = tid >> 5;
+  const int warpsN = BN / WN;
+  const int warpM = warp / warpsN;
+  const int warpN = warp % warpsN;
+  const int tilesM = RAGGED ? (M + BM - 1) / BM : M / BM;
+  const int tilesN = RAGGED ? (N + BN - 1) / BN : N / BN;
+  const int totalTiles = tilesM * tilesN * splitK;
+  const int kChunks = RAGGED ? (K + 15) / 16 : K / 16;
+  const int kPer = (kChunks + splitK - 1) / splitK;
+  for (int tile = blockIdx.x; tile < totalTiles; tile += gridDim.x) {
+    const int split = tile / (tilesM * tilesN);
+    const int rem = tile % (tilesM * tilesN);
+    const int tm = rem / tilesN;
+    const int tn = rem % tilesN;
+    const int kStart = split * kPer * 16;
+    const int kEnd = min(kChunks * 16, kStart + kPer * 16);
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[WM / 16][WN / 16];
+    #pragma unroll
+    for (int i = 0; i < WM / 16; i++)
+      #pragma unroll
+      for (int j = 0; j < WN / 16; j++) wmma::fill_fragment(acc[i][j], 0.0f);
+    for (int k0 = kStart; k0 < kEnd; k0 += 16) {
+      // staging A [BM][16]
+      if (!transA) {
+        for (int g = tid; g < BM * 4; g += 256) {
+          int m = g >> 2, k4 = (g & 3) * 4;
+          int row = tm * BM + m;
+          if (!RAGGED || (K % 4 == 0 && row < M && k0 + k4 + 4 <= K)) {
+            float4 v = *(const float4*)(A + row * K + k0 + k4);
+            As[m][k4] = __float2half(v.x);
+            As[m][k4 + 1] = __float2half(v.y);
+            As[m][k4 + 2] = __float2half(v.z);
+            As[m][k4 + 3] = __float2half(v.w);
+          } else {
+            for (int j = 0; j < 4; j++)
+              As[m][k4 + j] = __float2half(
+                  (row < M && k0 + k4 + j < K) ? A[row * K + k0 + k4 + j]
+                                               : 0.0f);
+          }
+        }
+      } else {
+        for (int g = tid; g < 16 * (BM / 4); g += 256) {
+          int kk = g / (BM / 4), m4 = (g % (BM / 4)) * 4;
+          if (!RAGGED || (M % 4 == 0 && k0 + kk < K && tm * BM + m4 + 4 <= M)) {
+            float4 v = *(const float4*)(A + (k0 + kk) * M + tm * BM + m4);
+            As[m4][kk] = __float2half(v.x);
+            As[m4 + 1][kk] = __float2half(v.y);
+            As[m4 + 2][kk] = __float2half(v.z);
+            As[m4 + 3][kk] = __float2half(v.w);
+          } else {
+            for (int j = 0; j < 4; j++)
+              As[m4 + j][kk] = __float2half(
+                  (k0 + kk < K && tm * BM + m4 + j < M)
+                      ? A[(k0 + kk) * M + tm * BM + m4 + j]
+                      : 0.0f);
+          }
+        }
+      }
+      // staging B [16][BN]
+      if (!transB) {
+        for (int g = tid; g < 16 * (BN / 4); g += 256) {
+          int kk = g / (BN / 4), n4 = (g % (BN / 4)) * 4;
+          if (!RAGGED || (N % 4 == 0 && k0 + kk < K && tn * BN + n4 + 4 <= N)) {
+            float4 v = *(const float4*)(Bm + (k0 + kk) * N + tn * BN + n4);
+            Bs[kk][n4] = __float2half(v.x);
+            Bs[kk][n4 + 1] = __float2half(v.y);
+            Bs[kk][n4 + 2] = __float2half(v.z);
+            Bs[kk][n4 + 3] = __float2half(v.w);
+          } else {
+            for (int j = 0; j < 4; j++)
+              Bs[kk][n4 + j] = __float2half(
+                  (k0 + kk < K && tn * BN + n4 + j < N)
+                      ? Bm[(k0 + kk) * N + tn * BN + n4 + j]
+                      : 0.0f);
+          }
+        }
+      } else {
+        for (int g = tid; g < BN * 4; g += 256) {
+          int n = g >> 2, k4 = (g & 3) * 4;
+          int col = tn * BN + n;
+          if (!RAGGED || (K % 4 == 0 && col < N && k0 + k4 + 4 <= K)) {
+            float4 v = *(const float4*)(Bm + col * K + k0 + k4);
+            Bs[k4][n] = __float2half(v.x);
+            Bs[k4 + 1][n] = __float2half(v.y);
+            Bs[k4 + 2][n] = __float2half(v.z);
+            Bs[k4 + 3][n] = __float2half(v.w);
+          } else {
+            for (int j = 0; j < 4; j++)
+              Bs[k4 + j][n] = __float2half(
+                  (col < N && k0 + k4 + j < K) ? Bm[col * K + k0 + k4 + j]
+                                               : 0.0f);
+          }
+        }
+      }
+      __syncthreads();
+      wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major>
+          af[WM / 16];
+      wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major>
+          bf[WN / 16];
+      #pragma unroll
+      for (int i = 0; i < WM / 16; i++)
+        wmma::load_matrix_sync(af[i], &As[warpM * WM + i * 16][0], 24);
+      #pragma unroll
+      for (int j = 0; j < WN / 16; j++)
+        wmma::load_matrix_sync(bf[j], &Bs[0][warpN * WN + j * 16],
+                               BN + 8);
+      #pragma unroll
+      for (int i = 0; i < WM / 16; i++)
+        #pragma unroll
+        for (int j = 0; j < WN / 16; j++)
+          wmma::mma_sync(acc[i][j], af[i], bf[j], acc[i][j]);
+      __syncthreads();
+    }
+    if (!RAGGED && splitK == 1 && !accumulate && !bias) {
+      #pragma unroll
+      for (int i = 0; i < WM / 16; i++)
+        #pragma unroll
+        for (int j = 0; j < WN / 16; j++)
+          wmma::store_matrix_sync(
+              Cm + (tm * BM + warpM * WM + i * 16) * N + tn * BN +
+                  warpN * WN + j * 16,
+              acc[i][j], N, wmma::mem_row_major);
+    } else {
+      // epílogo via shared em chunks 64x64 (bias/accumulate/atomic)
+      for (int rc = 0; rc < BM / 64; rc++) {
+        for (int cc = 0; cc < BN / 64; cc++) {
+          if ((warpM * WM) / 64 == rc && (warpN * WN) / 64 == cc) {
+            #pragma unroll
+            for (int i = 0; i < WM / 16; i++)
+              #pragma unroll
+              for (int j = 0; j < WN / 16; j++)
+                wmma::store_matrix_sync(
+                    &epi[(warpM * WM) % 64 + i * 16]
+                           [(warpN * WN) % 64 + j * 16],
+                    acc[i][j], 64, wmma::mem_row_major);
+          }
+          __syncthreads();
+          for (int idx = tid; idx < 4096; idx += 256) {
+            int r = idx >> 6, c = idx & 63;
+            if (RAGGED && (tm * BM + rc * 64 + r >= M ||
+                           tn * BN + cc * 64 + c >= N))
+              continue;
+            float v = epi[r][c];
+            float* dst = Cm + (tm * BM + rc * 64 + r) * N + tn * BN +
+                         cc * 64 + c;
+            if (splitK > 1) atomicAdd(dst, v);
+            else if (accumulate) *dst += v;
+            else *dst = v + (bias ? bias[tn * BN + cc * 64 + c] : 0.0f);
+          }
+          __syncthreads();
+        }
+      }
+    }
+    __syncthreads();
+  }
+}
+
+
+// Matmul tiled 64x64 FP16 (tiles half, half2, acumulador
 // float32) com register blocking 4x4 por thread (256
 // threads, tile K=16): 16 acumuladores em registrador, 8 loads de
 // shared por 16 FMA (antes: tile 16x16, 1 acumulador, 2 loads/FMA).
@@ -973,12 +1165,13 @@ __device__ __forceinline__ unsigned xorshift32(unsigned x) {
 // C[M,N] = A[M,K] @ B[K,N]; transA: A físico é [K,M]; transB: B
 // físico é [N,K]. accumulate: C += resultado (senão C = resultado
 // + bias[col] se bias != nullptr). Grid-stride sobre tiles+batch.
-__device__ void matmul(const float* A, const float* Bm, float* Cm,
+__device__ void matmulHalf2(const float* A, const float* Bm, float* Cm,
                        int M, int K, int N, int transA, int transB,
                        int accumulate, const float* bias, int batch,
                        int aStride, int bStride, int cStride) {
-  __shared__ __half As[64][20];
-  __shared__ __half Bs[16][68];
+  __half (*As)[20] = reinterpret_cast<__half (*)[20]>(megaShmem);
+  __half (*Bs)[68] =
+      reinterpret_cast<__half (*)[68]>(megaShmem + 64 * 20 * 2);
   const int tx = threadIdx.x;
   const int ty = threadIdx.y;
   const int tid256 = ty * 16 + tx;
@@ -1101,6 +1294,54 @@ __device__ void matmul(const float* A, const float* Bm, float* Cm,
   }
 }
 
+
+// Dispatch do matmul do megakernel: WMMA quando batch==1 e
+// ponteiros 16B (caso de todas as fases; offsets ímpares caem no
+// half2). Tile 128x128 só quando há tiles bastantes p/ o grid
+// residente (>=128); dW (accumulate) em tile 64x128 + split-K
+// (poucos tiles, K=BT: sem fatiar, a maioria dos blocos fica
+// ociosa); não alinhado vai p/ variante ragged. Semântica
+// idêntica à do matmulHalf2 (bias/accumulate/transposições).
+__device__ void matmul(const float* A, const float* Bm, float* Cm,
+                       int M, int K, int N, int transA, int transB,
+                       int accumulate, const float* bias, int batch,
+                       int aStride, int bStride, int cStride) {
+  if (batch == 1 && ((uintptr_t)A & 15) == 0 &&
+      ((uintptr_t)Bm & 15) == 0 && ((uintptr_t)Cm & 15) == 0) {
+    const bool alignedA =
+        (M % 64 == 0) && (N % 128 == 0) && (K % 16 == 0);
+    if (accumulate) {
+      int splitK = K / 256;
+      if (splitK > 16) splitK = 16;
+      if (splitK < 1) splitK = 1;
+      if (alignedA)
+        matmulWmma<64, 128, 32, 32>(A, Bm, Cm, M, K, N, transA, transB,
+                                    accumulate, bias, splitK);
+      else
+        matmulWmma<64, 128, 32, 32, true>(A, Bm, Cm, M, K, N, transA,
+                                          transB, accumulate, bias,
+                                          splitK);
+      return;
+    }
+    if ((M % 128 == 0) && (N % 128 == 0) && (K % 16 == 0) &&
+        (M / 128) * (N / 128) >= 128) {
+      matmulWmma<128, 128, 64, 32>(A, Bm, Cm, M, K, N, transA, transB,
+                                   accumulate, bias, 1);
+      return;
+    }
+    if (alignedA) {
+      matmulWmma<64, 128, 32, 32>(A, Bm, Cm, M, K, N, transA, transB,
+                                  accumulate, bias, 1);
+      return;
+    }
+    matmulWmma<64, 128, 32, 32, true>(A, Bm, Cm, M, K, N, transA,
+                                      transB, accumulate, bias, 1);
+    return;
+  }
+  matmulHalf2(A, Bm, Cm, M, K, N, transA, transB, accumulate, bias,
+              batch, aStride, bStride, cStride);
+}
+
 __device__ __forceinline__ float warpSum(float v) {
   #pragma unroll
   for (int o = 16; o > 0; o >>= 1)
@@ -1203,7 +1444,7 @@ __device__ void biasGrad(const float* dy, float* dbias, int rows,
 
 }  // namespace mega
 
-__global__ void __launch_bounds__(256) megaTrainKernel(const int* corpus, int corpusLen,
+__global__ void __launch_bounds__(256, 2) megaTrainKernel(const int* corpus, int corpusLen,
                                 int vocab, int cfgB, int cfgT,
                                 int cfgC, int cfgL, int cfgH,
                                 int steps, unsigned seed,
