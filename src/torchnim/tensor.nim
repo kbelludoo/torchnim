@@ -1719,6 +1719,100 @@ TN_PAR_ROWS(float, tn_red_f32_max_last_val_par,
 TN_PAR_ROWS(double, tn_red_f64_max_last_val_par,
             tn_red_f64_max_last_val)
 
+/* Cross-entropy fundida CPU: por linha, softmax estavel + loss;
+   guarda probs p/ o backward (grad = (probs - onehot) * g/N).
+   A composicao logSoftmax+gather+mean custava ~42 cpu_ms num
+   4096x1024 fwd+bwd. Threads por linha acima de 2M elementos. */
+#define TN_CE(T, NAME, EXPROW, LOG) \
+typedef struct { \
+  const T* logits; const int* targets; T* probs; \
+  T* row_loss; T* gx; T coef; \
+  int rows, cols, chunk; \
+} NAME##_ctx; \
+static void NAME##_fwd_rows(const T* logits, const int* targets, \
+                            T* probs, T* row_loss, int r0, \
+                            int r1, int cols) { \
+  for (int r = r0; r < r1; r++) { \
+    const T* lr = logits + (long)r * cols; \
+    T* pr = probs + (long)r * cols; \
+    T mx = lr[0]; \
+    for (int j = 1; j < cols; j++) if (lr[j] > mx) mx = lr[j]; \
+    EXPROW(lr, pr, cols, mx); \
+    T total = 0; \
+    for (int j = 0; j < cols; j++) total += pr[j]; \
+    T inv = (T)1 / total; \
+    for (int j = 0; j < cols; j++) pr[j] *= inv; \
+    row_loss[r] = (mx + LOG(total)) - lr[targets[r]]; \
+  } \
+} \
+static void NAME##_bwd_rows(const T* probs, const int* targets, \
+                            T* gx, T coef, int r0, int r1, \
+                            int cols) { \
+  for (int r = r0; r < r1; r++) { \
+    const T* pr = probs + (long)r * cols; \
+    T* gr = gx + (long)r * cols; \
+    int t = targets[r]; \
+    for (int j = 0; j < cols; j++) \
+      gr[j] += (pr[j] - (j == t ? (T)1 : (T)0)) * coef; \
+  } \
+} \
+static void NAME##_fwd_task(void* vctx, int task) { \
+  NAME##_ctx* c = (NAME##_ctx*)vctx; \
+  int begin = task * c->chunk; \
+  int end = begin + c->chunk < c->rows ? begin + c->chunk \
+                                       : c->rows; \
+  if (begin < end) \
+    NAME##_fwd_rows(c->logits, c->targets, c->probs, \
+                    c->row_loss, begin, end, c->cols); \
+} \
+static void NAME##_bwd_task(void* vctx, int task) { \
+  NAME##_ctx* c = (NAME##_ctx*)vctx; \
+  int begin = task * c->chunk; \
+  int end = begin + c->chunk < c->rows ? begin + c->chunk \
+                                       : c->rows; \
+  if (begin < end) \
+    NAME##_bwd_rows(c->probs, c->targets, c->gx, c->coef, \
+                    begin, end, c->cols); \
+} \
+static void NAME##_fwd(const T* logits, const int* targets, \
+                       T* probs, T* row_loss, int rows, \
+                       int cols) { \
+  long long elems = (long long)rows * cols; \
+  if (elems < 2097152 || tn_gemm_threads() <= 1 || \
+      !tn_ew_threads_ok()) { \
+    NAME##_fwd_rows(logits, targets, probs, row_loss, 0, rows, \
+                    cols); \
+    return; \
+  } \
+  NAME##_ctx c; \
+  c.logits = logits; c.targets = targets; c.probs = probs; \
+  c.row_loss = row_loss; c.rows = rows; c.cols = cols; \
+  int want = tn_gemm_threads() * 2; \
+  c.chunk = (rows + want - 1) / want; \
+  if (c.chunk < 1) c.chunk = 1; \
+  tn_parfor(NAME##_fwd_task, &c, (rows + c.chunk - 1) / c.chunk, \
+            elems); \
+} \
+static void NAME##_bwd(const T* probs, const int* targets, \
+                       T* gx, T coef, int rows, int cols) { \
+  long long elems = (long long)rows * cols; \
+  if (elems < 2097152 || tn_gemm_threads() <= 1 || \
+      !tn_ew_threads_ok()) { \
+    NAME##_bwd_rows(probs, targets, gx, coef, 0, rows, cols); \
+    return; \
+  } \
+  NAME##_ctx c; \
+  c.probs = probs; c.targets = targets; c.gx = gx; \
+  c.coef = coef; c.rows = rows; c.cols = cols; \
+  int want = tn_gemm_threads() * 2; \
+  c.chunk = (rows + want - 1) / want; \
+  if (c.chunk < 1) c.chunk = 1; \
+  tn_parfor(NAME##_bwd_task, &c, (rows + c.chunk - 1) / c.chunk, \
+            elems); \
+}
+TN_CE(float, tn_ce_f32, tn_softmax_exp_f32, logf)
+TN_CE(double, tn_ce_f64, tn_softmax_exp_f64, log)
+
 #if defined(__AVX2__) && !defined(_MSC_VER)
 #include <immintrin.h>
 /* Transposta f32 8x8 com shuffles (dst = src^T, matrizes
@@ -3739,6 +3833,23 @@ proc crossEntropyLossCuda*[T](logits: Tensor[T],
                                         ensureGradDev(src), rows.cint,
                                         cols.cint)
 
+proc tnCeFwdF32(logits: ptr UncheckedArray[float32],
+                targets: ptr UncheckedArray[cint],
+                probs, rowLoss: ptr UncheckedArray[float32],
+                rows, cols: cint) {.importc: "tn_ce_f32_fwd", nodecl.}
+proc tnCeFwdF64(logits: ptr UncheckedArray[float64],
+                targets: ptr UncheckedArray[cint],
+                probs, rowLoss: ptr UncheckedArray[float64],
+                rows, cols: cint) {.importc: "tn_ce_f64_fwd", nodecl.}
+proc tnCeBwdF32(probs: ptr UncheckedArray[float32],
+                targets: ptr UncheckedArray[cint],
+                gx: ptr UncheckedArray[float32], coef: float32,
+                rows, cols: cint) {.importc: "tn_ce_f32_bwd", nodecl.}
+proc tnCeBwdF64(probs: ptr UncheckedArray[float64],
+                targets: ptr UncheckedArray[cint],
+                gx: ptr UncheckedArray[float64], coef: float64,
+                rows, cols: cint) {.importc: "tn_ce_f64_bwd", nodecl.}
+
 proc logSoftmax*[T](a: Tensor[T], dim = -1): Tensor[T] =
   ## Estável: subtrai o max antes do exp (o gradiente do max cancela).
   let shifted = a - max(a, dim, keepdim = true)
@@ -3759,6 +3870,46 @@ proc node*[T](shape: openArray[int], data: seq[T],
   result = fromData(@shape, data, anyGrad)
   attachGraph(result, parents):
     backwardFn(outT.grad)
+
+proc crossEntropyLossCpu*[T](logits: Tensor[T],
+                             targets: openArray[int]): Tensor[T] =
+  ## Cross-entropy média fundida na CPU: um passe por linha,
+  ## probs guardadas pro backward. logits [N, classes] contíguo.
+  doAssert logits.device == devCpu and logits.ndim == 2 and
+           logits.isContiguous and targets.len == logits.shape[0]
+  let (rows, cols) = (logits.shape[0], logits.shape[1])
+  var tgt = newSeq[cint](rows)
+  for i, t in targets:
+    doAssert t >= 0 and t < cols
+    tgt[i] = t.cint
+  var probs = newSeqUninit[T](rows * cols)
+  var rowLoss = newSeqUninit[T](rows)
+  when T is float32:
+    tnCeFwdF32(logits.dataPtr,
+               cast[ptr UncheckedArray[cint]](addr tgt[0]),
+               cast[ptr UncheckedArray[T]](addr probs[0]),
+               cast[ptr UncheckedArray[T]](addr rowLoss[0]),
+               rows.cint, cols.cint)
+  else:
+    tnCeFwdF64(logits.dataPtr,
+               cast[ptr UncheckedArray[cint]](addr tgt[0]),
+               cast[ptr UncheckedArray[T]](addr probs[0]),
+               cast[ptr UncheckedArray[T]](addr rowLoss[0]),
+               rows.cint, cols.cint)
+  var total = T(0)
+  for v in rowLoss: total += v
+  node(newSeq[int](), @[total / T(rows)], [logits],
+    proc (grad: seq[T]) =
+      if logits.requiresGrad:
+        let coef = grad[0] / T(rows)
+        when T is float32:
+          tnCeBwdF32(cast[ptr UncheckedArray[T]](addr probs[0]),
+                     cast[ptr UncheckedArray[cint]](addr tgt[0]),
+                     logits.gradPtr, coef, rows.cint, cols.cint)
+        else:
+          tnCeBwdF64(cast[ptr UncheckedArray[T]](addr probs[0]),
+                     cast[ptr UncheckedArray[cint]](addr tgt[0]),
+                     logits.gradPtr, coef, rows.cint, cols.cint))
 
 proc dataPtr*[T](t: Tensor[T]): ptr UncheckedArray[T] =
   ## Ponteiro cru pros dados CPU (tensor contíguo). Para kernels CPU.

@@ -1137,6 +1137,8 @@ proc crossEntropyLoss*[T](logits: Tensor[T],
   doAssert logits.ndim == 2 and targets.len == logits.shape[0]
   if logits.device == devCuda:
     return crossEntropyLossCuda(logits, targets)
+  if logits.isContiguous:
+    return crossEntropyLossCpu(logits, targets)
   let logProbs = logSoftmax(logits, dim = 1)
   var indices = newSeq[int](targets.len)
   for i, t in targets:

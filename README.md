@@ -187,6 +187,10 @@ Depois, no seu código: `import torchnim`.
   1.354 → **71 cpu_ms** (host disputado; checksum difere ~0,4%
   pela ordem de soma do GEMM, gradcheck verde; bench
   `benchmarks/bench_conv_cpu.nim`).
+  **CrossEntropy CPU (2026-12-30):** fundida num passe por linha
+  (exp vetorizado, probs guardadas pro backward, threads):
+  4096×1024 fwd+bwd 39,8 → **20,6 cpu_ms** (bench
+  `benchmarks/bench_ce_cpu.nim`).
   **Treino ternário (2026-12-30):** quantizar o peso era laço
   escalar float64 + cópia do tensor (~24,9 cpu_ms num 1024²) e o
   STE era grafo de ops compostas: step BitLinear 64×1024×1024
