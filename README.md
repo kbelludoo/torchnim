@@ -169,6 +169,19 @@ Depois, no seu código: `import torchnim`.
   4,25), 1024² 21,5–22,1 vs 16,8–16,9 (1,29×) — BLAS maduro
   contra kernel nosso; varredura local de MC/KC/MR não achou
   ganho consistente (platô declarado nesta rodada).
+  **Lote 4 (2026-12-30, após cópia strided/pool/conv/CE e a
+  correção da transposta; mesma régua):** matmul 512² 2,54–2,60
+  vs 1,84–1,86 (1,38×; 1 thread 4,32 vs 3,64), 1024² 18,8 vs
+  14,7 (1,28×; 1 thread 37,1 vs 28,7); add 8M 17,9–18,0 vs
+  12,6–12,8; fundido `a*b+c` 24,0–24,2 vs eager dele 25,2–25,5
+  (ganha; perde pro addcmul 14,0–14,1); `relu(a+b)` fundido
+  21,9 vs eager 24,1–24,3 (ganha); silu 23,9–24,0 vs 15,4;
+  tanh 23,9–24,9 vs 19,5; LayerNorm 22,1–23,3 vs 20,9–21,3;
+  RMSNorm 18,7–18,8 vs 56,0–62,7 (ganha ~3×); MLP step 1,13 vs
+  1,27–1,29 (ganha); AdamW 15,0 vs 19,7–20,3 (ganha). Resumo
+  honesto: ganha em fundido vs eager, RMSNorm, MLP e AdamW;
+  perde em matmul (BLAS), add/silu/tanh puros e LayerNorm por
+  pouco.
   **Cópia strided/transposta (2026-12-30):** `contiguous`/`data`
   de view CPU virou kernel C (transposta 2D e permute das duas
   últimas dims com shuffle AVX2 8×8, genérico até 4 dims, threads
