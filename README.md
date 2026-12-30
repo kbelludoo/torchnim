@@ -157,8 +157,26 @@ Depois, no seu código: `import torchnim`.
   maduro; em resposta, elementwise/unária/softmax/LN/RMS grandes
   (≥2M elementos) agora usam o pool de threads do GEMM
   (`TORCHNIM_EW_THREADS=0` desliga; em host disputado thread
-  extra queima cpu-time, por isso o limiar). Re-medição na mesma
-  régua pendente do próximo lote.
+  extra queima cpu-time, por isso o limiar). **Re-medição (lote 2,
+  mesma régua, máquina ~10% mais lenta pros dois):** add 8M
+  18,8–19,3 vs 14,8–15,1 (buraco 1,75× → 1,28×), silu 26,0–27,8
+  vs 19,0–19,2, tanh 24,8–25,1 vs 23,0–23,4 (quase empate),
+  LayerNorm 25,1–25,6 vs 25,0–27,6 (empate), RMSNorm 21,8–22,0
+  vs 69,6–69,7, fundido `a*b+c` 25,7–26,0 vs eager dele
+  29,8–30,4 (perde pro `addcmul` dele, 16,4–16,6), MLP step
+  1,50 vs 1,51–1,59, AdamW 17,2–18,0 vs 22,8–22,9. Matmul segue
+  atrás: 512² 3,06–3,09 vs 2,17–2,19 (1,41×; 1 thread 5,16 vs
+  4,25), 1024² 21,5–22,1 vs 16,8–16,9 (1,29×) — BLAS maduro
+  contra kernel nosso; varredura local de MC/KC/MR não achou
+  ganho consistente (platô declarado nesta rodada).
+  **Treino ternário (2026-12-30):** quantizar o peso era laço
+  escalar float64 + cópia do tensor (~24,9 cpu_ms num 1024²) e o
+  STE era grafo de ops compostas: step BitLinear 64×1024×1024
+  custava ~104 cpu_ms contra ~10 do Linear float. Agora
+  quantização vetorizada AVX2 com threads por linha
+  (**0,65–1,03 cpu_ms**) e forward/backward STE como nó único:
+  step **39,7 cpu_ms**, checksum idêntico. Bench
+  `benchmarks/bench_bitlinear_cpu.nim` casos 4/5.
   **Otimizadores CPU (2026-12-30):** Adam/AdamW/SGD eram laço Nim
   escalar (Adam com matemática float64 por elemento); agora são
   kernels C emitidos com `restrict` e variante resolvida fora do

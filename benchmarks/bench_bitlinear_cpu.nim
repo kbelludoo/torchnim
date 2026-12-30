@@ -6,6 +6,7 @@
 ## caso quando a ordem de soma não muda; se mudar, declarar.
 import std/[os, random, strformat, strutils]
 import ../src/torchnim
+import ../src/torchnim/tensor as tnst
 import ../src/torchnim/nn
 
 type Timespec = object
@@ -60,3 +61,27 @@ if run(2): benchCase("packed_m32_4096x4096", reps(20),
   proc (): Tensor[float32] = forwardPacked(packed, x32))
 if run(3): benchCase("packed_m1_512x1024", reps(50),
   proc (): Tensor[float32] = forwardPacked(packedSmall, xs))
+
+let bl = initBitLinear[float32](1024, 1024, rng)
+let xt = randn[float32](@[64, 1024], rng, 1.0, true)
+if run(4):
+  var y: Tensor[float32]
+  for _ in 1 .. 2: y = ternaryQuantize(bl.weight)
+  let cpu0 = now(CLOCK_PROCESS_CPUTIME_ID)
+  for _ in 1 .. reps(20): y = ternaryQuantize(bl.weight)
+  let cpu = now(CLOCK_PROCESS_CPUTIME_ID) - cpu0
+  var cs = 0.0
+  for i in 0 ..< y.numel: cs += float64(y.getFlat(i))
+  echo &"quantize_1024x1024 cpu_ms={cpu * 1000 / float64(reps(20)):.3f} checksum={cs:.6f}"
+if run(5):
+  proc step(): float64 =
+    tnst.zeroGrad([xt, bl.weight, bl.bias])
+    let y = bl.forward(xt)
+    sum(y).backward()
+    float64(y.getFlat(7)) + float64(bl.weight.grad[7])
+  var cs = 0.0
+  for _ in 1 .. 2: cs = step()
+  let cpu0 = now(CLOCK_PROCESS_CPUTIME_ID)
+  for _ in 1 .. reps(10): cs = step()
+  let cpu = now(CLOCK_PROCESS_CPUTIME_ID) - cpu0
+  echo &"bitlinear_fwd_bwd_64x1024 cpu_ms={cpu * 1000 / float64(reps(10)):.3f} checksum={cs:.6f}"

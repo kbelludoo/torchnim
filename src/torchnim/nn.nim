@@ -784,6 +784,188 @@ proc crossEntropyLoss*[T](logits: Tensor[T],
     indices[i] = i * logits.shape[1] + t
   neg(mean(gatherFlat(logProbs, indices, @[targets.len])))
 
+# Quantização ternária de treino em C emitido: escala por linha +
+# quantiza num passe só, sem copiar o tensor (o caminho Nim copiava
+# w.data inteiro e calculava escalar em float64: ~24 cpu_ms num
+# 1024x1024, mais que o matmul do step). Threads por linha acima
+# de 262k elementos. f32 quantiza vetorizado (escala difere
+# ~1e-7 rel. do caminho float64 antigo; empate .5 arredonda
+# half-even) — declarado, checksum do bench confere.
+{.emit: """
+#include <math.h>
+#include <stdlib.h>
+typedef void (*tn_task_fn)(void* ctx, int task);
+void tn_parfor(tn_task_fn fn, void* ctx, int ntasks, long long work);
+int tn_gemm_threads(void);
+static int tn_quant_par_ok(long long elems) {
+  const char* e = getenv("TORCHNIM_EW_THREADS");
+  if (e && e[0] == '0') return 0;
+  return elems >= 262144 && tn_gemm_threads() > 1;
+}
+#define TN_TERNARY(T, NAME, FABS) \
+typedef struct { \
+  const T* w; T* q; T* scales; unsigned char* packed; \
+  int rows, cols, chunk, mode; \
+} NAME##_ctx; \
+static void NAME##_rows(const T* w, T* q, T* scales, \
+                        unsigned char* packed, int r0, int r1, \
+                        int cols, int mode) { \
+  for (int r = r0; r < r1; r++) { \
+    const T* wr = w + (long)r * cols; \
+    double s = 0; \
+    for (int c = 0; c < cols; c++) s += FABS((double)wr[c]); \
+    double sc = s / cols; \
+    if (scales) scales[r] = (T)sc; \
+    if (mode == 0) continue; \
+    if (mode == 1) { \
+      T* qr = q + (long)r * cols; \
+      for (int c = 0; c < cols; c++) { \
+        double v = sc == 0 ? 0 \
+          : round((double)wr[c] / sc); \
+        if (v > 1) v = 1; else if (v < -1) v = -1; \
+        qr[c] = (T)(v * sc); \
+      } \
+    } else { \
+      for (int c = 0; c < cols; c++) { \
+        long i = (long)r * cols + c; \
+        double v = sc == 0 ? 0 \
+          : round((double)wr[c] / sc); \
+        if (v > 1) v = 1; else if (v < -1) v = -1; \
+        int code = (int)v + 1; \
+        packed[i / 4] |= (unsigned char)(code << (2 * (i % 4))); \
+      } \
+    } \
+  } \
+} \
+static void NAME##_task(void* vctx, int task) { \
+  NAME##_ctx* c = (NAME##_ctx*)vctx; \
+  int begin = task * c->chunk; \
+  int end = begin + c->chunk < c->rows ? begin + c->chunk \
+                                       : c->rows; \
+  if (begin < end) \
+    NAME##_rows(c->w, c->q, c->scales, c->packed, begin, end, \
+                c->cols, c->mode); \
+} \
+/* mode: 0 so escalas, 1 quantiza p/ q, 2 empacota 2 bits/peso \
+   (packed zerado pelo chamador; linhas multiplas de 4 colunas \
+   nao dividem byte entre tarefas -- se cols % 4 != 0, serial). */ \
+static void NAME(const T* w, T* q, T* scales, \
+                 unsigned char* packed, int rows, int cols, \
+                 int mode) { \
+  if (!tn_quant_par_ok((long long)rows * cols) || \
+      (mode == 2 && cols % 4 != 0)) { \
+    NAME##_rows(w, q, scales, packed, 0, rows, cols, mode); \
+    return; \
+  } \
+  int want = tn_gemm_threads() * 2; \
+  int chunk = (rows + want - 1) / want; \
+  if (chunk < 1) chunk = 1; \
+  NAME##_ctx c; \
+  c.w = w; c.q = q; c.scales = scales; c.packed = packed; \
+  c.rows = rows; c.cols = cols; c.chunk = chunk; c.mode = mode; \
+  tn_parfor(NAME##_task, &c, (rows + chunk - 1) / chunk, \
+            (long long)rows * cols); \
+}
+TN_TERNARY(float, tn_ternary_f32_gen, fabs)
+#if defined(__AVX2__) && !defined(_MSC_VER)
+#include <immintrin.h>
+/* Quantiza f32 vetorizado: escala por linha (soma |w| em __m256,
+   ordem muda -> escala difere ~1e-7 relativo do caminho float64),
+   q = clamp(round(w/escala),-1,1)*escala com round_ps (half-even;
+   o round() escalar e half-away: difere so em empate exato .5). */
+typedef struct {
+  const float* w; float* q; float* scales;
+  int rows, cols, chunk;
+} tn_ternary_avx2_ctx;
+static void tn_ternary_avx2_rows(const float* w, float* q,
+                                 float* scales, int r0, int r1,
+                                 int cols) {
+  const __m256 absmask = _mm256_castsi256_ps(
+    _mm256_set1_epi32(0x7fffffff));
+  const __m256 one = _mm256_set1_ps(1.0f);
+  const __m256 mone = _mm256_set1_ps(-1.0f);
+  for (int r = r0; r < r1; r++) {
+    const float* wr = w + (long)r * cols;
+    __m256 acc = _mm256_setzero_ps();
+    int c = 0;
+    for (; c + 8 <= cols; c += 8)
+      acc = _mm256_add_ps(acc, _mm256_and_ps(
+        _mm256_loadu_ps(wr + c), absmask));
+    __m128 s128 = _mm_add_ps(_mm256_castps256_ps128(acc),
+                             _mm256_extractf128_ps(acc, 1));
+    s128 = _mm_add_ps(s128, _mm_movehl_ps(s128, s128));
+    s128 = _mm_add_ss(s128, _mm_shuffle_ps(s128, s128, 1));
+    float s = _mm_cvtss_f32(s128);
+    for (; c < cols; c++) s += fabsf(wr[c]);
+    float sc = s / (float)cols;
+    if (scales) scales[r] = sc;
+    float* qr = q + (long)r * cols;
+    if (sc == 0) {
+      for (c = 0; c < cols; c++) qr[c] = 0;
+      continue;
+    }
+    __m256 vinv = _mm256_set1_ps(1.0f / sc);
+    __m256 vsc = _mm256_set1_ps(sc);
+    for (c = 0; c + 8 <= cols; c += 8) {
+      __m256 v = _mm256_mul_ps(_mm256_loadu_ps(wr + c), vinv);
+      v = _mm256_round_ps(v, _MM_FROUND_TO_NEAREST_INT);
+      v = _mm256_max_ps(mone, _mm256_min_ps(one, v));
+      _mm256_storeu_ps(qr + c, _mm256_mul_ps(v, vsc));
+    }
+    for (; c < cols; c++) {
+      float v = roundf(wr[c] / sc);
+      if (v > 1) v = 1; else if (v < -1) v = -1;
+      qr[c] = v * sc;
+    }
+  }
+}
+static void tn_ternary_avx2_task(void* vctx, int task) {
+  tn_ternary_avx2_ctx* c = (tn_ternary_avx2_ctx*)vctx;
+  int begin = task * c->chunk;
+  int end = begin + c->chunk < c->rows ? begin + c->chunk
+                                       : c->rows;
+  if (begin < end)
+    tn_ternary_avx2_rows(c->w, c->q, c->scales, begin, end,
+                         c->cols);
+}
+static void tn_ternary_f32(const float* w, float* q, float* scales,
+                           unsigned char* packed, int rows,
+                           int cols, int mode) {
+  if (mode != 1) {
+    tn_ternary_f32_gen(w, q, scales, packed, rows, cols, mode);
+    return;
+  }
+  if (!tn_quant_par_ok((long long)rows * cols)) {
+    tn_ternary_avx2_rows(w, q, scales, 0, rows, cols);
+    return;
+  }
+  int want = tn_gemm_threads() * 2;
+  int chunk = (rows + want - 1) / want;
+  if (chunk < 1) chunk = 1;
+  tn_ternary_avx2_ctx c;
+  c.w = w; c.q = q; c.scales = scales;
+  c.rows = rows; c.cols = cols; c.chunk = chunk;
+  tn_parfor(tn_ternary_avx2_task, &c, (rows + chunk - 1) / chunk,
+            (long long)rows * cols);
+}
+#else
+static void tn_ternary_f32(const float* w, float* q, float* scales,
+                           unsigned char* packed, int rows,
+                           int cols, int mode) {
+  tn_ternary_f32_gen(w, q, scales, packed, rows, cols, mode);
+}
+#endif
+
+TN_TERNARY(double, tn_ternary_f64, fabs)
+""".}
+
+proc tnTernaryF32(w, q, scales: ptr UncheckedArray[float32],
+                  packed: ptr byte, rows, cols, mode: cint)
+  {.importc: "tn_ternary_f32", nodecl.}
+proc tnTernaryF64(w, q, scales: ptr UncheckedArray[float64],
+                  packed: ptr byte, rows, cols, mode: cint)
+  {.importc: "tn_ternary_f64", nodecl.}
+
 # ---------------------------------------------------------------- BitLinear
 # Pesos ternários {-1, 0, +1} (1,58-bit, estilo BitNet b1.58):
 # escala por linha (neurônio de saída) = média dos |w| da linha;
@@ -814,8 +996,18 @@ proc ternaryScales*[T](w: Tensor[T]): seq[T] =
   ## Escala por linha: média dos |w| (como no BitNet).
   doAssert w.ndim == 2
   let (rows, cols) = (w.shape[0], w.shape[1])
+  result = newSeqUninit[T](rows)
+  if w.device == devCpu and w.isContiguous and rows > 0:
+    when T is float32:
+      tnTernaryF32(w.dataPtr, nil,
+                   cast[ptr UncheckedArray[T]](addr result[0]),
+                   nil, rows.cint, cols.cint, 0)
+    else:
+      tnTernaryF64(w.dataPtr, nil,
+                   cast[ptr UncheckedArray[T]](addr result[0]),
+                   nil, rows.cint, cols.cint, 0)
+    return result
   let data = w.data
-  result = newSeq[T](rows)
   for r in 0 ..< rows:
     var s = 0.0
     for c in 0 ..< cols:
@@ -825,6 +1017,18 @@ proc ternaryScales*[T](w: Tensor[T]): seq[T] =
 proc ternaryQuantize*[T](w: Tensor[T]): Tensor[T] =
   ## Peso efetivo ternário (sem grafo), no mesmo device de `w`.
   let (rows, cols) = (w.shape[0], w.shape[1])
+  if w.device == devCpu and w.isContiguous and rows > 0:
+    result = empty[T](@[rows, cols])
+    var scales = newSeqUninit[T](rows)
+    when T is float32:
+      tnTernaryF32(w.dataPtr, result.dataPtr,
+                   cast[ptr UncheckedArray[T]](addr scales[0]),
+                   nil, rows.cint, cols.cint, 1)
+    else:
+      tnTernaryF64(w.dataPtr, result.dataPtr,
+                   cast[ptr UncheckedArray[T]](addr scales[0]),
+                   nil, rows.cint, cols.cint, 1)
+    return result
   let scales = ternaryScales(w)
   let data = w.data
   var q = newSeq[T](data.len)
@@ -838,8 +1042,52 @@ proc ternaryQuantize*[T](w: Tensor[T]): Tensor[T] =
   let qt = tensor(q, @[rows, cols])
   if w.device == devCuda: qt.cuda() else: qt
 
+proc bitLinearNode[T](wMaster, bias, x: Tensor[T],
+                      transposeGrad: bool): Tensor[T] =
+  ## Forward ternário + STE como nó único (CPU): quantiza, matmul,
+  ## e o backward escreve dx/dW/dbias direto. A composição antiga
+  ## (wq + (w - detach w) + transposta contígua + grafo) custava
+  ## ~95 cpu_ms num step 64x1024x1024 contra ~10 do Linear float:
+  ## era grafo/cópia/backward strided, não o matmul. dW do STE é o
+  ## gradiente em relação ao peso ternário, direto pro mestre.
+  let outF = wMaster.shape[0]
+  let inF = wMaster.shape[1]
+  let rows = x.numel div inF
+  let wq = ternaryQuantize(wMaster)
+  let x2 = reshape(x, @[rows, inF])
+  let y2 = matmul(x2, contiguous(wq.t)) + bias
+  var outShape = x.shape
+  outShape[^1] = outF
+  let weight = wMaster
+  node(outShape, y2.data, [x, weight, bias],
+    proc (grad: seq[T]) =
+      let g = tensor(grad, @[rows, outF])
+      if x.requiresGrad:
+        let dx = matmul(g, wq)
+        let gp = x.gradPtr
+        let dp = dx.dataPtr
+        for i in 0 ..< dx.numel: gp[i] += dp[i]
+      if weight.requiresGrad:
+        let dw = matmul(contiguous(g.t), x2)   # [out, in]
+        let gp = weight.gradPtr
+        let dp = dw.dataPtr
+        if transposeGrad:
+          for o in 0 ..< outF:
+            for i in 0 ..< inF:
+              gp[i * outF + o] += dp[o * inF + i]
+        else:
+          for i in 0 ..< dw.numel: gp[i] += dp[i]
+      if bias.requiresGrad:
+        let db = sum(g, dim = 0)
+        let gp = bias.gradPtr
+        let dp = db.dataPtr
+        for i in 0 ..< outF: gp[i] += dp[i])
+
 proc forward*[T](l: BitLinear[T], x: Tensor[T]): Tensor[T] =
   ## x: [..., inFeatures] -> [..., outFeatures], STE no peso.
+  if x.device == devCpu and x.isContiguous and
+     l.weight.device == devCpu and l.weight.isContiguous:
+    return bitLinearNode(l.weight, l.bias, x, false)
   let wq = ternaryQuantize(l.weight)
   let wSte = wq + (l.weight - detach(l.weight))
   let lin = Linear[T](weight: contiguous(wSte.t), bias: l.bias)
@@ -850,6 +1098,41 @@ proc forwardBit*[T](l: Linear[T], x: Tensor[T]): Tensor[T] =
   ## ternarizado por coluna de saída (escala = média |w| da coluna),
   ## STE no backward. É o caminho do transformer BitNet: mesmos
   ## parâmetros, forward com peso ternário.
+  if x.device == devCpu and x.isContiguous and
+     l.weight.device == devCpu and l.weight.isContiguous:
+    # mestre transposto sem grafo; gradiente volta transposto
+    # direto pro peso original via nó com pai = l.weight
+    let wT = contiguous(detach(l.weight).t)
+    let outF = wT.shape[0]
+    let inF = wT.shape[1]
+    let rows = x.numel div inF
+    let wq = ternaryQuantize(wT)
+    let x2 = reshape(x, @[rows, inF])
+    let y2 = matmul(x2, contiguous(wq.t)) + l.bias
+    var outShape = x.shape
+    outShape[^1] = outF
+    let weight = l.weight
+    let bias = l.bias
+    return node(outShape, y2.data, [x, weight, bias],
+      proc (grad: seq[T]) =
+        let g = tensor(grad, @[rows, outF])
+        if x.requiresGrad:
+          let dx = matmul(g, wq)
+          let gp = x.gradPtr
+          let dp = dx.dataPtr
+          for i in 0 ..< dx.numel: gp[i] += dp[i]
+        if weight.requiresGrad:
+          let dw = matmul(contiguous(g.t), x2)
+          let gp = weight.gradPtr
+          let dp = dw.dataPtr
+          for o in 0 ..< outF:
+            for i in 0 ..< inF:
+              gp[i * outF + o] += dp[o * inF + i]
+        if bias.requiresGrad:
+          let db = sum(g, dim = 0)
+          let gp = bias.gradPtr
+          let dp = db.dataPtr
+          for i in 0 ..< outF: gp[i] += dp[i])
   let wT = contiguous(l.weight.t)          # [out, in]
   let wq = ternaryQuantize(wT)
   let wSte = contiguous((wq + (wT - detach(wT))).t)
@@ -861,9 +1144,25 @@ proc parameters*[T](l: BitLinear[T]): seq[Tensor[T]] =
 proc packWeights*[T](l: BitLinear[T]): PackedBitLinear[T] =
   ## Empacota os pesos ternários em 2 bits/peso + escalas + bias.
   let (rows, cols) = (l.weight.shape[0], l.weight.shape[1])
-  let scales = ternaryScales(l.weight)
-  let data = l.weight.data
+  var scales = newSeqUninit[T](rows)
   var packed = newSeq[byte]((rows * cols + 3) div 4)
+  if l.weight.device == devCpu and l.weight.isContiguous and
+     rows > 0:
+    when T is float32:
+      tnTernaryF32(l.weight.dataPtr, nil,
+                   cast[ptr UncheckedArray[T]](addr scales[0]),
+                   cast[ptr byte](addr packed[0]),
+                   rows.cint, cols.cint, 2)
+    else:
+      tnTernaryF64(l.weight.dataPtr, nil,
+                   cast[ptr UncheckedArray[T]](addr scales[0]),
+                   cast[ptr byte](addr packed[0]),
+                   rows.cint, cols.cint, 2)
+    return PackedBitLinear[T](packed: packed, scales: scales,
+                              bias: l.bias.data,
+                              inFeatures: cols, outFeatures: rows)
+  scales = ternaryScales(l.weight)
+  let data = l.weight.data
   for r in 0 ..< rows:
     let sc = float64(scales[r])
     for c in 0 ..< cols:
