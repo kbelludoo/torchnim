@@ -939,7 +939,7 @@ static void NAME(int op, int mode, const T* __restrict__ a, \
     default: TN_BB_OP(T, TN_DA_DIV, TN_DB_DIV); break; \
   } \
 }
-#define TN_UNARY_SCALAR(T, NAME, EXP, LOG, TANH, SQRT, FABS) \
+#define TN_UNARY_SCALAR(T, NAME, EXP, LOG, TANH, SQRT, FABS, POW) \
 static void NAME##_scalar(int op, const T* __restrict__ a, \
                           T* __restrict__ o, int n, T s) { \
   switch (op) { \
@@ -957,6 +957,12 @@ static void NAME##_scalar(int op, const T* __restrict__ a, \
     case 7: for (int i = 0; i < n; i++) o[i] = FABS(a[i]); break; \
     case 8: for (int i = 0; i < n; i++) o[i] = -a[i]; break; \
     case 9: for (int i = 0; i < n; i++) o[i] = a[i] + s; break; \
+    case 11: for (int i = 0; i < n; i++) o[i] = POW(a[i], s); \
+             break; \
+    case 13: for (int i = 0; i < n; i++) { T x = a[i]; \
+               o[i] = x < s ? s : x; } break; \
+    case 14: for (int i = 0; i < n; i++) { T x = a[i]; \
+               o[i] = x > s ? s : x; } break; \
     case 12: for (int i = 0; i < n; i++) { T x = a[i]; \
                o[i] = x / ((T)1 + EXP(-x)); } break; \
     default: for (int i = 0; i < n; i++) o[i] = a[i] * s; break; \
@@ -992,6 +998,12 @@ static void NAME##_bwd_scalar(int op, const T* __restrict__ a, \
             } break; \
     case 8: for (int i = 0; i < n; i++) ga[i] += g[i] * (T)-1; break; \
     case 9: for (int i = 0; i < n; i++) ga[i] += g[i] * (T)1; break; \
+    case 11: for (int i = 0; i < n; i++) \
+              ga[i] += g[i] * (s * POW(a[i], s - (T)1)); break; \
+    case 13: for (int i = 0; i < n; i++) \
+              ga[i] += g[i] * (a[i] > s ? (T)1 : (T)0); break; \
+    case 14: for (int i = 0; i < n; i++) \
+              ga[i] += g[i] * (a[i] < s ? (T)1 : (T)0); break; \
     case 12: for (int i = 0; i < n; i++) { T x = a[i]; \
                T v = (T)1 / ((T)1 + EXP(-x)); \
                ga[i] += g[i] * (v * ((T)1 + x * ((T)1 - v))); \
@@ -1003,8 +1015,8 @@ TN_BIN(float, tn_bin_f32)
 TN_BIN(double, tn_bin_f64)
 TN_BIN_BWD(float, tn_bin_bwd_f32)
 TN_BIN_BWD(double, tn_bin_bwd_f64)
-TN_UNARY_SCALAR(float, tn_unary_f32, expf, logf, tanhf, sqrtf, fabsf)
-TN_UNARY_SCALAR(double, tn_unary_f64, exp, log, tanh, sqrt, fabs)
+TN_UNARY_SCALAR(float, tn_unary_f32, expf, logf, tanhf, sqrtf, fabsf, powf)
+TN_UNARY_SCALAR(double, tn_unary_f64, exp, log, tanh, sqrt, fabs, pow)
 
 #ifdef TN_VEC_MATH
 /* Transcendentais vetorizados f32 (8 vias) e f64 (4 vias). */
@@ -2240,16 +2252,20 @@ proc neg*[T](a: Tensor[T]): Tensor[T] = unaryOp(a, 8)
 proc `-`*[T](a: Tensor[T]): Tensor[T] = neg(a)
 
 proc pow*[T](a: Tensor[T], exponent: float64): Tensor[T] =
-  if a.device == devCuda:
-    return unaryOp(a, 11, exponent)  # kernel powf (LayerNorm usa -0.5)
-  unary(a, proc (x: T): T = T(math.pow(float64(x), exponent)),
-           proc (x: T): T =
-             T(exponent * math.pow(float64(x), exponent - 1.0)))
+  ## Kernel unário 11 (powf/pow com threads), CPU e CUDA.
+  ## Expoentes comuns viram ops baratas (powf é caro).
+  if exponent == 2.0: return a * a
+  if exponent == 3.0: return a * a * a
+  if exponent == 1.0: return a
+  if exponent == 0.5: return sqrt(a)
+  unaryOp(a, 11, exponent)
 
 proc clamp*[T](a: Tensor[T], lo, hi: float64): Tensor[T] =
-  unary(a, proc (x: T): T = min(max(x, T(lo)), T(hi)),
-           proc (x: T): T =
-             (if x > T(lo) and x < T(hi): T(1) else: T(0)))
+  if a.device == devCuda:
+    return unary(a, proc (x: T): T = min(max(x, T(lo)), T(hi)),
+                 proc (x: T): T =
+                   (if x > T(lo) and x < T(hi): T(1) else: T(0)))
+  unaryOp(unaryOp(a, 13, lo), 14, hi)
 
 # Fusão elementwise gerada em tempo de compilação (caminho próprio
 # do Nim): o template recebe a expressão e gera UM laço especializado

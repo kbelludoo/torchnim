@@ -237,6 +237,10 @@ Depois, no seu código: `import torchnim`.
   **gatherFlat CPU (2026-12-30):** forward com threads e
   backward scatter em kernel C: 1M índices fwd+bwd 27 → **18
   cpu_ms**, checksum idêntico.
+  **pow/clamp CPU (2026-12-30):** eram laço Nim escalar com
+  closure; kernel unário com threads (powf) + expoentes comuns
+  virando op barata (x² = x*x): pow2 4096×1024 fwd+bwd
+  266 → **11,9 cpu_ms**, clamp 111 → **34**, checksum idêntico.
   **Treino ternário (2026-12-30):** quantizar o peso era laço
   escalar float64 + cópia do tensor (~24,9 cpu_ms num 1024²) e o
   STE era grafo de ops compostas: step BitLinear 64×1024×1024
