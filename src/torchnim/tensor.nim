@@ -402,6 +402,15 @@ proc setFlat*[T](t: Tensor[T], flat: int, v: T) =
   else:
     t.storage.data[t.storageIndex(unravel(flat, t.shape))] = v
 
+proc tnCopyStridedF32(src, dst: ptr UncheckedArray[float32],
+                      shape, strides: ptr cint, ndim: cint,
+                      numel: int64)
+  {.importc: "tn_copy_strided_f32", nodecl.}
+proc tnCopyStridedF64(src, dst: ptr UncheckedArray[float64],
+                      shape, strides: ptr cint, ndim: cint,
+                      numel: int64)
+  {.importc: "tn_copy_strided_f64", nodecl.}
+
 proc data*[T](t: Tensor[T]): seq[T] =
   ## Cópia dos elementos na ordem lógica (baixa da GPU se preciso).
   result = newSeqUninit[T](t.numel)  # cópia abaixo escreve tudo
@@ -416,9 +425,26 @@ proc data*[T](t: Tensor[T]): seq[T] =
     copyMem(addr result[0], addr srcData[t.offset],
             t.numel * sizeof(T))
     return result
-  # cópia com strides: recursão por dim, memcpy na última se stride 1
+  # cópia com strides: kernel C (transposta em blocos, threads)
   let dst = cast[ptr UncheckedArray[T]](addr result[0])
   let src = cast[ptr UncheckedArray[T]](addr srcData[0])
+  if t.device == devCpu and t.ndim >= 1 and t.ndim <= 4:
+    var shapeC: array[4, cint]
+    var stridesC: array[4, cint]
+    for d in 0 ..< t.ndim:
+      shapeC[d] = t.shape[d].cint
+      stridesC[d] = t.strides[d].cint
+    let srcOff = cast[ptr UncheckedArray[T]](
+      addr srcData[t.offset])
+    when T is float32:
+      tnCopyStridedF32(srcOff, dst, addr shapeC[0],
+                       addr stridesC[0], t.ndim.cint,
+                       t.numel.int64)
+    else:
+      tnCopyStridedF64(srcOff, dst, addr shapeC[0],
+                       addr stridesC[0], t.ndim.cint,
+                       t.numel.int64)
+    return result
   proc copyDim(dim, srcOff, dstOff: int) =
     if dim == t.ndim - 1:
       if t.strides[dim] == 1:
@@ -1692,6 +1718,177 @@ TN_PAR_ROWS(float, tn_red_f32_max_last_val_par,
             tn_red_f32_max_last_val)
 TN_PAR_ROWS(double, tn_red_f64_max_last_val_par,
             tn_red_f64_max_last_val)
+
+#if defined(__AVX2__) && !defined(_MSC_VER)
+#include <immintrin.h>
+/* Transposta f32 8x8 com shuffles (dst = src^T, matrizes
+   rows x cols / cols x rows contiguas). */
+static void tn_transpose_f32_avx2(const float* src, float* dst,
+                                  int rows, int cols,
+                                  int r0, int r1) {
+  for (int i = r0; i < r1; i += 8) {
+    int imax = i + 8 < r1 ? i + 8 : r1;
+    for (int j = 0; j < cols; j += 8) {
+      int jmax = j + 8 < cols ? j + 8 : cols;
+      if (imax - i == 8 && jmax - j == 8) {
+        __m256 r[8];
+        for (int k = 0; k < 8; k++)
+          r[k] = _mm256_loadu_ps(src + (long)(i + k) * cols + j);
+        __m256 t0 = _mm256_unpacklo_ps(r[0], r[1]);
+        __m256 t1 = _mm256_unpackhi_ps(r[0], r[1]);
+        __m256 t2 = _mm256_unpacklo_ps(r[2], r[3]);
+        __m256 t3 = _mm256_unpackhi_ps(r[2], r[3]);
+        __m256 t4 = _mm256_unpacklo_ps(r[4], r[5]);
+        __m256 t5 = _mm256_unpackhi_ps(r[4], r[5]);
+        __m256 t6 = _mm256_unpacklo_ps(r[6], r[7]);
+        __m256 t7 = _mm256_unpackhi_ps(r[6], r[7]);
+        __m256 u0 = _mm256_shuffle_ps(t0, t2, 0x44);
+        __m256 u1 = _mm256_shuffle_ps(t0, t2, 0xEE);
+        __m256 u2 = _mm256_shuffle_ps(t1, t3, 0x44);
+        __m256 u3 = _mm256_shuffle_ps(t1, t3, 0xEE);
+        __m256 u4 = _mm256_shuffle_ps(t4, t6, 0x44);
+        __m256 u5 = _mm256_shuffle_ps(t4, t6, 0xEE);
+        __m256 u6 = _mm256_shuffle_ps(t5, t7, 0x44);
+        __m256 u7 = _mm256_shuffle_ps(t5, t7, 0xEE);
+        _mm256_storeu_ps(dst + (long)j * rows + i,
+          _mm256_permute2f128_ps(u0, u4, 0x20));
+        _mm256_storeu_ps(dst + (long)(j + 1) * rows + i,
+          _mm256_permute2f128_ps(u1, u5, 0x20));
+        _mm256_storeu_ps(dst + (long)(j + 2) * rows + i,
+          _mm256_permute2f128_ps(u2, u6, 0x20));
+        _mm256_storeu_ps(dst + (long)(j + 3) * rows + i,
+          _mm256_permute2f128_ps(u3, u7, 0x20));
+        _mm256_storeu_ps(dst + (long)(j + 4) * rows + i,
+          _mm256_permute2f128_ps(u0, u4, 0x31));
+        _mm256_storeu_ps(dst + (long)(j + 5) * rows + i,
+          _mm256_permute2f128_ps(u1, u5, 0x31));
+        _mm256_storeu_ps(dst + (long)(j + 6) * rows + i,
+          _mm256_permute2f128_ps(u2, u6, 0x31));
+        _mm256_storeu_ps(dst + (long)(j + 7) * rows + i,
+          _mm256_permute2f128_ps(u3, u7, 0x31));
+      } else {
+        for (int ii = i; ii < imax; ii++)
+          for (int jj = j; jj < jmax; jj++)
+            dst[(long)jj * rows + ii] =
+              src[(long)ii * cols + jj];
+      }
+    }
+  }
+}
+#endif
+#if defined(__AVX2__) && !defined(_MSC_VER)
+#define TN_TRANSPOSE_HOOK(T) \
+  if (sizeof(T) == 4) { \
+    tn_transpose_f32_avx2((const float*)src, (float*)dst, \
+                          rows, cols, r0, r1); \
+    return; \
+  }
+#else
+#define TN_TRANSPOSE_HOOK(T)
+#endif
+#if defined(__AVX2__) && !defined(_MSC_VER)
+#define TN_COPY3_HOOK(T) \
+  if (ndim == 3 && strides[1] == 1 && \
+      strides[2] == shape[1] && sizeof(T) == 4) { \
+    long inner3 = (long)shape[1] * shape[2]; \
+    for (int r = r0; r < r1; r++) \
+      tn_transpose_f32_avx2( \
+        (const float*)(src + (long)r * strides[0]), \
+        (float*)(dst + (long)r * inner3), \
+        shape[2], shape[1], 0, shape[2]); \
+    return; \
+  }
+#else
+#define TN_COPY3_HOOK(T)
+#endif
+/* Copia strided (contiguous/data): transposta 2D em blocos 32x32
+   (o caminho Nim recursivo custava ~4,8 cpu_ms numa transposta
+   1024x1024) e generico ate 4 dims com memcpy na ultima dim
+   contigua. Threads por faixa de linhas acima de 2M elementos. */
+#define TN_COPY(T, NAME) \
+typedef struct { \
+  const T* src; T* dst; int shape[4]; int strides[4]; \
+  int ndim, chunk; \
+} NAME##_ctx; \
+static void NAME##_rows(const T* src, T* dst, const int* shape, \
+                        const int* strides, int ndim, \
+                        int r0, int r1) { \
+  if (ndim == 2 && strides[0] == 1 && strides[1] == shape[0]) { \
+    /* transposta pura: dst[j*shape0+i] = src[i*shape1+j] */ \
+    int rows = shape[0], cols = shape[1]; \
+    TN_TRANSPOSE_HOOK(T) \
+    for (int i0 = r0; i0 < r1; i0 += 32) { \
+      int imax = i0 + 32 < r1 ? i0 + 32 : r1; \
+      for (int j0 = 0; j0 < cols; j0 += 32) { \
+        int jmax = j0 + 32 < cols ? j0 + 32 : cols; \
+        for (int i = i0; i < imax; i++) \
+          for (int j = j0; j < jmax; j++) \
+            dst[(long)j * rows + i] = src[(long)i * cols + j]; \
+      } \
+    } \
+    return; \
+  } \
+  TN_COPY3_HOOK(T) \
+  /* generico: achata dims externas, ultima dim com stride */ \
+  long inner = 1; \
+  for (int d = 1; d < ndim; d++) inner *= shape[d]; \
+  int last = shape[ndim - 1]; \
+  int lastStride = strides[ndim - 1]; \
+  for (int r = r0; r < r1; r++) { \
+    long srcOff = (long)r * strides[0]; \
+    T* drow = dst + (long)r * inner; \
+    if (ndim == 2) { \
+      if (lastStride == 1) \
+        memcpy(drow, src + srcOff, sizeof(T) * last); \
+      else \
+        for (int j = 0; j < last; j++) \
+          drow[j] = src[srcOff + (long)j * lastStride]; \
+    } else { \
+      /* 3/4 dims: indices da faixa interna */ \
+      for (long idx = 0; idx < inner; idx++) { \
+        long tmp = idx; \
+        long off = srcOff; \
+        for (int d = ndim - 1; d >= 1; d--) { \
+          int coord = (int)(tmp % shape[d]); \
+          tmp /= shape[d]; \
+          off += (long)coord * strides[d]; \
+        } \
+        drow[idx] = src[off]; \
+      } \
+    } \
+  } \
+} \
+static void NAME##_task(void* vctx, int task) { \
+  NAME##_ctx* c = (NAME##_ctx*)vctx; \
+  int begin = task * c->chunk; \
+  int end = begin + c->chunk < c->shape[0] ? begin + c->chunk \
+                                           : c->shape[0]; \
+  if (begin < end) \
+    NAME##_rows(c->src, c->dst, c->shape, c->strides, c->ndim, \
+                begin, end); \
+} \
+static void NAME(const T* src, T* dst, const int* shape, \
+                 const int* strides, int ndim, long long numel) { \
+  if (ndim < 1) { dst[0] = src[0]; return; } \
+  if (numel < 262144 || tn_gemm_threads() <= 1 || \
+      !tn_ew_threads_ok()) { \
+    NAME##_rows(src, dst, shape, strides, ndim, 0, shape[0]); \
+    return; \
+  } \
+  NAME##_ctx c; \
+  c.src = src; c.dst = dst; c.ndim = ndim; \
+  for (int d = 0; d < 4; d++) { \
+    c.shape[d] = d < ndim ? shape[d] : 1; \
+    c.strides[d] = d < ndim ? strides[d] : 0; \
+  } \
+  int want = tn_gemm_threads() * 2; \
+  c.chunk = (shape[0] + want - 1) / want; \
+  if (c.chunk < 1) c.chunk = 1; \
+  tn_parfor(NAME##_task, &c, (shape[0] + c.chunk - 1) / c.chunk, \
+            numel); \
+}
+TN_COPY(float, tn_copy_strided_f32)
+TN_COPY(double, tn_copy_strided_f64)
 """.}
 
 proc tnBinF32(op, mode: cint, a, b, o: ptr UncheckedArray[float32],
