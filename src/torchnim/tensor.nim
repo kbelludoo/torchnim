@@ -597,8 +597,86 @@ proc sgdStep*[T](params: openArray[Tensor[T]], lr: float64) =
 # explícito posição-da-view -> posição-lógica-do-pai, o que cobre
 # transpose/permute/slice/reshape/expand com a mesma mecânica.
 
+{.emit: """
+
+/* Backward de view CPU como scatter afim: parentIdx =
+   base + soma coord[i]*mapStride[i]. Antes cada view com
+   gradiente construia um indexMap em Nim (unravel/ravel com
+   alocacao por elemento): transpose 1024x1024 fwd+bwd custava
+   ~239 cpu_ms, expand ~686. Threads so quando o mapa e
+   injetivo (permute/slice/select/reshape); expand e sequencial
+   (muitos-para-um acumula sem corrida). */
+#include <stdlib.h>
+typedef void (*tn_task_fn)(void* ctx, int task);
+void tn_parfor(tn_task_fn fn, void* ctx, int ntasks, long long work);
+int tn_gemm_threads(void);
+#define TN_VIEW_SCATTER(T, NAME) \
+typedef struct { \
+  const T* g; T* gx; int shape[4]; long map_stride[4]; \
+  long base; int ndim; long n; long chunk; \
+} NAME##_ctx; \
+static void NAME##_range(const T* g, T* gx, const int* shape, \
+                         const long* map_stride, long base, \
+                         int ndim, long begin, long end) { \
+  for (long flat = begin; flat < end; flat++) { \
+    long tmp = flat; \
+    long idx = base; \
+    for (int d = ndim - 1; d >= 0; d--) { \
+      int coord = (int)(tmp % shape[d]); \
+      tmp /= shape[d]; \
+      idx += (long)coord * map_stride[d]; \
+    } \
+    gx[idx] += g[flat]; \
+  } \
+} \
+static void NAME##_task(void* vctx, int task) { \
+  NAME##_ctx* c = (NAME##_ctx*)vctx; \
+  long begin = (long)task * c->chunk; \
+  long end = begin + c->chunk < c->n ? begin + c->chunk : c->n; \
+  if (begin < end) \
+    NAME##_range(c->g, c->gx, c->shape, c->map_stride, c->base, \
+                 c->ndim, begin, end); \
+} \
+static void NAME(const T* g, T* gx, const int* shape, \
+                 const long* map_stride, long base, int ndim, \
+                 long n, int injective) { \
+  const char* e = getenv("TORCHNIM_EW_THREADS"); \
+  if (!injective || n < 262144 || tn_gemm_threads() <= 1 || \
+      (e && e[0] == '0')) { \
+    NAME##_range(g, gx, shape, map_stride, base, ndim, 0, n); \
+    return; \
+  } \
+  NAME##_ctx c; \
+  c.g = g; c.gx = gx; c.base = base; c.ndim = ndim; c.n = n; \
+  for (int d = 0; d < 4; d++) { \
+    c.shape[d] = d < ndim ? shape[d] : 1; \
+    c.map_stride[d] = d < ndim ? map_stride[d] : 0; \
+  } \
+  int want = tn_gemm_threads() * 2; \
+  c.chunk = (n + want - 1) / want; \
+  if (c.chunk < 1) c.chunk = 1; \
+  tn_parfor(NAME##_task, &c, (int)((n + c.chunk - 1) / c.chunk), n); \
+}
+TN_VIEW_SCATTER(float, tn_view_scatter_f32)
+TN_VIEW_SCATTER(double, tn_view_scatter_f64)
+""".}
+
+proc tnViewScatterF32(g, gx: ptr UncheckedArray[float32],
+                      shape: ptr UncheckedArray[cint],
+                      mapStride: ptr UncheckedArray[clong],
+                      base: clong, ndim: cint, n: clong,
+                      injective: cint)
+  {.importc: "tn_view_scatter_f32", nodecl.}
+proc tnViewScatterF64(g, gx: ptr UncheckedArray[float64],
+                      shape: ptr UncheckedArray[cint],
+                      mapStride: ptr UncheckedArray[clong],
+                      base: clong, ndim: cint, n: clong,
+                      injective: cint)
+  {.importc: "tn_view_scatter_f64", nodecl.}
+
 proc view[T](parent: Tensor[T], shape, strides: seq[int], offset: int,
-             indexMap: seq[int]): Tensor[T] =
+             mapStrides: seq[int], mapBase: int,
+             injective: bool): Tensor[T] =
   result = newTensor(shape, parent.storage, strides, offset,
                      parent.requiresGrad, parent.device)
   attachGraph(result, [parent]):
@@ -618,9 +696,31 @@ proc view[T](parent: Tensor[T], shape, strides: seq[int], offset: int,
           ensureGradDev(outT), ensureGradDev(parent), outT.numel,
           shape, strides, offset, parent.shape, parent.strides,
           parent.offset)
+    elif shape.len <= 4:
+      var shapeC = newSeq[cint](4)
+      var mapC = newSeq[clong](4)
+      for d in 0 ..< shape.len:
+        shapeC[d] = shape[d].cint
+        mapC[d] = mapStrides[d].clong
+      when T is float32:
+        tnViewScatterF32(gradAddr(outT), gradAddr(parent),
+          cast[ptr UncheckedArray[cint]](addr shapeC[0]),
+          cast[ptr UncheckedArray[clong]](addr mapC[0]),
+          mapBase.clong, shape.len.cint, outT.numel.clong,
+          injective.cint)
+      else:
+        tnViewScatterF64(gradAddr(outT), gradAddr(parent),
+          cast[ptr UncheckedArray[cint]](addr shapeC[0]),
+          cast[ptr UncheckedArray[clong]](addr mapC[0]),
+          mapBase.clong, shape.len.cint, outT.numel.clong,
+          injective.cint)
     else:
-      for i in 0 ..< outT.grad.len:
-        parent.grad[indexMap[i]] += outT.grad[i]
+      for flat in 0 ..< outT.numel:
+        let coords = unravel(flat, shape)
+        var idx = mapBase
+        for d in 0 ..< shape.len:
+          idx += coords[d] * mapStrides[d]
+        parent.grad[idx] += outT.grad[flat]
 
 proc identityMap(n: int): seq[int] =
   result = newSeq[int](n)
@@ -637,16 +737,11 @@ proc permute*[T](t: Tensor[T], dims: openArray[int]): Tensor[T] =
     seen.incl nd
     shape[i] = t.shape[nd]
     strides[i] = t.strides[nd]
-  var indexMap: seq[int]
-  if t.device == devCpu and t.requiresGrad:
-    indexMap = newSeq[int](numel(shape))
-    for flat in 0 ..< indexMap.len:
-      let outIdx = unravel(flat, shape)
-      var inIdx = newSeq[int](t.ndim)
-      for i, d in dims:
-        inIdx[normalizeDim(d, t.ndim)] = outIdx[i]
-      indexMap[flat] = ravel(inIdx, t.shape)
-  view(t, shape, strides, t.offset, indexMap)
+  let logical = contiguousStrides(t.shape)
+  var mapStrides = newSeq[int](t.ndim)
+  for i, d in dims:
+    mapStrides[i] = logical[normalizeDim(d, t.ndim)]
+  view(t, shape, strides, t.offset, mapStrides, 0, true)
 
 proc transpose*[T](t: Tensor[T], dim0, dim1: int): Tensor[T] =
   var dims = identityMap(t.ndim)
@@ -704,8 +799,7 @@ proc reshape*[T](t: Tensor[T], shape: openArray[int]): Tensor[T] =
     &"reshape de {t.shape} para {newShape} muda o numel"
   let base = if t.isContiguous: t else: contiguous(t)
   view(base, newShape, contiguousStrides(newShape), base.offset,
-       if base.device == devCpu and base.requiresGrad:
-         identityMap(t.numel) else: @[])
+       contiguousStrides(newShape), 0, true)
 
 proc squeeze*[T](t: Tensor[T], dim = -999): Tensor[T] =
   var newShape: seq[int]
@@ -734,14 +828,11 @@ proc slice*[T](t: Tensor[T], dim, start, stop: int, step = 1): Tensor[T] =
   shape[nd] = (stop - start + step - 1) div step
   var strides = t.strides
   strides[nd] *= step
-  var indexMap: seq[int]
-  if t.device == devCpu and t.requiresGrad:
-    indexMap = newSeq[int](numel(shape))
-    for flat in 0 ..< indexMap.len:
-      var inIdx = unravel(flat, shape)
-      inIdx[nd] = start + inIdx[nd] * step
-      indexMap[flat] = ravel(inIdx, t.shape)
-  view(t, shape, strides, t.offset + start * t.strides[nd], indexMap)
+  var mapStrides = contiguousStrides(t.shape)
+  let mapBase = start * mapStrides[nd]
+  mapStrides[nd] *= step
+  view(t, shape, strides, t.offset + start * t.strides[nd],
+       mapStrides, mapBase, true)
 
 proc select*[T](t: Tensor[T], dim, index: int): Tensor[T] =
   ## Pega um índice numa dim e remove a dim, como `t.select(dim, i)`.
@@ -753,20 +844,13 @@ proc select*[T](t: Tensor[T], dim, index: int): Tensor[T] =
     if i != nd:
       shape.add t.shape[i]
       strides.add t.strides[i]
-  var indexMap: seq[int]
-  if t.device == devCpu and t.requiresGrad:
-    indexMap = newSeq[int](numel(shape))
-    for flat in 0 ..< indexMap.len:
-      let outIdx = unravel(flat, shape)
-      var inIdx = newSeq[int](t.ndim)
-      var j = 0
-      for i in 0 ..< t.ndim:
-        if i == nd:
-          inIdx[i] = index
-        else:
-          inIdx[i] = outIdx[j]; inc j
-      indexMap[flat] = ravel(inIdx, t.shape)
-  view(t, shape, strides, t.offset + index * t.strides[nd], indexMap)
+  let logical = contiguousStrides(t.shape)
+  var mapStrides: seq[int]
+  for i in 0 ..< t.ndim:
+    if i != nd:
+      mapStrides.add logical[i]
+  view(t, shape, strides, t.offset + index * t.strides[nd],
+       mapStrides, index * logical[nd], true)
 
 proc expand*[T](t: Tensor[T], shape: openArray[int]): Tensor[T] =
   ## Estica dims de tamanho 1 (ou ausentes) sem copiar, como `expand`.
@@ -780,12 +864,12 @@ proc expand*[T](t: Tensor[T], shape: openArray[int]): Tensor[T] =
       let d = t.shape[i - shift]
       doAssert d == shape[i] or d == 1
       strides[i] = if d == 1: 0 else: t.strides[i - shift]
-  var indexMap: seq[int]
-  if t.device == devCpu and t.requiresGrad:
-    indexMap = newSeq[int](numel(shape))
-    for flat in 0 ..< indexMap.len:
-      indexMap[flat] = broadcastFlat(flat, shape, t.shape)
-  view(t, @shape, strides, t.offset, indexMap)
+  let logical = contiguousStrides(t.shape)
+  var mapStrides = newSeq[int](shape.len)
+  for i in 0 ..< shape.len:
+    if i >= shift and t.shape[i - shift] != 1:
+      mapStrides[i] = logical[i - shift]
+  view(t, @shape, strides, t.offset, mapStrides, 0, false)
 
 # ------------------------------------------------------------- elementwise
 
@@ -2331,6 +2415,12 @@ template fused3*[T](a, b, c: Tensor[T], expr: untyped): Tensor[T] =
 
 proc binary[T](a, b: Tensor[T], f, da, db: proc (x, y: T): T,
                op = -1): Tensor[T] =
+  if a.device == devCpu and b.device == devCpu and
+     (not a.isContiguous or not b.isContiguous):
+    # view não-contígua caía no caminho genérico escalar
+    # (transpose 1024x1024 y*y: ~195 cpu_ms); materializa via
+    # contiguous (kernel AVX2) e o grafo acompanha.
+    return binary(contiguous(a), contiguous(b), f, da, db, op)
   let outShape = broadcastShape(a.shape, b.shape)
   var data = newSeqUninit[T](numel(outShape))
   let sameShape = a.shape == b.shape
@@ -2465,6 +2555,8 @@ proc `/`*[T](a: Tensor[T], s: float64): Tensor[T] = a * (1.0 / s)
 proc reduce[T](a: Tensor[T], dim: int, keepdim: bool,
                scale: float64): Tensor[T] =
   ## Soma (scale=1) ou média (scale=1/n) em `dim`; dim=-999 reduz tudo.
+  if a.device == devCpu and not a.isContiguous:
+    return reduce(contiguous(a), dim, keepdim, scale)
   if a.device == devCuda:
     let src = contiguous(a)
     if dim == -999:

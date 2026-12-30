@@ -241,6 +241,14 @@ Depois, no seu código: `import torchnim`.
   closure; kernel unário com threads (powf) + expoentes comuns
   virando op barata (x² = x*x): pow2 4096×1024 fwd+bwd
   266 → **11,9 cpu_ms**, clamp 111 → **34**, checksum idêntico.
+  **Views/op em view (2026-12-30):** backward de view era
+  indexMap construído em Nim por elemento e op binária/redução
+  em view não-contígua caía no caminho genérico escalar. Agora
+  scatter afim em kernel C (threads quando injetivo) e
+  binária/redução materializam via `contiguous` AVX2:
+  transpose 1024² `sum(y*y)` fwd+bwd 242 → **20 cpu_ms**,
+  permute 32×128×64 61 → **5**, expand+sum 669 → **137**,
+  checksum idêntico.
   **Treino ternário (2026-12-30):** quantizar o peso era laço
   escalar float64 + cópia do tensor (~24,9 cpu_ms num 1024²) e o
   STE era grafo de ops compostas: step BitLinear 64×1024×1024
