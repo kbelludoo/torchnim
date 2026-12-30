@@ -3758,6 +3758,36 @@ proc gatherFlat*[T](t: Tensor[T], indices: openArray[int],
       if idx >= 0:
         t.grad[idx] += outT.grad[i]
 
+{.emit: """
+/* Scatter-add de linhas (backward do embedding/indexSelect):
+   laco Nim elemento a elemento custava ~20 cpu_ms num
+   4096x768 fwd+bwd. Sequencial de proposito: indice repetido
+   acumula sem corrida. */
+#define TN_SCATTER_ROWS(T, NAME) \
+static void NAME(const T* __restrict__ g, \
+                 const long* __restrict__ idx, \
+                 T* __restrict__ gx, int nidx, int row) { \
+  for (int i = 0; i < nidx; i++) { \
+    T* dst = gx + idx[i] * row; \
+    const T* src = g + (long)i * row; \
+    for (int j = 0; j < row; j++) dst[j] += src[j]; \
+  } \
+}
+TN_SCATTER_ROWS(float, tn_scatter_rows_f32)
+TN_SCATTER_ROWS(double, tn_scatter_rows_f64)
+""".}
+
+proc tnScatterRowsF32(g: ptr UncheckedArray[float32],
+                      idx: ptr UncheckedArray[clong],
+                      gx: ptr UncheckedArray[float32],
+                      nidx, row: cint)
+  {.importc: "tn_scatter_rows_f32", nodecl.}
+proc tnScatterRowsF64(g: ptr UncheckedArray[float64],
+                      idx: ptr UncheckedArray[clong],
+                      gx: ptr UncheckedArray[float64],
+                      nidx, row: cint)
+  {.importc: "tn_scatter_rows_f64", nodecl.}
+
 proc indexSelect*[T](t: Tensor[T], dim: int,
                      indices: openArray[int]): Tensor[T] =
   ## Como `torch.index_select`: fatias de `dim` nos índices dados.
@@ -3789,18 +3819,27 @@ proc indexSelect*[T](t: Tensor[T], dim: int,
   if nd == 0 and t.isContiguous:
     # caminho rápido: copia linhas inteiras (é o batch do DataLoader)
     let rowSize = t.numel div t.shape[0]
-    var data = newSeq[T](indices.len * rowSize)
+    var data = newSeqUninit[T](indices.len * rowSize)
     for i, idx in indices:
       doAssert idx >= 0 and idx < t.shape[0]
       copyMem(addr data[i * rowSize],
               addr t.storage.data[t.offset + idx * rowSize],
               rowSize * sizeof(T))
     result = fromData(outShape, data, t.requiresGrad)
-    let idxCopy = if t.requiresGrad: @indices else: newSeq[int]()
+    var idxCopy = newSeq[clong](if t.requiresGrad: indices.len
+                                else: 0)
+    for i, idx in indices:
+      if t.requiresGrad: idxCopy[i] = idx.clong
     attachGraph(result, [t]):
-      for i, idx in idxCopy:
-        for j in 0 ..< rowSize:
-          t.grad[idx * rowSize + j] += outT.grad[i * rowSize + j]
+      if idxCopy.len > 0:
+        when T is float32:
+          tnScatterRowsF32(gradAddr(outT),
+            cast[ptr UncheckedArray[clong]](addr idxCopy[0]),
+            gradAddr(t), idxCopy.len.cint, rowSize.cint)
+        else:
+          tnScatterRowsF64(gradAddr(outT),
+            cast[ptr UncheckedArray[clong]](addr idxCopy[0]),
+            gradAddr(t), idxCopy.len.cint, rowSize.cint)
     return result
   var indexMap = newSeq[int](numel(outShape))
   for flat in 0 ..< indexMap.len:

@@ -220,6 +220,14 @@ Depois, no seu código: `import torchnim`.
   Máscara de dropout virou kernel C (xorshift64* por bloco fixo,
   determinística dado o seed sorteado do rng do chamador; fluxo
   muda contra o laço Nim antigo, estatística igual).
+  **Embedding backward (2026-12-30):** scatter-add de linhas em
+  kernel C: 4096×768 fwd+bwd 20,9 → **13,4 cpu_ms**, checksum
+  idêntico. **Caminho Nim que NÃO ganhou (2026-12-30):** matmul
+  com forma conhecida em compilação (`matmulStatic[M,K,N]` gerando
+  laço especializado) perdeu feio pro GEMM dinâmico — 64×784×128:
+  3,8–7,8 vs 0,24–0,30 cpu_ms; 32³: 0,025–0,029 vs 0,002. Laço
+  Nim puro não vetoriza/bloqueia como o microkernel; compile-time
+  ganha em fusão elementwise (template), não em matmul ingênuo.
   **Treino ternário (2026-12-30):** quantizar o peso era laço
   escalar float64 + cópia do tensor (~24,9 cpu_ms num 1024²) e o
   STE era grafo de ops compostas: step BitLinear 64×1024×1024
