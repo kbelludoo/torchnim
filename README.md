@@ -181,7 +181,11 @@ Depois, no seu código: `import torchnim`.
   1,27–1,29 (ganha); AdamW 15,0 vs 19,7–20,3 (ganha). Resumo
   honesto: ganha em fundido vs eager, RMSNorm, MLP e AdamW;
   perde em matmul (BLAS), add/silu/tanh puros e LayerNorm por
-  pouco.
+  pouco. **Lote 6 (fechamento, máquina mais lenta pros dois):**
+  razões se mantêm — matmul 512² 2,56–2,61 vs 1,80–1,86,
+  fundido `a*b+c` 30,8–31,1 vs eager 30,8–31,3 (empate),
+  RMSNorm 25,4–27,6 vs 67,3–68,7, MLP 1,12–1,34 vs 1,29–1,33,
+  AdamW 14,9–15,1 vs 25,1–27,8.
   **Cópia strided/transposta (2026-12-30):** `contiguous`/`data`
   de view CPU virou kernel C (transposta 2D e permute das duas
   últimas dims com shuffle AVX2 8×8, genérico até 4 dims, threads
