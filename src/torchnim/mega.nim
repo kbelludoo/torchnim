@@ -35,6 +35,19 @@
 ## determinística entre execuções (loss pode variar na última
 ## casa). Medição isolada em examples/mega_wmma_bench.cu.
 ##
+## Fases não-matmul (2026-12-30, T4): perfil por fase com
+## TN_MEGA_PROF=1 mostrou atenção backward ~56% e forward ~25%
+## do step (matmul ~11%); o resto soma ~9%. Otimizações ligadas
+## por default, bitmask TN_MEGA_OPT (0 = caminho original):
+## balanceamento causal da atenção (o stride antigo prendia cada
+## warp num t fixo, ~2x de desequilíbrio), dK/dV em shared por
+## tile de j, tile K/V em shared no forward, fast-math
+## (__expf/__tanhf) e elementwise float4/chunks maiores.
+## Medido na mesma sessão (bench sintético, config v1):
+## 38,8 -> 26,7 ms/step; gpt_mega 100 steps: 0,041 -> 0,027
+## s/step com validação igual (2,8235). Detalhe e ressalvas em
+## PROF-RESUMO.md; bench em examples/mega_prof_bench.cu.
+##
 ## Layout dos pesos no buffer plano (espelho de kernels.cu):
 ##   tokEmb [V*C] | posEmb [T*C] | Lx bloco | lnF [2*C]
 ##   bloco: ln1 w/b, cAttn W/b, cProj W/b, ln2 w/b, mlpFc W/b,

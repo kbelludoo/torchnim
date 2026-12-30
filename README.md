@@ -222,7 +222,16 @@ duas configs, loss step50 1,1435 → **1,1360** (f32: 1,1361),
 0,051 → **0,041 s/step** (grid cooperativo 80 mantido com
 `launch_bounds(256,2)`); `gpt_mega` 200 steps: validação 3,088 →
 2,758. Ressalva: split-K usa `atomicAdd` no gradiente, ordem de soma
-não determinística entre execuções.
+não determinística entre execuções. **Fases não-matmul**: perfil por
+fase (`TN_MEGA_PROF=1`) mostrou atenção backward ~56% e forward ~25%
+do step (matmul ~11%); otimizações ligadas por default, bitmask
+`TN_MEGA_OPT` (0 = caminho original): balanceamento causal da atenção,
+dK/dV e tile K/V em shared, fast-math e elementwise float4. Mesma
+sessão T4: bench 38,8 → **26,7 ms/step** (config v1), 412,7 → 303,9
+(config maior), `gpt_mega` 100 steps 0,041 → **0,027 s/step** com
+validação igual (2,8235); `test_mega_cuda` verde com OPT=31 e OPT=0.
+Detalhe e ressalvas em `PROF-RESUMO.md`, bench em
+`examples/mega_prof_bench.cu`.
 **BitLinear no transformer**: `initGPT(..., bitLinear = true)` roda os
 Linears dos blocos ternários 1,58-bit com STE; no teste de padrão,
 loss 0,0050 vs 0,0031 do float (150 steps).

@@ -970,6 +970,128 @@ __device__ __forceinline__ unsigned xorshift32(unsigned x) {
 // separadas por grid.sync(), sem uso simultâneo.
 __shared__ __align__(16) unsigned char megaShmem[16384];
 
+// ---- perfil por fase + flags de otimização (2026-12-30) ----
+// TN_MEGA_PROF=1: a thread 0 mede clock64() entre os grid.sync()
+// de cada fase e acumula em megaProfAcc (ciclos; o bench escala
+// p/ ms/step pelo tempo de parede). Fora do modo perfil, PHASE é
+// só o grid.sync() que já existia. TN_MEGA_OPT é bitmask das
+// otimizações abaixo (default: todas; 0 = caminho original):
+//   1 attn backward com dK/dV acumulados em shared por tile de j
+//     (sem atomicAdd global por linha; flush atômico 1x/elemento)
+//   2 attn forward com tile K/V em shared reusado pelos 8 warps
+//   4 fast-math (__expf/__tanhf) em atenção/CE/GELU
+//   8 elementwise float4, chunks maiores em biasGrad/LN-bwd e
+//     split/merge/scatter warp-por-linha (sem div/mod por elemento)
+//  16 balanceamento causal da atenção: o stride original
+//     (r = warp; r += nwarps, nwarps múltiplo de T) prendia cada
+//     warp num t fixo — warp de t=127 fazia 128 iterações/linha e
+//     o de t=0 fazia 1, fase limitada pelo pior warp (~2x). Com
+//     16, o índice é transposto (bh = idx % (B*H), t = idx/(B*H))
+//     e cada warp/block varre t variado. Medido 2026-12-30:
+//     atenção fwd+bwd = ~81% do step no perfil (matmul ~10%).
+__device__ unsigned long long megaProfAcc[32];
+enum MegaProf {
+  MP_ZERO = 0, MP_SAMPLE, MP_EMBED, MP_LN_FWD, MP_MATMUL_FWD,
+  MP_SPLIT, MP_ATTN_FWD, MP_MERGE, MP_RESID, MP_GELU_FWD, MP_CE,
+  MP_MATMUL_BWD, MP_LN_BWD, MP_BIAS_GRAD, MP_GELU_BWD,
+  MP_SCATTER_DY, MP_ZERO_DKDV, MP_ATTN_BWD, MP_PACK_DQKV,
+  MP_DX_ADD, MP_EMBED_BWD, MP_ADAM, MP_COUNT
+};
+enum MegaOpt {
+  MO_ATTN_BWD_SHARED = 1, MO_ATTN_FWD_TILE = 2,
+  MO_FASTMATH = 4, MO_ELEM = 8, MO_BALANCE = 16
+};
+#ifndef TN_MEGA_MINBLOCKS
+#define TN_MEGA_MINBLOCKS 2
+#endif
+
+__device__ __forceinline__ float megaExpf(float x, int fast) {
+  return fast ? __expf(x) : expf(x);
+}
+__device__ __forceinline__ float megaGelu(float x, int fast) {
+  float u = 0.7978845608028654f * (x + 0.044715f * x * x * x);
+  return 0.5f * x * (1.0f + (fast ? __tanhf(u) : tanhf(u)));
+}
+__device__ __forceinline__ float megaGeluDf(float x, int fast) {
+  float u = 0.7978845608028654f * (x + 0.044715f * x * x * x);
+  float th = fast ? __tanhf(u) : tanhf(u);
+  float du = 0.7978845608028654f * (1.0f + 3.0f * 0.044715f * x * x);
+  return 0.5f * (1.0f + th) + 0.5f * x * (1.0f - th * th) * du;
+}
+__device__ __forceinline__ int megaChunks(int rows, int opt) {
+  // chunks de redução (biasGrad/dgamma): 32 no original deixava só
+  // cols*32 threads ativas com loop serial de rows/32; 256 satura
+  // o grid residente. Precisa dividir rows (múltiplo de 32).
+  if (!(opt & MO_ELEM)) return 32;
+  int chunks = 256;
+  while (chunks > 32 && rows % chunks != 0) chunks >>= 1;
+  return chunks;
+}
+__device__ void megaAddResidual(float* dst, const float* a,
+                                const float* b, int n, int tid,
+                                int nthreads, int vec) {
+  if (vec && (n & 3) == 0 && ((uintptr_t)dst & 15) == 0 &&
+      ((uintptr_t)a & 15) == 0 && ((uintptr_t)b & 15) == 0) {
+    float4* d4 = (float4*)dst;
+    const float4* a4 = (const float4*)a;
+    const float4* b4 = (const float4*)b;
+    for (int i = tid; i < n / 4; i += nthreads) {
+      float4 x = a4[i], y = b4[i];
+      d4[i] = make_float4(x.x + y.x, x.y + y.y, x.z + y.z, x.w + y.w);
+    }
+  } else {
+    for (int i = tid; i < n; i += nthreads) dst[i] = a[i] + b[i];
+  }
+}
+__device__ void megaAddInplace(float* dst, const float* a, int n,
+                               int tid, int nthreads, int vec) {
+  if (vec && (n & 3) == 0 && ((uintptr_t)dst & 15) == 0 &&
+      ((uintptr_t)a & 15) == 0) {
+    float4* d4 = (float4*)dst;
+    const float4* a4 = (const float4*)a;
+    for (int i = tid; i < n / 4; i += nthreads) {
+      float4 x = d4[i], y = a4[i];
+      d4[i] = make_float4(x.x + y.x, x.y + y.y, x.z + y.z, x.w + y.w);
+    }
+  } else {
+    for (int i = tid; i < n; i += nthreads) dst[i] += a[i];
+  }
+}
+__device__ void megaGeluFwd(float* dst, const float* src, int n,
+                            int tid, int nthreads, int fast, int vec) {
+  if (vec && (n & 3) == 0 && ((uintptr_t)dst & 15) == 0 &&
+      ((uintptr_t)src & 15) == 0) {
+    float4* d4 = (float4*)dst;
+    const float4* s4 = (const float4*)src;
+    for (int i = tid; i < n / 4; i += nthreads) {
+      float4 x = s4[i];
+      d4[i] = make_float4(megaGelu(x.x, fast), megaGelu(x.y, fast),
+                          megaGelu(x.z, fast), megaGelu(x.w, fast));
+    }
+  } else {
+    for (int i = tid; i < n; i += nthreads)
+      dst[i] = megaGelu(src[i], fast);
+  }
+}
+__device__ void megaGeluBwd(float* dst, const float* pre, int n,
+                            int tid, int nthreads, int fast, int vec) {
+  if (vec && (n & 3) == 0 && ((uintptr_t)dst & 15) == 0 &&
+      ((uintptr_t)pre & 15) == 0) {
+    float4* d4 = (float4*)dst;
+    const float4* p4 = (const float4*)pre;
+    for (int i = tid; i < n / 4; i += nthreads) {
+      float4 x = d4[i], y = p4[i];
+      d4[i] = make_float4(x.x * megaGeluDf(y.x, fast),
+                          x.y * megaGeluDf(y.y, fast),
+                          x.z * megaGeluDf(y.z, fast),
+                          x.w * megaGeluDf(y.w, fast));
+    }
+  } else {
+    for (int i = tid; i < n; i += nthreads)
+      dst[i] *= megaGeluDf(pre[i], fast);
+  }
+}
+
 // Matmul WMMA (tensor cores FP16, acumulador f32) p/ o megakernel:
 // staging f32->half em shared (ativações/pesos mudam a cada step,
 // sem cache half), fragmentos 16x16x16, epílogo direto quando não
@@ -1393,7 +1515,8 @@ __device__ void lnForward(const float* x, float* out, float* xhat,
 __device__ void lnBackward(const float* dy, const float* xhat,
                            const float* rstd, const float* gamma,
                            float* dx, float* dgamma, float* dbeta,
-                           int BT, int C, int tid, int nthreads) {
+                           int BT, int C, int tid, int nthreads,
+                           int chunks = 32) {
   const int lane = tid & 31;
   const int warp = tid >> 5;
   const int nwarps = nthreads >> 5;
@@ -1413,11 +1536,12 @@ __device__ void lnBackward(const float* dy, const float* xhat,
     for (int j = lane; j < C; j += 32)
       dxr[j] = scale * (C * dyr[j] * gamma[j] - s1 - hr[j] * s2);
   }
-  for (int idx = tid; idx < C * 32; idx += nthreads) {
+  for (int idx = tid; idx < C * chunks; idx += nthreads) {
     int col = idx % C;
     int chunk = idx / C;
     float sg = 0.0f, sb = 0.0f;
-    for (int r = chunk * (BT / 32); r < (chunk + 1) * (BT / 32); r++) {
+    for (int r = chunk * (BT / chunks); r < (chunk + 1) * (BT / chunks);
+         r++) {
       sg += dy[r * C + col] * xhat[r * C + col];
       sb += dy[r * C + col];
     }
@@ -1427,8 +1551,8 @@ __device__ void lnBackward(const float* dy, const float* xhat,
 }
 
 __device__ void biasGrad(const float* dy, float* dbias, int rows,
-                         int cols, int tid, int nthreads) {
-  const int chunks = 32;
+                         int cols, int tid, int nthreads,
+                         int chunks = 32) {
   const int per = rows / chunks;
   // idx ordenado por coluna: threads vizinhas leem colunas
   // vizinhas da mesma linha (coalescido).
@@ -1442,9 +1566,186 @@ __device__ void biasGrad(const float* dy, float* dbias, int rows,
   }
 }
 
+// Atenção forward com tile K/V em shared: o bloco cobre (bh, 8
+// linhas t consecutivas), 1 warp por linha como no original, mas
+// K/V de cada tile de j é carregado 1x p/ shared e reusado pelos
+// 8 warps (no original cada linha relê K/V inteiros da global).
+// Requer HS potência de 2 <= 128 e T múltiplo de 8; senão o
+// chamador usa o caminho original. Y sai em [B,H,T,HS] (S_DYH).
+__device__ void attnForwardTiled(const float* Q, const float* K,
+                                 const float* V, float* Y,
+                                 float* probs, int B, int T, int H,
+                                 int HS, float attnScale, int fast,
+                                 int balance) {
+  int jTile = 2048 / HS;
+  if (jTile > T) jTile = T;
+  float* Ks = (float*)megaShmem;
+  float* Vs = Ks + jTile * HS;
+  const int tid256 = threadIdx.y * 16 + threadIdx.x;
+  const int warp = tid256 >> 5;
+  const int lane = tid256 & 31;
+  int hsShift = 0;
+  while ((1 << hsShift) < HS) hsShift++;
+  const int groups = B * H * (T / 8);
+  for (int g = blockIdx.x; g < groups; g += gridDim.x) {
+    const int tb = balance ? g / (B * H) : g % (T / 8);
+    const int bh = balance ? g % (B * H) : g / (T / 8);
+    const int t = tb * 8 + warp;
+    const float* q = Q + (bh * T + t) * HS;
+    float qreg[4], acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int c = 0; c < 4; c++) {
+      int d = lane + c * 32;
+      qreg[c] = d < HS ? q[d] : 0.0f;
+    }
+    float mx = -1e30f, total = 0.0f;
+    const int tMax = tb * 8 + 7;
+    for (int j0 = 0; j0 <= tMax; j0 += jTile) {
+      const int jn = min(jTile, T - j0);
+      for (int i = tid256; i < jn * HS; i += 256) {
+        int j = i >> hsShift, d = i & (HS - 1);
+        Ks[i] = K[(bh * T + j0 + j) * HS + d];
+        Vs[i] = V[(bh * T + j0 + j) * HS + d];
+      }
+      __syncthreads();
+      const int jLim = min(jn, t + 1 - j0);
+      for (int j = 0; j < jLim; j++) {
+        const float* krow = Ks + j * HS;
+        float dot = 0.0f;
+        for (int c = 0; c < 4; c++) {
+          int d = lane + c * 32;
+          if (d < HS) dot += qreg[c] * krow[d];
+        }
+        float score = warpSum(dot) * attnScale;
+        float newMx = fmaxf(mx, score);
+        float corr = megaExpf(mx - newMx, fast);
+        float e = megaExpf(score - newMx, fast);
+        total = total * corr + e;
+        const float* vrow = Vs + j * HS;
+        for (int c = 0; c < 4; c++) {
+          int d = lane + c * 32;
+          acc[c] = acc[c] * corr + (d < HS ? e * vrow[d] : 0.0f);
+        }
+        mx = newMx;
+      }
+      __syncthreads();
+    }
+    const int r = bh * T + t;
+    probs[r * 2] = mx;
+    probs[r * 2 + 1] = total;
+    const float inv = 1.0f / total;
+    float* y = Y + r * HS;
+    for (int c = 0; c < 4; c++) {
+      int d = lane + c * 32;
+      if (d < HS) y[d] = acc[c] * inv;
+    }
+  }
+}
+
+// Atenção backward com dK/dV em shared: bloco cobre (bh, fatia de
+// t); por tile de j, os 8 warps acumulam dk/dv do tile em shared
+// (atomicAdd shared, ordem de j rotacionada por warp p/ espalhar
+// contenção) e o flush p/ global é 1 atomicAdd por elemento por
+// bloco — contra 1 atomicAdd global por (linha, j, d) no original
+// (~67M/camada na config v1, com contenção de ~T/2 linhas no
+// mesmo endereço). dot[t] vem pré-computado (dotBuf, scratch
+// morto nesta fase); dQ parcial por tile vai p/ DQ (linha própria,
+// sem atômico). DK/DV precisam estar zerados antes (flush soma).
+// Requer HS potência de 2 <= 128; senão caminho original.
+__device__ void attnBackwardShared(const float* Q, const float* K,
+                                   const float* V, const float* DY,
+                                   const float* probs,
+                                   const float* dotBuf, float* DQ,
+                                   float* DK, float* DV, int B,
+                                   int T, int H, int HS,
+                                   float attnScale, int fast,
+                                   int balance, int splitsOverride) {
+  int jTile = 2048 / HS;
+  if (jTile > T) jTile = T;
+  float* dkS = (float*)megaShmem;
+  float* dvS = dkS + jTile * HS;
+  const int tid256 = threadIdx.y * 16 + threadIdx.x;
+  const int warp = tid256 >> 5;
+  const int lane = tid256 & 31;
+  int hsShift = 0;
+  while ((1 << hsShift) < HS) hsShift++;
+  int splits = splitsOverride > 0
+                   ? splitsOverride
+                   : (2 * (int)gridDim.x) / (B * H);
+  if (splits < 1) splits = 1;
+  if (splits > T) splits = T;
+  const int tChunk = (T + splits - 1) / splits;
+  const int assigns = B * H * splits;
+  for (int g = blockIdx.x; g < assigns; g += gridDim.x) {
+    const int bh = balance ? g % (B * H) : g / splits;
+    const int split = balance ? g / (B * H) : g % splits;
+    const int tStart = split * tChunk;
+    const int tEnd = min(T, tStart + tChunk);
+    for (int j0 = 0; j0 < tEnd; j0 += jTile) {
+      const int jn = min(jTile, T - j0);
+      for (int i = tid256; i < 2 * jn * HS; i += 256)
+        ((float*)megaShmem)[i] = 0.0f;
+      __syncthreads();
+      const int rot = warp * (jn / 8);
+      for (int t = tStart + warp; t < tEnd; t += 8) {
+        const int r = bh * T + t;
+        const float* q = Q + r * HS;
+        const float* dy = DY + r * HS;
+        float qreg[4], dyreg[4], dq[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int c = 0; c < 4; c++) {
+          int d = lane + c * 32;
+          qreg[c] = d < HS ? q[d] : 0.0f;
+          dyreg[c] = d < HS ? dy[d] : 0.0f;
+        }
+        const float mx = probs[r * 2];
+        const float invTotal = 1.0f / probs[r * 2 + 1];
+        const float dot = dotBuf[r];
+        for (int jj = 0; jj < jn; jj++) {
+          int j = jj + rot;
+          if (j >= jn) j -= jn;
+          const int gj = j0 + j;
+          if (gj > t) continue;
+          const float* k = K + (bh * T + gj) * HS;
+          const float* v = V + (bh * T + gj) * HS;
+          float s1 = 0.0f, s2 = 0.0f;
+          for (int c = 0; c < 4; c++) {
+            int d = lane + c * 32;
+            if (d < HS) {
+              s1 += qreg[c] * k[d];
+              s2 += dyreg[c] * v[d];
+            }
+          }
+          float p = megaExpf(warpSum(s1) * attnScale - mx, fast) *
+                    invTotal;
+          float ds = p * (warpSum(s2) - dot) * attnScale;
+          for (int c = 0; c < 4; c++) {
+            int d = lane + c * 32;
+            if (d < HS) {
+              dq[c] += ds * k[d];
+              atomicAdd(&dkS[j * HS + d], ds * qreg[c]);
+              atomicAdd(&dvS[j * HS + d], p * dyreg[c]);
+            }
+          }
+        }
+        float* dqOut = DQ + r * HS;
+        for (int c = 0; c < 4; c++) {
+          int d = lane + c * 32;
+          if (d < HS) dqOut[d] = (j0 == 0) ? dq[c] : dqOut[d] + dq[c];
+        }
+      }
+      __syncthreads();
+      for (int i = tid256; i < jn * HS; i += 256) {
+        int j = i >> hsShift, d = i & (HS - 1);
+        atomicAdd(&DK[(bh * T + j0 + j) * HS + d], dkS[i]);
+        atomicAdd(&DV[(bh * T + j0 + j) * HS + d], dvS[i]);
+      }
+      __syncthreads();
+    }
+  }
+}
+
 }  // namespace mega
 
-__global__ void __launch_bounds__(256, 2) megaTrainKernel(const int* corpus, int corpusLen,
+__global__ void __launch_bounds__(256, TN_MEGA_MINBLOCKS) megaTrainKernel(const int* corpus, int corpusLen,
                                 int vocab, int cfgB, int cfgT,
                                 int cfgC, int cfgL, int cfgH,
                                 int steps, unsigned seed,
@@ -1452,11 +1753,29 @@ __global__ void __launch_bounds__(256, 2) megaTrainKernel(const int* corpus, int
                                 float* G, float* M, float* V,
                                 float* acts, float* scratch,
                                 float* losses, int* idx, int* targets,
-                                int* starts) {
+                                int* starts, int optFlags,
+                                int profOn, int attnSplits) {
   using namespace mega;
   cg::grid_group grid = cg::this_grid();
   const int tid = blockIdx.x * 256 + threadIdx.y * 16 + threadIdx.x;
   const int nthreads = gridDim.x * 256;
+  const int fastMath = (optFlags & MO_FASTMATH) ? 1 : 0;
+  const int elemVec = (optFlags & MO_ELEM) ? 1 : 0;
+  const int balance = (optFlags & MO_BALANCE) ? 1 : 0;
+  long long profLast = profOn ? clock64() : 0;
+#define PHASE(id)                                                    \
+  do {                                                               \
+    grid.sync();                                                     \
+    if (profOn && tid == 0) {                                        \
+      long long now_ = clock64();                                    \
+      megaProfAcc[id] += (unsigned long long)(now_ - profLast);      \
+      profLast = now_;                                               \
+    }                                                                \
+  } while (0)
+#define PHASE_MARK(id)                                               \
+  do {                                                               \
+    if (profOn) PHASE(id);                                           \
+  } while (0)
   const Cfg cfg{cfgB, cfgT, cfgC, cfgL, cfgH, vocab};
   const int B = cfgB, T = cfgT, C = cfgC, L = cfgL, H = cfgH;
   const int HS = C / H;
@@ -1516,7 +1835,13 @@ __global__ void __launch_bounds__(256, 2) megaTrainKernel(const int* corpus, int
 
   for (int step = 0; step < steps; step++) {
     // ---- zera gradientes + amostra batch do corpus residente
-    for (int i = tid; i < nParams; i += nthreads) G[i] = 0.0f;
+    if (elemVec && (nParams & 3) == 0 && ((uintptr_t)G & 15) == 0) {
+      float4* g4 = (float4*)G;
+      const float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      for (int i = tid; i < nParams / 4; i += nthreads) g4[i] = z;
+    } else {
+      for (int i = tid; i < nParams; i += nthreads) G[i] = 0.0f;
+    }
     if (tid < B) {
       unsigned s = seed ^ (unsigned)(step + 1) * 2654435761u ^
                    (unsigned)(tid + 1) * 40503u;
@@ -1525,27 +1850,38 @@ __global__ void __launch_bounds__(256, 2) megaTrainKernel(const int* corpus, int
       starts[tid] = (int)(s % (unsigned)(corpusLen - T - 1));
     }
     if (tid == 0) scratch[S_LOSSACC] = 0.0f;
-    grid.sync();
+    PHASE(MP_ZERO);
     for (int i = tid; i < BT; i += nthreads) {
       int start = starts[i / T];
       int t = i % T;
       idx[i] = corpus[start + t];
       targets[i] = corpus[start + t + 1];
     }
-    grid.sync();
+    PHASE(MP_SAMPLE);
 
     // ---- embedding tok+pos -> X da camada 0
     {
       const float* tok = W + tokBase;
       const float* pos = W + posBase;
       float* x = acts + A_X;
-      for (int i = tid; i < BT * C; i += nthreads) {
-        int tok_i = idx[i / C];
-        int t = (i / C) % T;
-        x[i] = tok[tok_i * C + i % C] + pos[t * C + i % C];
+      if (elemVec) {
+        const int lane = tid & 31, warp = tid >> 5;
+        const int nwarps = nthreads >> 5;
+        for (int r = warp; r < BT; r += nwarps) {
+          const float* tr = tok + idx[r] * C;
+          const float* pr = pos + (r % T) * C;
+          float* xr = x + r * C;
+          for (int j = lane; j < C; j += 32) xr[j] = tr[j] + pr[j];
+        }
+      } else {
+        for (int i = tid; i < BT * C; i += nthreads) {
+          int tok_i = idx[i / C];
+          int t = (i / C) % T;
+          x[i] = tok[tok_i * C + i % C] + pos[t * C + i % C];
+        }
       }
     }
-    grid.sync();
+    PHASE(MP_EMBED);
 
     // ---- forward das camadas
     for (int l = 0; l < L; l++) {
@@ -1553,32 +1889,58 @@ __global__ void __launch_bounds__(256, 2) megaTrainKernel(const int* corpus, int
       const float* p = W + layerBase + l * blockParams(C);
       lnForward(act + A_X, act + A_LN1, act + A_XH1, act + A_RSTD1,
                 p + P_LN1W, p + P_LN1B, BT, C, tid, nthreads);
-      grid.sync();
+      PHASE(MP_LN_FWD);
       matmul(act + A_LN1, p + P_CATTNW, act + A_QKV, BT, C, 3 * C,
              0, 1, 0, p + P_CATTNB, 1, 0, 0, 0);
-      grid.sync();
+      PHASE(MP_MATMUL_FWD);
       // split heads: qkv [B,T,3C] -> q/k/v [B,H,T,HS]
-      for (int i = tid; i < BT * C; i += nthreads) {
-        int d = i % HS;
-        int t = (i / HS) % T;
-        int h = (i / (HS * T)) % H;
-        int b = i / (HS * T * H);
-        int src = (b * T + t) * 3 * C + h * HS + d;
-        act[A_Q + i] = act[A_QKV + src];
-        act[A_K + i] = act[A_QKV + src + C];
-        act[A_V + i] = act[A_QKV + src + 2 * C];
+      if (elemVec) {
+        const int lane = tid & 31, warp = tid >> 5;
+        const int nwarps = nthreads >> 5;
+        for (int r = warp; r < BT; r += nwarps) {
+          const int b = r / T, t = r % T;
+          const float* src = act + A_QKV + r * 3 * C;
+          for (int h = 0; h < H; h++) {
+            float* q = act + A_Q + ((b * H + h) * T + t) * HS;
+            float* k = act + A_K + ((b * H + h) * T + t) * HS;
+            float* v = act + A_V + ((b * H + h) * T + t) * HS;
+            const float* sh = src + h * HS;
+            for (int d = lane; d < HS; d += 32) {
+              q[d] = sh[d];
+              k[d] = sh[C + d];
+              v[d] = sh[2 * C + d];
+            }
+          }
+        }
+      } else {
+        for (int i = tid; i < BT * C; i += nthreads) {
+          int d = i % HS;
+          int t = (i / HS) % T;
+          int h = (i / (HS * T)) % H;
+          int b = i / (HS * T * H);
+          int src = (b * T + t) * 3 * C + h * HS + d;
+          act[A_Q + i] = act[A_QKV + src];
+          act[A_K + i] = act[A_QKV + src + C];
+          act[A_V + i] = act[A_QKV + src + 2 * C];
+        }
       }
-      grid.sync();
+      PHASE(MP_SPLIT);
       // flash attention: softmax online warp-por-linha, sem
       // materializar probs [B,H,T,T]; guarda só (max, soma) por
       // linha p/ o backward recomputar p_j. HS<=128 (4 chunks/lane).
-      {
+      if ((optFlags & MO_ATTN_FWD_TILE) && HS <= 128 &&
+          (HS & (HS - 1)) == 0 && T % 8 == 0) {
+        attnForwardTiled(act + A_Q, act + A_K, act + A_V,
+                         scratch + S_DYH, act + A_PROBS, B, T, H, HS,
+                         attnScale, fastMath, balance);
+      } else {
         const int lane = tid & 31;
         const int warp = tid >> 5;
         const int nwarps = nthreads >> 5;
-        for (int r = warp; r < B * H * T; r += nwarps) {
-          int t = r % T;
-          int bh = r / T;
+        for (int idx = warp; idx < B * H * T; idx += nwarps) {
+          int bh = balance ? idx % (B * H) : idx / T;
+          int t = balance ? idx / (B * H) : idx % T;
+          int r = bh * T + t;
           const float* q = act + A_Q + (bh * T + t) * HS;
           float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
           float mx = -1e30f;
@@ -1589,8 +1951,8 @@ __global__ void __launch_bounds__(256, 2) megaTrainKernel(const int* corpus, int
             for (int d = lane; d < HS; d += 32) dot += q[d] * k[d];
             float score = warpSum(dot) * attnScale;
             float newMx = fmaxf(mx, score);
-            float corr = expf(mx - newMx);
-            float e = expf(score - newMx);
+            float corr = megaExpf(mx - newMx, fastMath);
+            float e = megaExpf(score - newMx, fastMath);
             total = total * corr + e;
             const float* v = act + A_V + (bh * T + j) * HS;
             for (int c = 0; c < 4; c++) {
@@ -1609,39 +1971,53 @@ __global__ void __launch_bounds__(256, 2) megaTrainKernel(const int* corpus, int
           }
         }
       }
-      grid.sync();
+      PHASE(MP_ATTN_FWD);
       // merge heads: [B,H,T,HS] -> Y [B,T,C]
-      for (int i = tid; i < BT * C; i += nthreads) {
-        int d = i % HS;
-        int t = (i / HS) % T;
-        int h = (i / (HS * T)) % H;
-        int b = i / (HS * T * H);
-        act[A_Y + (b * T + t) * C + h * HS + d] = scratch[S_DYH + i];
+      if (elemVec) {
+        const int lane = tid & 31, warp = tid >> 5;
+        const int nwarps = nthreads >> 5;
+        for (int r = warp; r < BT; r += nwarps) {
+          const int b = r / T, t = r % T;
+          float* y = act + A_Y + r * C;
+          for (int h = 0; h < H; h++) {
+            const float* yh =
+                scratch + S_DYH + ((b * H + h) * T + t) * HS;
+            for (int d = lane; d < HS; d += 32) y[h * HS + d] = yh[d];
+          }
+        }
+      } else {
+        for (int i = tid; i < BT * C; i += nthreads) {
+          int d = i % HS;
+          int t = (i / HS) % T;
+          int h = (i / (HS * T)) % H;
+          int b = i / (HS * T * H);
+          act[A_Y + (b * T + t) * C + h * HS + d] = scratch[S_DYH + i];
+        }
       }
-      grid.sync();
+      PHASE(MP_MERGE);
       matmul(act + A_Y, p + P_CPROJW, scratch + S_TMP, BT, C, C,
              0, 1, 0, p + P_CPROJB, 1, 0, 0, 0);
-      grid.sync();
-      for (int i = tid; i < BT * C; i += nthreads)
-        act[A_MID + i] = act[A_X + i] + scratch[S_TMP + i];
-      grid.sync();
+      PHASE(MP_MATMUL_FWD);
+      megaAddResidual(act + A_MID, act + A_X, scratch + S_TMP,
+                      BT * C, tid, nthreads, elemVec);
+      PHASE(MP_RESID);
       lnForward(act + A_MID, act + A_LN2, act + A_XH2, act + A_RSTD2,
                 p + P_LN2W, p + P_LN2B, BT, C, tid, nthreads);
-      grid.sync();
+      PHASE(MP_LN_FWD);
       matmul(act + A_LN2, p + P_FCW, act + A_PRE, BT, C, MLP,
              0, 1, 0, p + P_FCB, 1, 0, 0, 0);
-      grid.sync();
-      for (int i = tid; i < BT * MLP; i += nthreads)
-        act[A_GELU + i] = unaryF(1, act[A_PRE + i], 0.0f);
-      grid.sync();
+      PHASE(MP_MATMUL_FWD);
+      megaGeluFwd(act + A_GELU, act + A_PRE, BT * MLP, tid, nthreads,
+                  fastMath, elemVec);
+      PHASE(MP_GELU_FWD);
       matmul(act + A_GELU, p + P_PROJW, scratch + S_TMP, BT, MLP, C,
              0, 1, 0, p + P_PROJB, 1, 0, 0, 0);
-      grid.sync();
+      PHASE(MP_MATMUL_FWD);
       float* nextX = (l + 1 < L) ? acts + (l + 1) * ACT_LAYER + A_X
                                  : acts + A_CUR;
-      for (int i = tid; i < BT * C; i += nthreads)
-        nextX[i] = act[A_MID + i] + scratch[S_TMP + i];
-      grid.sync();
+      megaAddResidual(nextX, act + A_MID, scratch + S_TMP, BT * C,
+                      tid, nthreads, elemVec);
+      PHASE(MP_RESID);
     }
 
     // ---- lnF + cabeça amarrada + cross-entropy (fwd+bwd dos logits)
@@ -1649,10 +2025,10 @@ __global__ void __launch_bounds__(256, 2) megaTrainKernel(const int* corpus, int
       const float* p = W + lnFBase;
       lnForward(acts + A_CUR, acts + A_LNF, acts + A_XHF,
                 acts + A_RSTDF, p, p + C, BT, C, tid, nthreads);
-      grid.sync();
+      PHASE(MP_LN_FWD);
       matmul(acts + A_LNF, W + tokBase, acts + A_LOGITS,
              BT, C, vocab, 0, 1, 0, nullptr, 1, 0, 0, 0);
-      grid.sync();
+      PHASE(MP_MATMUL_FWD);
       {
         const int lane = tid & 31;
         const int warp = tid >> 5;
@@ -1666,34 +2042,34 @@ __global__ void __launch_bounds__(256, 2) megaTrainKernel(const int* corpus, int
           mx = warpMax(mx);
           float total = 0.0f;
           for (int j = lane; j < vocab; j += 32)
-            total += expf(row[j] - mx);
+            total += megaExpf(row[j] - mx, fastMath);
           total = warpSum(total);
           if (lane == 0)
             atomicAdd(&scratch[S_LOSSACC],
                       (mx + logf(total)) - row[targets[r]]);
           float inv = 1.0f / (total * BT);
           for (int j = lane; j < vocab; j += 32)
-            drow[j] = expf(row[j] - mx) * inv -
+            drow[j] = megaExpf(row[j] - mx, fastMath) * inv -
                       (j == targets[r] ? 1.0f / BT : 0.0f);
         }
       }
-      grid.sync();
+      PHASE(MP_CE);
       if (tid == 0) losses[step] = scratch[S_LOSSACC] / BT;
     }
-    grid.sync();
+    PHASE(MP_CE);
 
     // ---- backward: cabeça + lnF
     matmul(scratch + S_DLOGITS, acts + A_LNF, G + tokBase,
            vocab, BT, C, 1, 0, 1, nullptr, 1, 0, 0, 0);
-    grid.sync();
+    PHASE(MP_MATMUL_BWD);
     matmul(scratch + S_DLOGITS, W + tokBase, scratch + S_TMP,
            BT, vocab, C, 0, 0, 0, nullptr, 1, 0, 0, 0);
-    grid.sync();
+    PHASE(MP_MATMUL_BWD);
     lnBackward(scratch + S_TMP, acts + A_XHF, acts + A_RSTDF,
                W + lnFBase, scratch + S_DX,
                G + lnFBase, G + lnFBase + C,
-               BT, C, tid, nthreads);
-    grid.sync();
+               BT, C, tid, nthreads, megaChunks(BT, optFlags));
+    PHASE(MP_LN_BWD);
 
     // ---- backward das camadas (reverso)
     for (int l = L - 1; l >= 0; l--) {
@@ -1703,62 +2079,121 @@ __global__ void __launch_bounds__(256, 2) megaTrainKernel(const int* corpus, int
       // MLP: proj
       matmul(scratch + S_DX, act + A_GELU, g + P_PROJW,
              C, BT, MLP, 1, 0, 1, nullptr, 1, 0, 0, 0);
-      grid.sync();
-      biasGrad(scratch + S_DX, g + P_PROJB, BT, C, tid, nthreads);
+      PHASE(MP_MATMUL_BWD);
+      biasGrad(scratch + S_DX, g + P_PROJB, BT, C, tid, nthreads,
+               megaChunks(BT, optFlags));
+      PHASE_MARK(MP_BIAS_GRAD);
       matmul(scratch + S_DX, p + P_PROJW, scratch + S_DMLP,
              BT, C, MLP, 0, 0, 0, nullptr, 1, 0, 0, 0);
-      grid.sync();
-      for (int i = tid; i < BT * MLP; i += nthreads)
-        scratch[S_DMLP + i] *=
-            unaryDf(1, act[A_PRE + i], 0.0f);
-      grid.sync();
+      PHASE(MP_MATMUL_BWD);
+      megaGeluBwd(scratch + S_DMLP, act + A_PRE, BT * MLP, tid,
+                  nthreads, fastMath, elemVec);
+      PHASE(MP_GELU_BWD);
       // MLP: fc
       matmul(scratch + S_DMLP, act + A_LN2, g + P_FCW,
              MLP, BT, C, 1, 0, 1, nullptr, 1, 0, 0, 0);
-      grid.sync();
-      biasGrad(scratch + S_DMLP, g + P_FCB, BT, MLP, tid, nthreads);
+      PHASE(MP_MATMUL_BWD);
+      biasGrad(scratch + S_DMLP, g + P_FCB, BT, MLP, tid, nthreads,
+               megaChunks(BT, optFlags));
+      PHASE_MARK(MP_BIAS_GRAD);
       matmul(scratch + S_DMLP, p + P_FCW, scratch + S_TMP,
              BT, MLP, C, 0, 0, 0, nullptr, 1, 0, 0, 0);
-      grid.sync();
+      PHASE(MP_MATMUL_BWD);
       lnBackward(scratch + S_TMP, act + A_XH2, act + A_RSTD2,
                  p + P_LN2W, scratch + S_DYH, g + P_LN2W, g + P_LN2B,
-                 BT, C, tid, nthreads);
-      grid.sync();
-      for (int i = tid; i < BT * C; i += nthreads)
-        scratch[S_DX + i] += scratch[S_DYH + i];
-      grid.sync();
+                 BT, C, tid, nthreads, megaChunks(BT, optFlags));
+      PHASE(MP_LN_BWD);
+      megaAddInplace(scratch + S_DX, scratch + S_DYH, BT * C, tid,
+                     nthreads, elemVec);
+      PHASE(MP_DX_ADD);
       // atenção: cProj
       matmul(scratch + S_DX, act + A_Y, g + P_CPROJW,
              C, BT, C, 1, 0, 1, nullptr, 1, 0, 0, 0);
-      grid.sync();
-      biasGrad(scratch + S_DX, g + P_CPROJB, BT, C, tid, nthreads);
+      PHASE(MP_MATMUL_BWD);
+      biasGrad(scratch + S_DX, g + P_CPROJB, BT, C, tid, nthreads,
+               megaChunks(BT, optFlags));
+      PHASE_MARK(MP_BIAS_GRAD);
       matmul(scratch + S_DX, p + P_CPROJW, scratch + S_TMP,
              BT, C, C, 0, 0, 0, nullptr, 1, 0, 0, 0);
-      grid.sync();
+      PHASE(MP_MATMUL_BWD);
       // dy [B,T,C] -> DYH [B,H,T,HS]
-      for (int i = tid; i < BT * C; i += nthreads) {
-        int d = i % HS;
-        int t = (i / HS) % T;
-        int h = (i / (HS * T)) % H;
-        int b = i / (HS * T * H);
-        scratch[S_DYH + i] =
-            scratch[S_TMP + (b * T + t) * C + h * HS + d];
+      if (elemVec) {
+        const int lane = tid & 31, warp = tid >> 5;
+        const int nwarps = nthreads >> 5;
+        for (int r = warp; r < BT; r += nwarps) {
+          const int b = r / T, t = r % T;
+          const float* dy = scratch + S_TMP + r * C;
+          for (int h = 0; h < H; h++) {
+            float* yh =
+                scratch + S_DYH + ((b * H + h) * T + t) * HS;
+            for (int d = lane; d < HS; d += 32) yh[d] = dy[h * HS + d];
+          }
+        }
+      } else {
+        for (int i = tid; i < BT * C; i += nthreads) {
+          int d = i % HS;
+          int t = (i / HS) % T;
+          int h = (i / (HS * T)) % H;
+          int b = i / (HS * T * H);
+          scratch[S_DYH + i] =
+              scratch[S_TMP + (b * T + t) * C + h * HS + d];
+        }
       }
-      grid.sync();
+      PHASE(MP_SCATTER_DY);
       // flash backward: recomputa p_j de (max,soma) guardados;
       // dV/dK acumulam atômico entre linhas, dQ é da própria linha.
       for (int i = tid; i < BT * C; i += nthreads) {
         scratch[S_DK + i] = 0.0f;
         scratch[S_DV + i] = 0.0f;
       }
-      grid.sync();
-      {
+      PHASE(MP_ZERO_DKDV);
+      if ((optFlags & MO_ATTN_BWD_SHARED) && HS <= 128 &&
+          (HS & (HS - 1)) == 0) {
+        // dot[t] pré-computado warp-por-linha em S_DQKV (morto
+        // nesta fase; o pack de dqkv escreve por cima depois)
+        {
+          const int lane = tid & 31;
+          const int warp = tid >> 5;
+          const int nwarps = nthreads >> 5;
+          for (int idx = warp; idx < B * H * T; idx += nwarps) {
+            const int bh = balance ? idx % (B * H) : idx / T;
+            const int t = balance ? idx / (B * H) : idx % T;
+            const int r = bh * T + t;
+            const float* q = act + A_Q + (bh * T + t) * HS;
+            const float* dy = scratch + S_DYH + (bh * T + t) * HS;
+            const float mx = act[A_PROBS + r * 2];
+            const float invTotal = 1.0f / act[A_PROBS + r * 2 + 1];
+            float dot = 0.0f;
+            for (int j = 0; j <= t; j++) {
+              const float* k = act + A_K + (bh * T + j) * HS;
+              const float* v = act + A_V + (bh * T + j) * HS;
+              float s1 = 0.0f, s2 = 0.0f;
+              for (int d = lane; d < HS; d += 32) {
+                s1 += q[d] * k[d];
+                s2 += dy[d] * v[d];
+              }
+              float pp = megaExpf(warpSum(s1) * attnScale - mx,
+                                  fastMath) * invTotal;
+              dot += pp * warpSum(s2);
+            }
+            if (lane == 0) scratch[S_DQKV + r] = dot;
+          }
+        }
+        PHASE(MP_ATTN_BWD); // sync real: dotBuf lido por outros blocos
+        attnBackwardShared(act + A_Q, act + A_K, act + A_V,
+                           scratch + S_DYH, act + A_PROBS,
+                           scratch + S_DQKV, scratch + S_DQ,
+                           scratch + S_DK, scratch + S_DV, B, T, H,
+                           HS, attnScale, fastMath, balance,
+                           attnSplits);
+      } else {
         const int lane = tid & 31;
         const int warp = tid >> 5;
         const int nwarps = nthreads >> 5;
-        for (int r = warp; r < B * H * T; r += nwarps) {
-          int t = r % T;
-          int bh = r / T;
+        for (int idx = warp; idx < B * H * T; idx += nwarps) {
+          int bh = balance ? idx % (B * H) : idx / T;
+          int t = balance ? idx / (B * H) : idx % T;
+          int r = bh * T + t;
           const float* q = act + A_Q + (bh * T + t) * HS;
           const float* dy = scratch + S_DYH + (bh * T + t) * HS;
           float mx = act[A_PROBS + r * 2];
@@ -1773,7 +2208,8 @@ __global__ void __launch_bounds__(256, 2) megaTrainKernel(const int* corpus, int
               s1 += q[d] * k[d];
               s2 += dy[d] * v[d];
             }
-            float p = expf(warpSum(s1) * attnScale - mx) * invTotal;
+            float p = megaExpf(warpSum(s1) * attnScale - mx,
+                               fastMath) * invTotal;
             dot += p * warpSum(s2);
           }
           float dq[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -1785,7 +2221,8 @@ __global__ void __launch_bounds__(256, 2) megaTrainKernel(const int* corpus, int
               s1 += q[d] * k[d];
               s2 += dy[d] * v[d];
             }
-            float p = expf(warpSum(s1) * attnScale - mx) * invTotal;
+            float p = megaExpf(warpSum(s1) * attnScale - mx,
+                               fastMath) * invTotal;
             float ds = p * (warpSum(s2) - dot) * attnScale;
             float* dk = scratch + S_DK + (bh * T + j) * HS;
             float* dv = scratch + S_DV + (bh * T + j) * HS;
@@ -1805,34 +2242,53 @@ __global__ void __launch_bounds__(256, 2) megaTrainKernel(const int* corpus, int
           }
         }
       }
-      grid.sync();
+      PHASE(MP_ATTN_BWD);
       // monta dqkv [B,T,3C] a partir de dq/dk/dv [B,H,T,HS]
-      for (int i = tid; i < BT * C; i += nthreads) {
-        int d = i % HS;
-        int t = (i / HS) % T;
-        int h = (i / (HS * T)) % H;
-        int b = i / (HS * T * H);
-        int dst = (b * T + t) * 3 * C + h * HS + d;
-        scratch[S_DQKV + dst] = scratch[S_DQ + i];
-        scratch[S_DQKV + dst + C] = scratch[S_DK + i];
-        scratch[S_DQKV + dst + 2 * C] = scratch[S_DV + i];
+      if (elemVec) {
+        const int lane = tid & 31, warp = tid >> 5;
+        const int nwarps = nthreads >> 5;
+        for (int r = warp; r < BT; r += nwarps) {
+          const int b = r / T, t = r % T;
+          float* dst = scratch + S_DQKV + r * 3 * C;
+          for (int h = 0; h < H; h++) {
+            const int base = ((b * H + h) * T + t) * HS;
+            float* dh = dst + h * HS;
+            for (int d = lane; d < HS; d += 32) {
+              dh[d] = scratch[S_DQ + base + d];
+              dh[C + d] = scratch[S_DK + base + d];
+              dh[2 * C + d] = scratch[S_DV + base + d];
+            }
+          }
+        }
+      } else {
+        for (int i = tid; i < BT * C; i += nthreads) {
+          int d = i % HS;
+          int t = (i / HS) % T;
+          int h = (i / (HS * T)) % H;
+          int b = i / (HS * T * H);
+          int dst = (b * T + t) * 3 * C + h * HS + d;
+          scratch[S_DQKV + dst] = scratch[S_DQ + i];
+          scratch[S_DQKV + dst + C] = scratch[S_DK + i];
+          scratch[S_DQKV + dst + 2 * C] = scratch[S_DV + i];
+        }
       }
-      grid.sync();
+      PHASE(MP_PACK_DQKV);
       matmul(scratch + S_DQKV, act + A_LN1, g + P_CATTNW,
              3 * C, BT, C, 1, 0, 1, nullptr, 1, 0, 0, 0);
-      grid.sync();
+      PHASE(MP_MATMUL_BWD);
       biasGrad(scratch + S_DQKV, g + P_CATTNB, BT, 3 * C,
-               tid, nthreads);
+               tid, nthreads, megaChunks(BT, optFlags));
+      PHASE_MARK(MP_BIAS_GRAD);
       matmul(scratch + S_DQKV, p + P_CATTNW, scratch + S_TMP,
              BT, 3 * C, C, 0, 0, 0, nullptr, 1, 0, 0, 0);
-      grid.sync();
+      PHASE(MP_MATMUL_BWD);
       lnBackward(scratch + S_TMP, act + A_XH1, act + A_RSTD1,
                  p + P_LN1W, scratch + S_DYH, g + P_LN1W, g + P_LN1B,
-                 BT, C, tid, nthreads);
-      grid.sync();
-      for (int i = tid; i < BT * C; i += nthreads)
-        scratch[S_DX + i] += scratch[S_DYH + i];
-      grid.sync();
+                 BT, C, tid, nthreads, megaChunks(BT, optFlags));
+      PHASE(MP_LN_BWD);
+      megaAddInplace(scratch + S_DX, scratch + S_DYH, BT * C, tid,
+                     nthreads, elemVec);
+      PHASE(MP_DX_ADD);
     }
 
     // ---- backward dos embeddings
@@ -1849,24 +2305,52 @@ __global__ void __launch_bounds__(256, 2) megaTrainKernel(const int* corpus, int
         gPos[i] += s;
       }
     }
-    grid.sync();
+    PHASE(MP_EMBED_BWD);
 
     // ---- AdamW em todos os parâmetros (como o caminho atual)
     {
       const float beta1 = 0.9f, beta2 = 0.999f, eps = 1e-8f;
       float bc1 = 1.0f - powf(beta1, (float)(step + 1));
       float bc2 = 1.0f - powf(beta2, (float)(step + 1));
-      for (int i = tid; i < nParams; i += nthreads) {
-        float pv = W[i] - lr * weightDecay * W[i];
-        float gv = G[i];
-        float mv = beta1 * M[i] + (1.0f - beta1) * gv;
-        float vv = beta2 * V[i] + (1.0f - beta2) * gv * gv;
-        M[i] = mv;
-        V[i] = vv;
-        W[i] = pv - lr * (mv / bc1) / (sqrtf(vv / bc2) + eps);
+      if (elemVec && (nParams & 3) == 0 &&
+          ((uintptr_t)W & 15) == 0 && ((uintptr_t)G & 15) == 0 &&
+          ((uintptr_t)M & 15) == 0 && ((uintptr_t)V & 15) == 0) {
+        float4* w4 = (float4*)W;
+        const float4* g4 = (const float4*)G;
+        float4* m4 = (float4*)M;
+        float4* v4 = (float4*)V;
+        for (int i = tid; i < nParams / 4; i += nthreads) {
+          float4 w = w4[i], g = g4[i], m = m4[i], v = v4[i];
+          float wp[4] = {w.x, w.y, w.z, w.w};
+          float gp[4] = {g.x, g.y, g.z, g.w};
+          float mp[4] = {m.x, m.y, m.z, m.w};
+          float vp[4] = {v.x, v.y, v.z, v.w};
+          for (int c = 0; c < 4; c++) {
+            float pv = wp[c] - lr * weightDecay * wp[c];
+            float mv = beta1 * mp[c] + (1.0f - beta1) * gp[c];
+            float vv = beta2 * vp[c] +
+                       (1.0f - beta2) * gp[c] * gp[c];
+            mp[c] = mv;
+            vp[c] = vv;
+            wp[c] = pv - lr * (mv / bc1) / (sqrtf(vv / bc2) + eps);
+          }
+          w4[i] = make_float4(wp[0], wp[1], wp[2], wp[3]);
+          m4[i] = make_float4(mp[0], mp[1], mp[2], mp[3]);
+          v4[i] = make_float4(vp[0], vp[1], vp[2], vp[3]);
+        }
+      } else {
+        for (int i = tid; i < nParams; i += nthreads) {
+          float pv = W[i] - lr * weightDecay * W[i];
+          float gv = G[i];
+          float mv = beta1 * M[i] + (1.0f - beta1) * gv;
+          float vv = beta2 * V[i] + (1.0f - beta2) * gv * gv;
+          M[i] = mv;
+          V[i] = vv;
+          W[i] = pv - lr * (mv / bc1) / (sqrtf(vv / bc2) + eps);
+        }
       }
     }
-    grid.sync();
+    PHASE(MP_ADAM);
   }
 }
 
@@ -1902,6 +2386,15 @@ int tnCudaMegaTrain(const int* corpus, int corpusLen, int vocab,
     if (forced > 0) grid = forced;
   }
   if (outBlocks) *outBlocks = grid;
+  // TN_MEGA_OPT: bitmask de otimizações (default todas; 0 =
+  // caminho original). TN_MEGA_PROF=1: perfil por fase.
+  int optFlags = 31;
+  if (const char* env = getenv("TN_MEGA_OPT")) optFlags = atoi(env);
+  int profOn = 0;
+  if (const char* env = getenv("TN_MEGA_PROF")) profOn = atoi(env);
+  int attnSplits = 0;
+  if (const char* env = getenv("TN_MEGA_SPLITS"))
+    attnSplits = atoi(env);
   void* args[] = {(void*)&corpus, (void*)&corpusLen, (void*)&vocab,
                   (void*)&batch,  (void*)&ctx,       (void*)&embd,
                   (void*)&layers, (void*)&heads,     (void*)&steps,
@@ -1909,7 +2402,8 @@ int tnCudaMegaTrain(const int* corpus, int corpusLen, int vocab,
                   (void*)&W,      (void*)&G,         (void*)&M,
                   (void*)&V,      (void*)&acts,      (void*)&scratch,
                   (void*)&losses, (void*)&idx,       (void*)&targets,
-                  (void*)&starts};
+                  (void*)&starts, (void*)&optFlags,  (void*)&profOn,
+                  (void*)&attnSplits};
   err = cudaLaunchCooperativeKernel((void*)megaTrainKernel,
                                     dim3(grid), dim3(16, 16), args,
                                     0, 0);
@@ -1937,6 +2431,20 @@ int tnCudaMegaScratchFloats(int batch, int ctx, int embd, int layers,
 }
 int tnCudaMegaParamFloats(int vocab, int ctx, int embd, int layers) {
   return mega::totalParams(mega::Cfg{0, ctx, embd, layers, 0, vocab});
+}
+
+// Perfil por fase (TN_MEGA_PROF=1): ciclos acumulados por fase
+// (enum MegaProf em kernels.cu), lidos pelo bench.
+int tnCudaMegaProfCount() { return mega::MP_COUNT; }
+int tnCudaMegaProfReset() {
+  unsigned long long zeros[32] = {};
+  return (int)cudaMemcpyToSymbol(mega::megaProfAcc, zeros,
+                                 sizeof(zeros));
+}
+int tnCudaMegaProfRead(unsigned long long* out, int n) {
+  if (n > 32) n = 32;
+  return (int)cudaMemcpyFromSymbol(out, mega::megaProfAcc,
+                                   n * sizeof(unsigned long long));
 }
 
 }  // extern "C"
