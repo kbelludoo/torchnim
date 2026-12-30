@@ -96,6 +96,7 @@ if mode == "all":
     float64(loss.getFlat(0)))
 
   let p = randn[float32](@[4_194_304], rng, 0.5, true)
+  zeroGrad([p])  # grad preguiçoso: materializa antes de escrever
   for i in 0 ..< p.numel: p.grad[i] = 0.001'f32
   var adam = initAdamW[float32]([p], lr = 1e-3)
   bench("adamw_4m", 20, proc (): float64 =

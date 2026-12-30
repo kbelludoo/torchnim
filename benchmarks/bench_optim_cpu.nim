@@ -45,6 +45,7 @@ proc run(i: int): bool = only < 0 or i == only
 proc makeParam[T](n: int, seed: int): Tensor[T] =
   var rng = initRand(seed)
   result = randn[T](@[n], rng, 0.5, true)
+  zeroGrad([result])  # grad preguiçoso
   for i in 0 ..< n:
     result.grad[i] = T(0.001 * float64((i mod 97) - 48))
 
