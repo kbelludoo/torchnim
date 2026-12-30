@@ -180,6 +180,13 @@ Depois, no seu código: `import torchnim`.
   64×32×28×28 k2 fwd+bwd max 61,0 → **3,8 cpu_ms**, avg
   102,8 → **5,2** (checksum idêntico; bench
   `benchmarks/bench_pool_cpu.nim`).
+  **Conv2d CPU (2026-12-30):** im2col/col2im em kernel C com
+  threads e nó único de autograd (antes: vetor de índices montado
+  em Nim a cada forward + gather/scatter escalar): fwd+bwd
+  64×3×28×28→32 k3p1 675 → **252 cpu_ms**, 32×32×14×14→64
+  1.354 → **71 cpu_ms** (host disputado; checksum difere ~0,4%
+  pela ordem de soma do GEMM, gradcheck verde; bench
+  `benchmarks/bench_conv_cpu.nim`).
   **Treino ternário (2026-12-30):** quantizar o peso era laço
   escalar float64 + cópia do tensor (~24,9 cpu_ms num 1024²) e o
   STE era grafo de ops compostas: step BitLinear 64×1024×1024
