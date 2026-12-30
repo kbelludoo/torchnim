@@ -3846,6 +3846,69 @@ proc parameters*[T](l: Linear[T]): seq[Tensor[T]] = @[l.weight, l.bias]
 
 # ------------------------------------------------- gather / indexSelect
 
+{.emit: """
+/* gatherFlat CPU em C: forward com threads por faixa, backward
+   scatter sequencial (indice repetido acumula sem corrida).
+   Laco Nim custava ~23 cpu_ms em 1M indices fwd+bwd. */
+#include <stdlib.h>
+typedef void (*tn_task_fn)(void* ctx, int task);
+void tn_parfor(tn_task_fn fn, void* ctx, int ntasks, long long work);
+int tn_gemm_threads(void);
+#define TN_GATHER(T, NAME) \
+typedef struct { \
+  const T* src; const long* idx; T* dst; long n; long chunk; \
+} NAME##_ctx; \
+static void NAME##_range(const T* src, const long* idx, T* dst, \
+                         long begin, long end) { \
+  for (long i = begin; i < end; i++) \
+    dst[i] = idx[i] >= 0 ? src[idx[i]] : (T)0; \
+} \
+static void NAME##_task(void* vctx, int task) { \
+  NAME##_ctx* c = (NAME##_ctx*)vctx; \
+  long begin = (long)task * c->chunk; \
+  long end = begin + c->chunk < c->n ? begin + c->chunk : c->n; \
+  if (begin < end) NAME##_range(c->src, c->idx, c->dst, begin, end); \
+} \
+static void NAME##_fwd(const T* src, const long* idx, T* dst, \
+                       long n) { \
+  const char* e = getenv("TORCHNIM_EW_THREADS"); \
+  if (n < 262144 || tn_gemm_threads() <= 1 || (e && e[0] == '0')) { \
+    NAME##_range(src, idx, dst, 0, n); \
+    return; \
+  } \
+  NAME##_ctx c; \
+  c.src = src; c.idx = idx; c.dst = dst; c.n = n; \
+  int want = tn_gemm_threads() * 2; \
+  c.chunk = (n + want - 1) / want; \
+  if (c.chunk < 1) c.chunk = 1; \
+  tn_parfor(NAME##_task, &c, (int)((n + c.chunk - 1) / c.chunk), n); \
+} \
+static void NAME##_bwd(const T* g, const long* idx, T* gx, \
+                       long n) { \
+  for (long i = 0; i < n; i++) \
+    if (idx[i] >= 0) gx[idx[i]] += g[i]; \
+}
+TN_GATHER(float, tn_gather_f32)
+TN_GATHER(double, tn_gather_f64)
+""".}
+
+proc tnGatherFwdF32(src: ptr UncheckedArray[float32],
+                    idx: ptr UncheckedArray[clong],
+                    dst: ptr UncheckedArray[float32], n: clong)
+  {.importc: "tn_gather_f32_fwd", nodecl.}
+proc tnGatherFwdF64(src: ptr UncheckedArray[float64],
+                    idx: ptr UncheckedArray[clong],
+                    dst: ptr UncheckedArray[float64], n: clong)
+  {.importc: "tn_gather_f64_fwd", nodecl.}
+proc tnGatherBwdF32(g: ptr UncheckedArray[float32],
+                    idx: ptr UncheckedArray[clong],
+                    gx: ptr UncheckedArray[float32], n: clong)
+  {.importc: "tn_gather_f32_bwd", nodecl.}
+proc tnGatherBwdF64(g: ptr UncheckedArray[float64],
+                    idx: ptr UncheckedArray[clong],
+                    gx: ptr UncheckedArray[float64], n: clong)
+  {.importc: "tn_gather_f64_bwd", nodecl.}
+
 proc gatherFlat*[T](t: Tensor[T], indices: openArray[int],
                     outShape: openArray[int]): Tensor[T] =
   ## Coleta elementos pelas posições lógicas planas; índice -1 vira zero
@@ -3872,23 +3935,35 @@ proc gatherFlat*[T](t: Tensor[T], indices: openArray[int],
         cudabackend.tnCudaGatherFlatBwd(ensureGradDev(outT), idxDev,
                                         ensureGradDev(src), nIdx.cint)
     return result
-  var data = newSeq[T](indices.len)
+  var data = newSeqUninit[T](indices.len)
+  var idxCopy = newSeq[clong](indices.len)
+  for i, idx in indices: idxCopy[i] = idx.clong
   if t.isContiguous:
     let tp = cast[ptr UncheckedArray[T]](addr t.storage.data[t.offset])
     let op = cast[ptr UncheckedArray[T]](addr data[0])
-    for i, idx in indices:
-      if idx >= 0:
-        op[i] = tp[idx]
+    if indices.len > 0:
+      when T is float32:
+        tnGatherFwdF32(tp,
+          cast[ptr UncheckedArray[clong]](addr idxCopy[0]), op,
+          indices.len.clong)
+      else:
+        tnGatherFwdF64(tp,
+          cast[ptr UncheckedArray[clong]](addr idxCopy[0]), op,
+          indices.len.clong)
   else:
     for i, idx in indices:
-      if idx >= 0:
-        data[i] = t.getFlat(idx)
+      data[i] = if idx >= 0: t.getFlat(idx) else: T(0)
   result = fromData(@outShape, data, t.requiresGrad)
-  let idxCopy = if t.requiresGrad: @indices else: newSeq[int]()
   attachGraph(result, [t]):
-    for i, idx in idxCopy:
-      if idx >= 0:
-        t.grad[idx] += outT.grad[i]
+    if t.requiresGrad and idxCopy.len > 0:
+      when T is float32:
+        tnGatherBwdF32(gradAddr(outT),
+          cast[ptr UncheckedArray[clong]](addr idxCopy[0]),
+          gradAddr(t), idxCopy.len.clong)
+      else:
+        tnGatherBwdF64(gradAddr(outT),
+          cast[ptr UncheckedArray[clong]](addr idxCopy[0]),
+          gradAddr(t), idxCopy.len.clong)
 
 {.emit: """
 /* Scatter-add de linhas (backward do embedding/indexSelect):

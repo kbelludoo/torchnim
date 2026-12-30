@@ -234,6 +234,9 @@ Depois, no seu código: `import torchnim`.
   ganha em fusão elementwise (template), não em matmul ingênuo.
   **MSE CPU (2026-12-30):** fundido com parciais por tarefa:
   4096×1024 fwd+bwd 127 → **5,9 cpu_ms**, checksum idêntico.
+  **gatherFlat CPU (2026-12-30):** forward com threads e
+  backward scatter em kernel C: 1M índices fwd+bwd 27 → **18
+  cpu_ms**, checksum idêntico.
   **Treino ternário (2026-12-30):** quantizar o peso era laço
   escalar float64 + cópia do tensor (~24,9 cpu_ms num 1024²) e o
   STE era grafo de ops compostas: step BitLinear 64×1024×1024
