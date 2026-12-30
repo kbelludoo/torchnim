@@ -191,6 +191,13 @@ Depois, no seu código: `import torchnim`.
   (exp vetorizado, probs guardadas pro backward, threads):
   4096×1024 fwd+bwd 39,8 → **20,6 cpu_ms** (bench
   `benchmarks/bench_ce_cpu.nim`).
+  **Correção + packed em blocos (2026-12-30):** a cópia strided
+  tinha bug em transposta não-quadrada (índice trocado; quadrada
+  e permute estavam certos) — corrigido com teste de regressão
+  (64×256, 256×64, 100×50, 37×129, f32/f64). Com isso o checksum
+  do Conv2d volta a bater e o packed m=32 4096×4096 com decode
+  em blocos de 128 linhas faz **53,9 cpu_ms** (antes 87,8–95,3,
+  checksum idêntico -59,746698).
   **Treino ternário (2026-12-30):** quantizar o peso era laço
   escalar float64 + cópia do tensor (~24,9 cpu_ms num 1024²) e o
   STE era grafo de ops compostas: step BitLinear 64×1024×1024

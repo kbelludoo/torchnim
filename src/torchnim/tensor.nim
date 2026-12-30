@@ -1819,11 +1819,11 @@ TN_CE(double, tn_ce_f64, tn_softmax_exp_f64, log)
    rows x cols / cols x rows contiguas). */
 static void tn_transpose_f32_avx2(const float* src, float* dst,
                                   int rows, int cols,
-                                  int r0, int r1) {
+                                  int r0, int r1, int c0, int c1) {
   for (int i = r0; i < r1; i += 8) {
     int imax = i + 8 < r1 ? i + 8 : r1;
-    for (int j = 0; j < cols; j += 8) {
-      int jmax = j + 8 < cols ? j + 8 : cols;
+    for (int j = c0; j < c1; j += 8) {
+      int jmax = j + 8 < c1 ? j + 8 : c1;
       if (imax - i == 8 && jmax - j == 8) {
         __m256 r[8];
         for (int k = 0; k < 8; k++)
@@ -1874,7 +1874,7 @@ static void tn_transpose_f32_avx2(const float* src, float* dst,
 #define TN_TRANSPOSE_HOOK(T) \
   if (sizeof(T) == 4) { \
     tn_transpose_f32_avx2((const float*)src, (float*)dst, \
-                          rows, cols, r0, r1); \
+                          cols, rows, 0, cols, r0, r1); \
     return; \
   }
 #else
@@ -1889,7 +1889,7 @@ static void tn_transpose_f32_avx2(const float* src, float* dst,
       tn_transpose_f32_avx2( \
         (const float*)(src + (long)r * strides[0]), \
         (float*)(dst + (long)r * inner3), \
-        shape[2], shape[1], 0, shape[2]); \
+        shape[2], shape[1], 0, shape[2], 0, shape[1]); \
     return; \
   }
 #else
@@ -1908,7 +1908,7 @@ static void NAME##_rows(const T* src, T* dst, const int* shape, \
                         const int* strides, int ndim, \
                         int r0, int r1) { \
   if (ndim == 2 && strides[0] == 1 && strides[1] == shape[0]) { \
-    /* transposta pura: dst[j*shape0+i] = src[i*shape1+j] */ \
+    /* transposta pura: dst[i*cols+j] = src[j*rows+i] */ \
     int rows = shape[0], cols = shape[1]; \
     TN_TRANSPOSE_HOOK(T) \
     for (int i0 = r0; i0 < r1; i0 += 32) { \
@@ -1917,7 +1917,7 @@ static void NAME##_rows(const T* src, T* dst, const int* shape, \
         int jmax = j0 + 32 < cols ? j0 + 32 : cols; \
         for (int i = i0; i < imax; i++) \
           for (int j = j0; j < jmax; j++) \
-            dst[(long)j * rows + i] = src[(long)i * cols + j]; \
+            dst[(long)i * cols + j] = src[(long)j * rows + i]; \
       } \
     } \
     return; \

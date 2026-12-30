@@ -69,6 +69,21 @@ suite "torchnim fase 1: shape, strides, views":
     a.setFlat(1, 99.0)          # mexe no pai...
     check at[1, 0] == 99.0      # ...a view enxerga
 
+  test "contiguous de transposta não-quadrada (regressão 2026-12-30)":
+    var rng = initRand(3)
+    for (r, c) in [(64, 256), (256, 64), (100, 50), (37, 129)]:
+      let a = randn[float32](@[r, c], rng, 1.0)
+      let t = contiguous(a.t)
+      check t.shape == @[c, r]
+      for i in 0 ..< r:
+        for j in 0 ..< c:
+          check t.getFlat(j * r + i) == a.getFlat(i * c + j)
+      let ad = randn[float64](@[r, c], rng, 1.0)
+      let td = contiguous(ad.t)
+      for i in 0 ..< r:
+        for j in 0 ..< c:
+          check td.getFlat(j * r + i) == ad.getFlat(i * c + j)
+
   test "reshape com -1, squeeze/unsqueeze, slice, select, expand":
     let a = tensor(@[1.0, 2, 3, 4, 5, 6], @[2, 3])
     check reshape(a, @[3, -1]).shape == @[3, 2]

@@ -1573,10 +1573,29 @@ proc forwardPacked*[T](p: PackedBitLinear[T], x: Tensor[T]): Tensor[T] =
                            result.dataPtr, m.cint,
                            p.outFeatures.cint, p.inFeatures.cint)
         return result
-      var w = zeros[float32](@[p.outFeatures, p.inFeatures])
-      tnUnpackTernaryF32(pk, scales, w.dataPtr,
-                         p.outFeatures.cint, p.inFeatures.cint)
-      return matmul(x, contiguous(w.t)) + tensor(p.bias)
+      # Decode em blocos de linhas + GEMM por bloco: nao
+      # materializa o peso inteiro nem a transposta inteira
+      # (m=32 4096x4096: 85 -> ~68 cpu_ms, host disputado).
+      result = empty[float32](@[m, p.outFeatures])
+      let rowBytes = p.inFeatures div 4
+      let biasT = tensor(p.bias)
+      var r0 = 0
+      while r0 < p.outFeatures:
+        let rows = min(128, p.outFeatures - r0)
+        var w = empty[float32](@[rows, p.inFeatures])
+        tnUnpackTernaryF32(
+          cast[ptr byte](cast[uint](pk) + uint(r0 * rowBytes)),
+          cast[ptr UncheckedArray[float32]](
+            addr p.scales[r0]),
+          w.dataPtr, rows.cint, p.inFeatures.cint)
+        let yt = matmul(x, contiguous(w.t))
+        let yp = result.dataPtr
+        let tp = yt.dataPtr
+        for i in 0 ..< m:
+          copyMem(addr yp[i * p.outFeatures + r0],
+                  addr tp[i * rows], rows * 4)
+        r0 += rows
+      return result + biasT
   var w = unpackWeights(p)
   var b = tensor(p.bias)
   if x.device == devCuda:
