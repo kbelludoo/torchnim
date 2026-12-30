@@ -153,15 +153,15 @@ proc newTensor[T](shape: seq[int], storage: Storage[T], strides: seq[int],
                   offset: int, requiresGrad: bool,
                   device = devCpu): Tensor[T] =
   inc nextId
-  # grad só nasce (zerado) para quem pede gradiente: tensor de
-  # inferência não paga alocação+zero do tamanho dos dados, e
-  # `t.grad` fica vazio (como o `.grad is None` do PyTorch).
-  # `ensureGrad` materializa sob demanda (backward, zeroGrad,
-  # otimizador, ou requiresGrad ligado à mão depois da criação).
+  # grad nasce preguiçoso (vazio, como o `.grad is None` do
+  # PyTorch): alocar+zerar grad de todo intermediário custava
+  # ~104 cpu_ms num mul 4096x1024 com gradiente (page faults de
+  # alocação nova a cada op). `ensureGrad` materializa sob
+  # demanda (backward garante em todo o grafo, zeroGrad,
+  # otimizador, gradPtr).
   Tensor[T](id: nextId, shape: shape, strides: strides, offset: offset,
             storage: storage,
-            grad: if requiresGrad: newSeq[T](numel(shape))
-                  else: newSeq[T](),
+            grad: newSeq[T](),
             device: device, requiresGrad: requiresGrad)
 
 proc ensureGrad*[T](t: Tensor[T]) =

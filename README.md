@@ -211,6 +211,15 @@ Depois, no seu código: `import torchnim`.
   do Conv2d volta a bater e o packed m=32 4096×4096 com decode
   em blocos de 128 linhas faz **53,9 cpu_ms** (antes 87,8–95,3,
   checksum idêntico -59,746698).
+  **Grad preguiçoso + dropout (2026-12-30):** todo intermediário
+  com gradiente alocava e zerava um grad do tamanho dos dados —
+  um `mul` 4096×1024 com gradiente custava ~109 cpu_ms contra
+  ~4 sem. Agora grad nasce vazio (como `.grad is None`) e
+  materializa no backward/zeroGrad/otimizador: mul com grad
+  ~32 cpu_ms (host disputado; resto é ciclo do grafo no ORC).
+  Máscara de dropout virou kernel C (xorshift64* por bloco fixo,
+  determinística dado o seed sorteado do rng do chamador; fluxo
+  muda contra o laço Nim antigo, estatística igual).
   **Treino ternário (2026-12-30):** quantizar o peso era laço
   escalar float64 + cópia do tensor (~24,9 cpu_ms num 1024²) e o
   STE era grafo de ops compostas: step BitLinear 64×1024×1024

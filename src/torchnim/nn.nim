@@ -1112,6 +1112,73 @@ proc parameters*[T](rn: RMSNorm[T]): seq[Tensor[T]] = @[rn.weight]
 
 # ----------------------------------------------------------------- Dropout
 
+{.emit: """
+
+/* Mascara de dropout em C emitido: o laco Nim com rng.rand por
+   elemento custava ~128 cpu_ms num 4096x1024. xorshift64* por
+   bloco fixo de 65536 (deterministico dado o seed, independente
+   do numero de threads), threads por bloco. */
+#include <stdlib.h>
+#include <stdint.h>
+typedef void (*tn_task_fn)(void* ctx, int task);
+void tn_parfor(tn_task_fn fn, void* ctx, int ntasks, long long work);
+int tn_gemm_threads(void);
+#define TN_DROPOUT(T, NAME) \
+typedef struct { \
+  T* mask; long n; double p; T scale; uint64_t seed; \
+} NAME##_ctx; \
+static void NAME##_chunk(T* mask, long begin, long end, \
+                         double p, T scale, uint64_t seed, \
+                         long chunk_idx) { \
+  uint64_t s = seed + (uint64_t)chunk_idx * \
+               0x9E3779B97F4A7C15ULL; \
+  if (s == 0) s = 0x2545F4914F6CDD1DULL; \
+  for (long i = begin; i < end; i++) { \
+    s ^= s >> 12; \
+    s ^= s << 25; \
+    s ^= s >> 27; \
+    uint64_t v = s * 0x2545F4914F6CDD1DULL; \
+    double u = (double)(v >> 11) * (1.0 / 9007199254740992.0); \
+    mask[i] = u >= p ? scale : (T)0; \
+  } \
+} \
+static void NAME##_task(void* vctx, int task) { \
+  NAME##_ctx* c = (NAME##_ctx*)vctx; \
+  long begin = (long)task * 65536; \
+  long end = begin + 65536 < c->n ? begin + 65536 : c->n; \
+  if (begin < end) \
+    NAME##_chunk(c->mask, begin, end, c->p, c->scale, c->seed, \
+                 task); \
+} \
+static void NAME(T* mask, long n, double p, T scale, \
+                 uint64_t seed) { \
+  const char* e = getenv("TORCHNIM_EW_THREADS"); \
+  if (n < 262144 || tn_gemm_threads() <= 1 || \
+      (e && e[0] == '0')) { \
+    long chunks = (n + 65535) / 65536; \
+    for (long t = 0; t < chunks; t++) { \
+      long begin = t * 65536; \
+      long end = begin + 65536 < n ? begin + 65536 : n; \
+      NAME##_chunk(mask, begin, end, p, scale, seed, t); \
+    } \
+    return; \
+  } \
+  NAME##_ctx c; \
+  c.mask = mask; c.n = n; c.p = p; c.scale = scale; \
+  c.seed = seed; \
+  tn_parfor(NAME##_task, &c, (int)((n + 65535) / 65536), n); \
+}
+TN_DROPOUT(float, tn_dropout_mask_f32)
+TN_DROPOUT(double, tn_dropout_mask_f64)
+""".}
+
+proc tnDropoutMaskF32(mask: ptr UncheckedArray[float32], n: clong,
+                      p: float64, scale: float32, seed: uint64)
+  {.importc: "tn_dropout_mask_f32", nodecl.}
+proc tnDropoutMaskF64(mask: ptr UncheckedArray[float64], n: clong,
+                      p: float64, scale: float64, seed: uint64)
+  {.importc: "tn_dropout_mask_f64", nodecl.}
+
 proc dropout*[T](x: Tensor[T], p: float64, rng: var Rand,
                  training = true): Tensor[T] =
   ## Inverted dropout, como o PyTorch: escala por 1/(1-p) no treino,
@@ -1119,11 +1186,18 @@ proc dropout*[T](x: Tensor[T], p: float64, rng: var Rand,
   if not training or p == 0.0:
     return x
   doAssert p > 0.0 and p < 1.0
-  var mask = newSeq[T](x.numel)
+  var maskT = empty[T](x.shape)
   let scale = T(1.0 / (1.0 - p))
-  for i in 0 ..< mask.len:
-    mask[i] = if rng.rand(1.0) >= p: scale else: T(0)
-  var maskT = tensor(mask, x.shape)
+  # Seed sorteado do rng do chamador; a máscara em si é gerada
+  # em kernel C (xorshift64* por bloco fixo, determinística
+  # dado o seed). O fluxo de números muda contra o laço Nim
+  # antigo — declarado; estatística é a mesma.
+  let seed = uint64(rng.rand(high(int32))) or
+             (uint64(rng.rand(high(int32))) shl 32)
+  when T is float32:
+    tnDropoutMaskF32(maskT.dataPtr, x.numel.clong, p, scale, seed)
+  else:
+    tnDropoutMaskF64(maskT.dataPtr, x.numel.clong, p, scale, seed)
   if x.device == devCuda:
     maskT = maskT.cuda()
   x * maskT
