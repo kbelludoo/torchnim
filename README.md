@@ -252,6 +252,9 @@ Depois, no seu código: `import torchnim`.
   **logSoftmax CPU (2026-12-30):** fundido um passe/linha com
   probs guardadas pro backward: 4096×1024 fwd+bwd 51 → **33
   cpu_ms**.
+  **cat CPU (2026-12-30):** blocos contíguos via copyMem/axpy
+  em vez de mapa de índices em Nim: 2×4096×1024 fwd+bwd
+  298 → **13,8 cpu_ms**, checksum idêntico.
   **Treino ternário (2026-12-30):** quantizar o peso era laço
   escalar float64 + cópia do tensor (~24,9 cpu_ms num 1024²) e o
   STE era grafo de ops compostas: step BitLinear 64×1024×1024

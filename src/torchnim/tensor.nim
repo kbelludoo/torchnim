@@ -2969,6 +2969,24 @@ proc softmax*[T](a: Tensor[T], dim = -1): Tensor[T] =
         let f = ravel(idx, a.shape)
         a.grad[f] += outT.getFlat(f) * (outT.grad[f] - dot)
 
+{.emit: """
+/* cat CPU: copia de blocos contiguos (copyMem no Nim) e
+   backward axpy por bloco. O mapa de indices em Nim custava
+   ~280 cpu_ms num cat 2x4096x1024 fwd+bwd. */
+#define TN_AXPY(T, NAME) \
+static void NAME(T* __restrict__ dst, const T* __restrict__ src, \
+                 long n) { \
+  for (long i = 0; i < n; i++) dst[i] += src[i]; \
+}
+TN_AXPY(float, tn_axpy_f32)
+TN_AXPY(double, tn_axpy_f64)
+""".}
+
+proc tnAxpyF32(dst, src: ptr UncheckedArray[float32], n: clong)
+  {.importc: "tn_axpy_f32", nodecl.}
+proc tnAxpyF64(dst, src: ptr UncheckedArray[float64], n: clong)
+  {.importc: "tn_axpy_f64", nodecl.}
+
 proc cat*[T](tensors: openArray[Tensor[T]], dim = 0): Tensor[T] =
   doAssert tensors[0].device == devCpu, "cat é CPU na v1"
   doAssert tensors.len > 0
@@ -2982,26 +3000,42 @@ proc cat*[T](tensors: openArray[Tensor[T]], dim = 0): Tensor[T] =
     total += t.shape[nd]
   outShape[nd] = total
   var data = newSeqUninit[T](numel(outShape))
-  var maps: seq[seq[int]]  # por tensor: posição dele -> posição na saída
+  var outer = 1
+  for i in 0 ..< nd: outer *= outShape[i]
+  var inner = 1
+  for i in nd + 1 ..< outShape.len: inner *= outShape[i]
+  let parents = block:
+    var ps: seq[Tensor[T]]
+    for t in tensors:
+      ps.add(if t.isContiguous: t else: contiguous(t))
+    ps
+  var offsets: seq[int]
   var offsetAlong = 0
-  for t in tensors:
-    var m = newSeq[int](t.numel)
-    for flat in 0 ..< t.numel:
-      var idx = unravel(flat, t.shape)
-      idx[nd] += offsetAlong
-      m[flat] = ravel(idx, outShape)
-      data[m[flat]] = t.getFlat(flat)
-    maps.add m
+  for t in parents:
+    offsets.add offsetAlong
+    let blockLen = t.shape[nd] * inner
+    for o in 0 ..< outer:
+      copyMem(addr data[(o * total + offsetAlong) * inner],
+              addr t.storage.data[t.offset + o * blockLen],
+              blockLen * sizeof(T))
     offsetAlong += t.shape[nd]
   var anyGrad = false
-  for t in tensors:
+  for t in parents:
     if t.requiresGrad: anyGrad = true
   result = fromData(outShape, data, anyGrad)
-  let parentsCopy = if anyGrad: @tensors else: newSeq[Tensor[T]]()
-  attachGraph(result, tensors):
-    for ti, t in parentsCopy:
-      for flat in 0 ..< t.numel:
-        t.grad[flat] += outT.grad[maps[ti][flat]]
+  attachGraph(result, parents):
+    for ti, t in parents:
+      if t.requiresGrad:
+        let blockLen = t.shape[nd] * inner
+        for o in 0 ..< outer:
+          let dst = cast[ptr UncheckedArray[T]](
+            addr t.grad[o * blockLen])
+          let src = cast[ptr UncheckedArray[T]](
+            addr outT.grad[(o * total + offsets[ti]) * inner])
+          when T is float32:
+            tnAxpyF32(dst, src, blockLen.clong)
+          else:
+            tnAxpyF64(dst, src, blockLen.clong)
 
 proc stack*[T](tensors: openArray[Tensor[T]], dim = 0): Tensor[T] =
   var expanded: seq[Tensor[T]]
