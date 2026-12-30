@@ -155,3 +155,23 @@ suite "torchnim fase 2: DataLoader e pesos":
     let loaded = loadStateDictFile[float32](path)
     check loaded.len == 2 and loaded[0][0] == "fc.weight"
     removeFile(path)
+
+  test "RMSNorm normaliza e gradcheck (kernel fundido)":
+    var rng = initRand(47)
+    let rn = initRMSNorm[float64](7)
+    let x = randn[float64](@[4, 7], rng, 2.0, true)
+    let y = rn.forward(x)
+    # gamma=1: mean(y^2) ~ 1 por linha (eps desprezível)
+    for r in 0 ..< 4:
+      var ms = 0.0
+      for c in 0 ..< 7: ms += y[r, c] * y[r, c]
+      check abs(ms / 7 - 1.0) < 1e-5
+    gradcheck([x, rn.weight], proc (): Tensor[float64] =
+      sum(tanh(rn.forward(x)) * x))
+    # float32 e forma 3D também passam pelo kernel
+    let x32 = randn[float32](@[2, 3, 7], rng, 1.0, false)
+    var rn32 = initRMSNorm[float32](7)
+    rn32.weight.requiresGrad = false
+    let y32 = rn32.forward(x32)
+    check y32.shape == @[2, 3, 7]
+    check y32.grad.len == 0

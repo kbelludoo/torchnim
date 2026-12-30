@@ -261,6 +261,173 @@ proc parameters*[T](e: Embedding[T]): seq[Tensor[T]] = @[e.weight]
 
 # --------------------------------------------------------------- LayerNorm
 
+# LayerNorm/RMSNorm fundidas em C emitido: um passe por linha no
+# forward (mean/var ou rms + normaliza) e um no backward, contra
+# ~8 passes elementwise/redução + grafo da composição de ops
+# (medido: LN 4096x1024 fwd+bwd ~43 cpu_ms composto). Salva
+# mu/rstd (ou rstd) por linha p/ o backward. Ordem de soma das
+# reduções muda (4 acumuladores): arredondamento declarado.
+{.emit: """
+#include <math.h>
+#define TN_LN_FWD(T, NAME, SQRT) \
+static void NAME(const T* __restrict__ x, \
+                 const T* __restrict__ gamma, \
+                 const T* __restrict__ beta, \
+                 T* __restrict__ y, T* __restrict__ mu_out, \
+                 T* __restrict__ rstd_out, int rows, int cols, \
+                 double eps) { \
+  for (int r = 0; r < rows; r++) { \
+    const T* xr = x + (long)r * cols; \
+    T s0 = 0, s1 = 0, s2 = 0, s3 = 0; \
+    int j = 0; \
+    for (; j + 4 <= cols; j += 4) { \
+      s0 += xr[j]; s1 += xr[j+1]; s2 += xr[j+2]; s3 += xr[j+3]; \
+    } \
+    for (; j < cols; j++) s0 += xr[j]; \
+    T mu = (s0 + s1 + s2 + s3) / (T)cols; \
+    s0 = s1 = s2 = s3 = 0; \
+    for (j = 0; j + 4 <= cols; j += 4) { \
+      T d0 = xr[j] - mu, d1 = xr[j+1] - mu; \
+      T d2 = xr[j+2] - mu, d3 = xr[j+3] - mu; \
+      s0 += d0 * d0; s1 += d1 * d1; s2 += d2 * d2; s3 += d3 * d3; \
+    } \
+    for (; j < cols; j++) { T d = xr[j] - mu; s0 += d * d; } \
+    T var = (s0 + s1 + s2 + s3) / (T)cols; \
+    T rstd = (T)1 / SQRT(var + (T)eps); \
+    mu_out[r] = mu; \
+    rstd_out[r] = rstd; \
+    T* yr = y + (long)r * cols; \
+    for (j = 0; j < cols; j++) \
+      yr[j] = (xr[j] - mu) * rstd * gamma[j] + beta[j]; \
+  } \
+}
+TN_LN_FWD(float, tn_ln_fwd_f32, sqrtf)
+TN_LN_FWD(double, tn_ln_fwd_f64, sqrt)
+/* Backward: dx acumula em gx; dgamma/dbeta acumulam nos buffers
+   (zerados pelo chamador quando o pai pede gradiente; passe
+   ponteiros validos sempre, com flag do lado Nim). */
+#define TN_LN_BWD(T, NAME) \
+static void NAME(const T* __restrict__ x, \
+                 const T* __restrict__ gamma, \
+                 const T* __restrict__ g, \
+                 const T* __restrict__ mu_in, \
+                 const T* __restrict__ rstd_in, \
+                 T* __restrict__ gx, T* __restrict__ dgamma, \
+                 T* __restrict__ dbeta, int rows, int cols, \
+                 int do_x, int do_gamma, int do_beta) { \
+  for (int r = 0; r < rows; r++) { \
+    const T* xr = x + (long)r * cols; \
+    const T* gr = g + (long)r * cols; \
+    T mu = mu_in[r]; \
+    T rstd = rstd_in[r]; \
+    T s_dxhat = 0, s_dxhat_xhat = 0; \
+    for (int j = 0; j < cols; j++) { \
+      T xhat = (xr[j] - mu) * rstd; \
+      T dxhat = gr[j] * gamma[j]; \
+      s_dxhat += dxhat; \
+      s_dxhat_xhat += dxhat * xhat; \
+      if (do_gamma) dgamma[j] += gr[j] * xhat; \
+      if (do_beta) dbeta[j] += gr[j]; \
+    } \
+    if (do_x) { \
+      T* gxr = gx + (long)r * cols; \
+      T coef = rstd / (T)cols; \
+      for (int j = 0; j < cols; j++) { \
+        T xhat = (xr[j] - mu) * rstd; \
+        T dxhat = gr[j] * gamma[j]; \
+        gxr[j] += coef * ((T)cols * dxhat - s_dxhat - \
+                          xhat * s_dxhat_xhat); \
+      } \
+    } \
+  } \
+}
+TN_LN_BWD(float, tn_ln_bwd_f32)
+TN_LN_BWD(double, tn_ln_bwd_f64)
+#define TN_RMS_FWD(T, NAME, SQRT) \
+static void NAME(const T* __restrict__ x, \
+                 const T* __restrict__ gamma, \
+                 T* __restrict__ y, T* __restrict__ rstd_out, \
+                 int rows, int cols, double eps) { \
+  for (int r = 0; r < rows; r++) { \
+    const T* xr = x + (long)r * cols; \
+    T s0 = 0, s1 = 0, s2 = 0, s3 = 0; \
+    int j = 0; \
+    for (; j + 4 <= cols; j += 4) { \
+      s0 += xr[j] * xr[j]; s1 += xr[j+1] * xr[j+1]; \
+      s2 += xr[j+2] * xr[j+2]; s3 += xr[j+3] * xr[j+3]; \
+    } \
+    for (; j < cols; j++) s0 += xr[j] * xr[j]; \
+    T ms = (s0 + s1 + s2 + s3) / (T)cols; \
+    T rstd = (T)1 / SQRT(ms + (T)eps); \
+    rstd_out[r] = rstd; \
+    T* yr = y + (long)r * cols; \
+    for (j = 0; j < cols; j++) yr[j] = xr[j] * rstd * gamma[j]; \
+  } \
+}
+TN_RMS_FWD(float, tn_rms_fwd_f32, sqrtf)
+TN_RMS_FWD(double, tn_rms_fwd_f64, sqrt)
+#define TN_RMS_BWD(T, NAME) \
+static void NAME(const T* __restrict__ x, \
+                 const T* __restrict__ gamma, \
+                 const T* __restrict__ g, \
+                 const T* __restrict__ rstd_in, \
+                 T* __restrict__ gx, T* __restrict__ dgamma, \
+                 int rows, int cols, int do_x, int do_gamma) { \
+  for (int r = 0; r < rows; r++) { \
+    const T* xr = x + (long)r * cols; \
+    const T* gr = g + (long)r * cols; \
+    T rstd = rstd_in[r]; \
+    T s = 0; \
+    for (int j = 0; j < cols; j++) { \
+      T xhat = xr[j] * rstd; \
+      s += gr[j] * gamma[j] * xhat; \
+      if (do_gamma) dgamma[j] += gr[j] * xhat; \
+    } \
+    if (do_x) { \
+      T* gxr = gx + (long)r * cols; \
+      T coef = rstd / (T)cols; \
+      for (int j = 0; j < cols; j++) { \
+        T xhat = xr[j] * rstd; \
+        gxr[j] += rstd * gr[j] * gamma[j] - coef * xhat * s; \
+      } \
+    } \
+  } \
+}
+TN_RMS_BWD(float, tn_rms_bwd_f32)
+TN_RMS_BWD(double, tn_rms_bwd_f64)
+""".}
+
+proc tnLnFwdF32(x, gamma, beta, y, mu, rstd:
+                  ptr UncheckedArray[float32],
+                rows, cols: cint, eps: float64)
+  {.importc: "tn_ln_fwd_f32", nodecl.}
+proc tnLnFwdF64(x, gamma, beta, y, mu, rstd:
+                  ptr UncheckedArray[float64],
+                rows, cols: cint, eps: float64)
+  {.importc: "tn_ln_fwd_f64", nodecl.}
+proc tnLnBwdF32(x, gamma, g, mu, rstd, gx, dgamma, dbeta:
+                  ptr UncheckedArray[float32],
+                rows, cols: cint, doX, doGamma, doBeta: cint)
+  {.importc: "tn_ln_bwd_f32", nodecl.}
+proc tnLnBwdF64(x, gamma, g, mu, rstd, gx, dgamma, dbeta:
+                  ptr UncheckedArray[float64],
+                rows, cols: cint, doX, doGamma, doBeta: cint)
+  {.importc: "tn_ln_bwd_f64", nodecl.}
+proc tnRmsFwdF32(x, gamma, y, rstd: ptr UncheckedArray[float32],
+                 rows, cols: cint, eps: float64)
+  {.importc: "tn_rms_fwd_f32", nodecl.}
+proc tnRmsFwdF64(x, gamma, y, rstd: ptr UncheckedArray[float64],
+                 rows, cols: cint, eps: float64)
+  {.importc: "tn_rms_fwd_f64", nodecl.}
+proc tnRmsBwdF32(x, gamma, g, rstd, gx, dgamma:
+                   ptr UncheckedArray[float32],
+                 rows, cols: cint, doX, doGamma: cint)
+  {.importc: "tn_rms_bwd_f32", nodecl.}
+proc tnRmsBwdF64(x, gamma, g, rstd, gx, dgamma:
+                   ptr UncheckedArray[float64],
+                 rows, cols: cint, doX, doGamma: cint)
+  {.importc: "tn_rms_bwd_f64", nodecl.}
+
 type
   LayerNorm*[T: float32 | float64] = object
     weight*: Tensor[T]  ## gamma [normalizedShape]
@@ -274,12 +441,130 @@ proc initLayerNorm*[T: float32 | float64](normalizedShape: int,
 
 proc forward*[T](ln: LayerNorm[T], x: Tensor[T]): Tensor[T] =
   ## Normaliza na última dim: (x - mean) / sqrt(var + eps) * gamma + beta.
+  ## CPU contíguo: kernel fundido (um passe/linha fwd e bwd). CUDA ou
+  ## não-contíguo: composição de ops como antes.
+  if x.device == devCpu and x.isContiguous and x.ndim >= 1 and
+     x.shape[^1] == ln.weight.shape[0]:
+    let cols = x.shape[^1]
+    let rows = x.numel div cols
+    var data = newSeqUninit[T](x.numel)
+    var mu = newSeqUninit[T](rows)
+    var rstd = newSeqUninit[T](rows)
+    let xp = x.dataPtr
+    let gp = ln.weight.dataPtr
+    let bp = ln.bias.dataPtr
+    if rows > 0:
+      when T is float32:
+        tnLnFwdF32(xp, gp, bp,
+                   cast[ptr UncheckedArray[T]](addr data[0]),
+                   cast[ptr UncheckedArray[T]](addr mu[0]),
+                   cast[ptr UncheckedArray[T]](addr rstd[0]),
+                   rows.cint, cols.cint, ln.eps)
+      else:
+        tnLnFwdF64(xp, gp, bp,
+                   cast[ptr UncheckedArray[T]](addr data[0]),
+                   cast[ptr UncheckedArray[T]](addr mu[0]),
+                   cast[ptr UncheckedArray[T]](addr rstd[0]),
+                   rows.cint, cols.cint, ln.eps)
+    let gamma = ln.weight
+    let beta = ln.bias
+    return node(x.shape, data, [x, gamma, beta],
+      proc (grad: seq[T]) =
+        if rows == 0: return
+        var dummy = newSeq[T](1)
+        let dummyPtr = cast[ptr UncheckedArray[T]](addr dummy[0])
+        let gx = if x.requiresGrad: x.gradPtr else: dummyPtr
+        let dg = if gamma.requiresGrad: gamma.gradPtr
+                 else: dummyPtr
+        let db = if beta.requiresGrad: beta.gradPtr else: dummyPtr
+        when T is float32:
+          tnLnBwdF32(xp, gp,
+                     cast[ptr UncheckedArray[T]](
+                       unsafeAddr grad[0]),
+                     cast[ptr UncheckedArray[T]](addr mu[0]),
+                     cast[ptr UncheckedArray[T]](addr rstd[0]),
+                     gx, dg, db, rows.cint, cols.cint,
+                     x.requiresGrad.cint, gamma.requiresGrad.cint,
+                     beta.requiresGrad.cint)
+        else:
+          tnLnBwdF64(xp, gp,
+                     cast[ptr UncheckedArray[T]](
+                       unsafeAddr grad[0]),
+                     cast[ptr UncheckedArray[T]](addr mu[0]),
+                     cast[ptr UncheckedArray[T]](addr rstd[0]),
+                     gx, dg, db, rows.cint, cols.cint,
+                     x.requiresGrad.cint, gamma.requiresGrad.cint,
+                     beta.requiresGrad.cint))
   let mu = mean(x, dim = -1, keepdim = true)
   let centered = x - mu
   let variance = mean(centered * centered, dim = -1, keepdim = true)
   centered * pow(variance + ln.eps, -0.5) * ln.weight + ln.bias
 
 proc parameters*[T](ln: LayerNorm[T]): seq[Tensor[T]] = @[ln.weight, ln.bias]
+
+# ---------------------------------------------------------------- RMSNorm
+
+type
+  RMSNorm*[T: float32 | float64] = object
+    weight*: Tensor[T]  ## gamma [normalizedShape]
+    eps*: float64
+
+proc initRMSNorm*[T: float32 | float64](normalizedShape: int,
+                                        eps = 1e-6): RMSNorm[T] =
+  RMSNorm[T](weight: ones[T](@[normalizedShape], true), eps: eps)
+
+proc forward*[T](rn: RMSNorm[T], x: Tensor[T]): Tensor[T] =
+  ## x / sqrt(mean(x^2) + eps) * gamma na última dim (bloco LLM,
+  ## como F.rms_norm). CPU contíguo: kernel fundido; demais casos:
+  ## composição de ops.
+  if x.device == devCpu and x.isContiguous and x.ndim >= 1 and
+     x.shape[^1] == rn.weight.shape[0]:
+    let cols = x.shape[^1]
+    let rows = x.numel div cols
+    var data = newSeqUninit[T](x.numel)
+    var rstd = newSeqUninit[T](rows)
+    let xp = x.dataPtr
+    let gp = rn.weight.dataPtr
+    if rows > 0:
+      when T is float32:
+        tnRmsFwdF32(xp, gp,
+                    cast[ptr UncheckedArray[T]](addr data[0]),
+                    cast[ptr UncheckedArray[T]](addr rstd[0]),
+                    rows.cint, cols.cint, rn.eps)
+      else:
+        tnRmsFwdF64(xp, gp,
+                    cast[ptr UncheckedArray[T]](addr data[0]),
+                    cast[ptr UncheckedArray[T]](addr rstd[0]),
+                    rows.cint, cols.cint, rn.eps)
+    let gamma = rn.weight
+    return node(x.shape, data, [x, gamma],
+      proc (grad: seq[T]) =
+        if rows == 0: return
+        var dummy = newSeq[T](1)
+        let dummyPtr = cast[ptr UncheckedArray[T]](addr dummy[0])
+        let gx = if x.requiresGrad: x.gradPtr else: dummyPtr
+        let dg = if gamma.requiresGrad: gamma.gradPtr
+                 else: dummyPtr
+        when T is float32:
+          tnRmsBwdF32(xp, gp,
+                      cast[ptr UncheckedArray[T]](
+                        unsafeAddr grad[0]),
+                      cast[ptr UncheckedArray[T]](addr rstd[0]),
+                      gx, dg, rows.cint, cols.cint,
+                      x.requiresGrad.cint,
+                      gamma.requiresGrad.cint)
+        else:
+          tnRmsBwdF64(xp, gp,
+                      cast[ptr UncheckedArray[T]](
+                        unsafeAddr grad[0]),
+                      cast[ptr UncheckedArray[T]](addr rstd[0]),
+                      gx, dg, rows.cint, cols.cint,
+                      x.requiresGrad.cint,
+                      gamma.requiresGrad.cint))
+  let ms = mean(x * x, dim = -1, keepdim = true)
+  x * pow(ms + rn.eps, -0.5) * rn.weight
+
+proc parameters*[T](rn: RMSNorm[T]): seq[Tensor[T]] = @[rn.weight]
 
 # ----------------------------------------------------------------- Dropout
 

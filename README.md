@@ -117,6 +117,13 @@ Depois, no seu código: `import torchnim`.
   188–193 fundido) — para isso o kernel certo é a unária vetorizada
   (nova `silu`: `a*sigmoid(a)` 27,2 → **18,3 ms cpu** num kernel
   só). `empty` (sem inicializar, como `torch.empty`) entrou junto.
+  **LayerNorm fundida + RMSNorm (2026-12-30):** LN CPU virou
+  kernel de um passe por linha (fwd e bwd, mu/rstd salvos) em vez
+  de ~8 passes de ops compostas + grafo; `RMSNorm` nova no mesmo
+  desenho (bloco LLM). Bench `benchmarks/bench_ln_cpu.nim`
+  (cpu-time, 4096×1024 f32, host disputado): LN fwd+bwd
+  48,5 → **20,9 ms cpu**, LN inferência 20,8 → **8,4**, RMSNorm
+  fwd+bwd **14,7**, inferência **4,8**. Checksum igual a ~2e-6.
   **Otimizadores CPU (2026-12-30):** Adam/AdamW/SGD eram laço Nim
   escalar (Adam com matemática float64 por elemento); agora são
   kernels C emitidos com `restrict` e variante resolvida fora do
