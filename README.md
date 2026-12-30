@@ -73,9 +73,16 @@ Depois, no seu código: `import torchnim`.
   (tensor cores FP16, `examples/wmma_bench.cu`) mediu **4.276,9 GFLOPS**
   no matmul 1024×1024 na mesma T4; integrado ao backend como
   `tnCudaMatmulWmma` (binding Nim `cuda.tnCudaMatmulWmma`, fallback
-  float32 fora do alinhamento): **2.066,2 GFLOPS** incluindo conversão
-  float→half, erro máx vs float32 de 2e-6. Cache de pesos half e uso
-  no megakernel são as próximas fatias GPU.
+  float32 fora do alinhamento). Com scratch de conversão reusado
+  (sem `cudaMalloc`/`cudaFree` por chamada — era isso que segurava a
+  medição anterior em 2.066,2 GFLOPS), cache explícito de pesos half
+  (`tnCudaHalfCacheCreate/Update/Free` + `tnCudaMatmulWmmaCachedB`) e
+  dispatch automático opt-in (`tnCudaMatmulAuto`, FP16 declarado só
+  em matmul grande e alinhado; `tnCudaMatmul` não muda de precisão),
+  medido na T4 (`examples/wmma_cache_bench.cu`, erro máx vs float32
+  ≤ 2,3e-4): 1024×1024 WMMA **~7.500 GFLOPS**, com cache de pesos
+  **~8.300 GFLOPS**; 2048×2048 com cache **~10.700 GFLOPS** (float32
+  comum: ~450–490). Uso no megakernel é a próxima fatia GPU.
 - **GPT decoder-only** (`torchnim/transformer`, estilo nanoGPT) treinando
   Dom Casmurro em nível de caractere (381.456 caracteres, vocabulário 95,
   821.888 parâmetros): na GPU, validação 4,50 → **2,50 em 400 steps**

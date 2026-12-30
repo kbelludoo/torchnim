@@ -150,7 +150,22 @@ proc isCuda*[T](t: Tensor[T]): bool = t.device == devCuda
 
 proc devPtr[T](t: Tensor[T]): ptr T =
   doAssert t.device == devCuda and t.isContiguous
+  doAssert t.storage.dev != nil,
+    "tensor CUDA com storage já liberado (freeDev/backward)"
   cudabackend.devOffset(t.storage.dev, t.offset)
+
+proc freeDev*[T](t: Tensor[T]) =
+  ## Devolve o storage GPU ao cache do allocator e marca o tensor
+  ## como liberado (uso posterior falha com assert claro, não com
+  ## illegal memory access). Para lote descartável subido com
+  ## `cuda()` a cada step. Views compartilham storage: liberar uma
+  ## libera todas.
+  if t.device == devCuda and t.storage.dev != nil:
+    cudabackend.devFree(t.storage.dev, t.storage.n)
+    t.storage.dev = nil
+  if t.gradDev != nil:
+    cudabackend.devFree(t.gradDev, t.numel)
+    t.gradDev = nil
 
 proc fromDevData[T: float32 | float64](shape: seq[int], dev: ptr T,
                     requiresGrad = false, temp = true): Tensor[T] =
@@ -179,12 +194,15 @@ proc cuda*[T](t: Tensor[T]): Tensor[T] =
   if t.device == devCuda:
     return t
   let src = contiguous(t)
-  # Etapa 9: entrada sem gradiente (lote de dados) e' temporaria e
-  # volta ao cache no backward; sem isso cada lote vazava o storage
-  # GPU (OOM na T4 com dataset 5335x2168). Parametro (requiresGrad)
-  # continua persistente.
+  # Cópia do usuário é persistente (temp=false), com ou sem
+  # gradiente: ela é reusada entre steps (x/y de treino) e o
+  # backward não pode liberar o storage dela. Marcar entrada sem
+  # gradiente como temp fazia o 2º step ler ponteiro nulo
+  # (illegal memory access, achado pelo compute-sanitizer no
+  # test_cuda). Lote descartável: libere com `freeDev` no fim do
+  # step para o buffer voltar ao cache do allocator.
   result = fromDevData[T](src.shape, cudabackend.devUpload(src.data),
-                       src.requiresGrad, temp = not src.requiresGrad)
+                       src.requiresGrad, temp = false)
   result.parents = @[src]
   let outT = result
   result.backwardFn = proc () =

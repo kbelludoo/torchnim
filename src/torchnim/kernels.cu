@@ -487,25 +487,116 @@ void tnCudaMatmulTa(const float* a, const float* g, float* gb, int m,
   matmulKernel<<<blocks, threads>>>(a, g, gb, k, m, n, 1, 0, 1);
 }
 
+// Scratch half reusado entre chamadas (grow-only, sem cudaMalloc/
+// cudaFree por matmul). Mesma premissa do resto do backend: uma
+// stream, chamadas sequenciais do host.
+static half* wmmaScratchA = nullptr;
+static size_t wmmaScratchACap = 0;
+static half* wmmaScratchB = nullptr;
+static size_t wmmaScratchBCap = 0;
+
+static half* wmmaScratch(half** buf, size_t* cap, size_t elems) {
+  if (*cap < elems) {
+    if (*buf) cudaFree(*buf);
+    if (cudaMalloc(buf, elems * sizeof(half)) != cudaSuccess) {
+      *buf = nullptr;
+      *cap = 0;
+      return nullptr;
+    }
+    *cap = elems;
+  }
+  return *buf;
+}
+
+static int wmmaAligned(int m, int k, int n) {
+  return m % 256 == 0 && n % 64 == 0 && k % 16 == 0;
+}
+
 void tnCudaMatmulWmma(const float* a, const float* b, float* o, int m,
                       int k, int n) {
   // Tensor cores FP16; exige m%256==0, n%64==0, k%16==0, senão
   // cai no matmul float32 comum. Conversão float->half em scratch
-  // temporário (correção primeiro; cache de pesos half é fatia
-  // seguinte). Sobrescreve `o` (não acumula).
-  if (m % 256 != 0 || n % 64 != 0 || k % 16 != 0) {
+  // reusado. Sobrescreve `o` (não acumula).
+  if (!wmmaAligned(m, k, n)) {
     tnCudaMatmul(a, b, o, m, k, n);
     return;
   }
-  half *ha, *hb;
-  cudaMalloc(&ha, (size_t)m * k * sizeof(half));
-  cudaMalloc(&hb, (size_t)k * n * sizeof(half));
+  half* ha = wmmaScratch(&wmmaScratchA, &wmmaScratchACap, (size_t)m * k);
+  half* hb = wmmaScratch(&wmmaScratchB, &wmmaScratchBCap, (size_t)k * n);
+  if (!ha || !hb) {
+    tnCudaMatmul(a, b, o, m, k, n);
+    return;
+  }
   floatToHalfKernel<<<(m * k + 255) / 256, 256>>>(a, ha, m * k);
   floatToHalfKernel<<<(k * n + 255) / 256, 256>>>(b, hb, k * n);
   dim3 grid(m / 256, n / 64);
   wmmaMatmulKernel<<<grid, 128>>>(ha, hb, o, m, n, k);
-  cudaFree(ha);
-  cudaFree(hb);
+}
+
+// Cache explícito de pesos half: converte B [k,n] uma vez e reusa em
+// matmuls repetidos (inferência/treino com peso fixo entre updates).
+// Handle opaco; quem cria libera com tnCudaHalfCacheFree. Se o peso
+// mudar, tnCudaHalfCacheUpdate reconverte no mesmo buffer — sem
+// cache implícito por ponteiro, que reusaria peso velho em silêncio.
+struct TnHalfCache {
+  half* data;
+  int k, n;
+};
+
+void* tnCudaHalfCacheCreate(const float* b, int k, int n) {
+  if (!b || k <= 0 || n <= 0) return nullptr;
+  TnHalfCache* c = new TnHalfCache();
+  c->k = k;
+  c->n = n;
+  if (cudaMalloc(&c->data, (size_t)k * n * sizeof(half)) != cudaSuccess) {
+    delete c;
+    return nullptr;
+  }
+  floatToHalfKernel<<<(k * n + 255) / 256, 256>>>(b, c->data, k * n);
+  return c;
+}
+
+int tnCudaHalfCacheUpdate(void* cache, const float* b) {
+  TnHalfCache* c = (TnHalfCache*)cache;
+  if (!c || !b) return -1;
+  floatToHalfKernel<<<(c->k * c->n + 255) / 256, 256>>>(b, c->data,
+                                                         c->k * c->n);
+  return 0;
+}
+
+void tnCudaHalfCacheFree(void* cache) {
+  TnHalfCache* c = (TnHalfCache*)cache;
+  if (!c) return;
+  cudaFree(c->data);
+  delete c;
+}
+
+// A [m,k] float32 @ B cacheado half -> o [m,n]. Retorna 0 em sucesso,
+// -1 se cache/dimensões/alinhamento não batem (sem escrever em `o`:
+// não há B float32 aqui para cair no caminho comum).
+int tnCudaMatmulWmmaCachedB(const float* a, const void* cacheB, float* o,
+                            int m, int k, int n) {
+  const TnHalfCache* c = (const TnHalfCache*)cacheB;
+  if (!c || c->k != k || c->n != n || !wmmaAligned(m, k, n)) return -1;
+  half* ha = wmmaScratch(&wmmaScratchA, &wmmaScratchACap, (size_t)m * k);
+  if (!ha) return -1;
+  floatToHalfKernel<<<(m * k + 255) / 256, 256>>>(a, ha, m * k);
+  dim3 grid(m / 256, n / 64);
+  wmmaMatmulKernel<<<grid, 128>>>(ha, c->data, o, m, n, k);
+  return 0;
+}
+
+// Dispatch automático OPT-IN: matmul grande e alinhado vai pros
+// tensor cores FP16 (precisão menor, declarada); o resto fica no
+// float32 comum. tnCudaMatmul não muda de semântica.
+void tnCudaMatmulAuto(const float* a, const float* b, float* o, int m,
+                      int k, int n) {
+  long long macs = (long long)m * k * n;
+  if (wmmaAligned(m, k, n) && macs >= 16777216LL) {
+    tnCudaMatmulWmma(a, b, o, m, k, n);
+  } else {
+    tnCudaMatmul(a, b, o, m, k, n);
+  }
 }
 
 void tnCudaReduceLast(const float* a, float* o, int rows, int last,

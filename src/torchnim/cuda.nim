@@ -251,6 +251,11 @@ type
   SoftmaxFn[T] = proc (a, o: ptr T, rows, last: cint) {.cdecl.}
   SoftmaxBwdFn[T] = proc (o, g, ga: ptr T, rows, last: cint) {.cdecl.}
   MatmulFn[T] = proc (a, b, o: ptr T, m, k, n: cint) {.cdecl.}
+  HalfCacheCreateFn = proc (b: ptr float32, k, n: cint): pointer {.cdecl.}
+  HalfCacheUpdateFn = proc (cache: pointer, b: ptr float32): cint {.cdecl.}
+  HalfCacheFreeFn = proc (cache: pointer) {.cdecl.}
+  MatmulCachedBFn = proc (a: ptr float32, cacheB: pointer, o: ptr float32,
+                          m, k, n: cint): cint {.cdecl.}
   ReduceLastFn[T] = proc (a, o: ptr T, rows, last: cint,
                        scale: T) {.cdecl.}
   ReduceAllFn[T] = proc (a, o: ptr T, n: cint, scale: T) {.cdecl.}
@@ -310,6 +315,11 @@ var
   pMatmulTa32: MatmulFn[float32]
   pMatmulTa64: MatmulFn[float64]
   pMatmulWmma32: MatmulFn[float32]
+  pMatmulAuto32: MatmulFn[float32]
+  pHalfCacheCreate: HalfCacheCreateFn
+  pHalfCacheUpdate: HalfCacheUpdateFn
+  pHalfCacheFree: HalfCacheFreeFn
+  pMatmulWmmaCachedB: MatmulCachedBFn
   pReduceLast32: ReduceLastFn[float32]
   pReduceLast64: ReduceLastFn[float64]
   pReduceAll32: ReduceAllFn[float32]
@@ -386,6 +396,11 @@ proc requireKernels() =
   pMatmulTa32 = sym[MatmulFn[float32]]("tnCudaMatmulTa")
   pMatmulTa64 = sym[MatmulFn[float64]]("tnCudaMatmulTaF64")
   pMatmulWmma32 = sym[MatmulFn[float32]]("tnCudaMatmulWmma")
+  pMatmulAuto32 = sym[MatmulFn[float32]]("tnCudaMatmulAuto")
+  pHalfCacheCreate = sym[HalfCacheCreateFn]("tnCudaHalfCacheCreate")
+  pHalfCacheUpdate = sym[HalfCacheUpdateFn]("tnCudaHalfCacheUpdate")
+  pHalfCacheFree = sym[HalfCacheFreeFn]("tnCudaHalfCacheFree")
+  pMatmulWmmaCachedB = sym[MatmulCachedBFn]("tnCudaMatmulWmmaCachedB")
   pReduceLast32 = sym[ReduceLastFn[float32]]("tnCudaReduceLast")
   pReduceLast64 = sym[ReduceLastFn[float64]]("tnCudaReduceLastF64")
   pReduceAll32 = sym[ReduceAllFn[float32]]("tnCudaReduceAll")
@@ -453,12 +468,64 @@ proc tnCudaMatmul*[T](a, b, o: ptr T, m, k, n: cint) =
 
 proc tnCudaMatmulWmma*(a, b, o: ptr float32, m, k, n: cint) =
   ## Tensor cores FP16 (sobrescreve `o`); .so antigo sem o símbolo
-  ## cai no matmul float32 comum.
+  ## cai no matmul float32 comum. O scratch de conversão é
+  ## compartilhado: chamadas WMMA devem ser sequenciais numa única
+  ## stream (premissa de todo o backend); concorrência entre
+  ## threads/streams corrompe o scratch.
   requireKernels()
   if pMatmulWmma32 != nil:
     pMatmulWmma32(a, b, o, m, k, n)
   else:
     pMatmul32(a, b, o, m, k, n)
+
+proc tnCudaMatmulAuto*(a, b, o: ptr float32, m, k, n: cint) =
+  ## Dispatch automático OPT-IN: matmul grande e alinhado
+  ## (m%256, n%64, k%16, m*k*n >= 16.777.216) vai pros tensor cores
+  ## FP16, com precisão menor declarada; o resto fica no float32
+  ## comum. `tnCudaMatmul` não muda de semântica.
+  requireKernels()
+  if pMatmulAuto32 != nil:
+    pMatmulAuto32(a, b, o, m, k, n)
+  elif m mod 256 == 0 and n mod 64 == 0 and k mod 16 == 0 and
+       int64(m) * int64(k) * int64(n) >= 16777216'i64:
+    tnCudaMatmulWmma(a, b, o, m, k, n)
+  else:
+    pMatmul32(a, b, o, m, k, n)
+
+proc tnCudaHalfCacheCreate*(b: ptr float32, k, n: cint): pointer =
+  ## Converte o peso B [k,n] (device) para half uma vez e devolve o
+  ## handle do cache. Libere com `tnCudaHalfCacheFree`. IOError se o
+  ## .so é antigo ou a alocação falhou.
+  requireKernels()
+  if pHalfCacheCreate == nil:
+    raise newException(IOError,
+      "tnCudaHalfCacheCreate ausente: recompile libtorchnim_cuda.so")
+  result = pHalfCacheCreate(b, k, n)
+  if result == nil:
+    raise newException(IOError, "tnCudaHalfCacheCreate falhou")
+
+proc tnCudaHalfCacheUpdate*(cache: pointer, b: ptr float32) =
+  ## Reconverte B no mesmo cache (peso mudou entre chamadas).
+  requireKernels()
+  if pHalfCacheUpdate == nil or pHalfCacheUpdate(cache, b) != 0:
+    raise newException(IOError, "tnCudaHalfCacheUpdate falhou")
+
+proc tnCudaHalfCacheFree*(cache: pointer) =
+  requireKernels()
+  if pHalfCacheFree != nil:
+    pHalfCacheFree(cache)
+
+proc tnCudaMatmulWmmaCachedB*(a: ptr float32, cacheB: pointer,
+                              o: ptr float32, m, k, n: cint) =
+  ## A [m,k] @ B cacheado half -> o [m,n], tensor cores FP16.
+  ## IOError se dimensões/alinhamento não batem com o cache.
+  requireKernels()
+  if pMatmulWmmaCachedB == nil:
+    raise newException(IOError,
+      "tnCudaMatmulWmmaCachedB ausente: recompile libtorchnim_cuda.so")
+  if pMatmulWmmaCachedB(a, cacheB, o, m, k, n) != 0:
+    raise newException(IOError,
+      "tnCudaMatmulWmmaCachedB: cache/dimensões/alinhamento inválidos")
 
 proc tnCudaMatmulTb*[T](g, b, ga: ptr T, m, k, n: cint) =
   requireKernels(); (when T is float64: pMatmulTb64 else: pMatmulTb32)(g, b, ga, m, k, n)
