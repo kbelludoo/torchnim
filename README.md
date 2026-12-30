@@ -249,6 +249,9 @@ Depois, no seu código: `import torchnim`.
   transpose 1024² `sum(y*y)` fwd+bwd 242 → **20 cpu_ms**,
   permute 32×128×64 61 → **5**, expand+sum 669 → **137**,
   checksum idêntico.
+  **logSoftmax CPU (2026-12-30):** fundido um passe/linha com
+  probs guardadas pro backward: 4096×1024 fwd+bwd 51 → **33
+  cpu_ms**.
   **Treino ternário (2026-12-30):** quantizar o peso era laço
   escalar float64 + cópia do tensor (~24,9 cpu_ms num 1024²) e o
   STE era grafo de ops compostas: step BitLinear 64×1024×1024

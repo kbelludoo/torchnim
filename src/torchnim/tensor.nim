@@ -1909,6 +1909,96 @@ static void NAME##_bwd(const T* probs, const int* targets, \
 TN_CE(float, tn_ce_f32, tn_softmax_exp_f32, logf)
 TN_CE(double, tn_ce_f64, tn_softmax_exp_f64, log)
 
+/* logSoftmax fundido CPU: um passe por linha (max, exp vetorizado
+   via tn_softmax_exp, logsumexp) e backward com probs
+   recomputadas do y (exp(y)). A composicao de ops custava
+   ~51 cpu_ms num 4096x1024 fwd+bwd. */
+#define TN_LOGSOFTMAX(T, NAME, EXPROW, EXP, LOG) \
+typedef struct { \
+  const T* x; T* y; T* probs; const T* g; T* gx; \
+  int rows, cols, chunk; \
+} NAME##_ctx; \
+static void NAME##_fwd_rows(const T* x, T* y, T* probs, int r0, int r1, \
+                            int cols) { \
+  for (int r = r0; r < r1; r++) { \
+    const T* xr = x + (long)r * cols; \
+    T* yr = y + (long)r * cols; \
+    T mx = xr[0]; \
+    for (int j = 1; j < cols; j++) if (xr[j] > mx) mx = xr[j]; \
+    T* pr = probs + (long)r * cols; \
+    EXPROW(xr, pr, cols, mx); \
+    T total = 0; \
+    for (int j = 0; j < cols; j++) total += pr[j]; \
+    T lse = mx + LOG(total); \
+    T inv = (T)1 / total; \
+    for (int j = 0; j < cols; j++) { \
+      pr[j] *= inv; \
+      yr[j] = xr[j] - lse; \
+    } \
+  } \
+} \
+static void NAME##_bwd_rows(const T* probs, const T* g, T* gx, \
+                            int r0, int r1, int cols) { \
+  for (int r = r0; r < r1; r++) { \
+    const T* pr = probs + (long)r * cols; \
+    const T* gr = g + (long)r * cols; \
+    T* gxr = gx + (long)r * cols; \
+    T sg = 0; \
+    for (int j = 0; j < cols; j++) sg += gr[j]; \
+    for (int j = 0; j < cols; j++) \
+      gxr[j] += gr[j] - pr[j] * sg; \
+  } \
+} \
+static void NAME##_fwd_task(void* vctx, int task) { \
+  NAME##_ctx* c = (NAME##_ctx*)vctx; \
+  int begin = task * c->chunk; \
+  int end = begin + c->chunk < c->rows ? begin + c->chunk \
+                                       : c->rows; \
+  if (begin < end) \
+    NAME##_fwd_rows(c->x, c->y, c->probs, begin, end, c->cols); \
+} \
+static void NAME##_bwd_task(void* vctx, int task) { \
+  NAME##_ctx* c = (NAME##_ctx*)vctx; \
+  int begin = task * c->chunk; \
+  int end = begin + c->chunk < c->rows ? begin + c->chunk \
+                                       : c->rows; \
+  if (begin < end) \
+    NAME##_bwd_rows(c->probs, c->g, c->gx, begin, end, c->cols); \
+} \
+static void NAME##_fwd(const T* x, T* y, T* probs, int rows, int cols) { \
+  long long elems = (long long)rows * cols; \
+  if (elems < 2097152 || tn_gemm_threads() <= 1 || \
+      !tn_ew_threads_ok()) { \
+    NAME##_fwd_rows(x, y, probs, 0, rows, cols); \
+    return; \
+  } \
+  NAME##_ctx c; \
+  c.x = x; c.y = y; c.probs = probs; c.rows = rows; c.cols = cols; \
+  int want = tn_gemm_threads() * 2; \
+  c.chunk = (rows + want - 1) / want; \
+  if (c.chunk < 1) c.chunk = 1; \
+  tn_parfor(NAME##_fwd_task, &c, (rows + c.chunk - 1) / c.chunk, \
+            elems); \
+} \
+static void NAME##_bwd(const T* probs, const T* g, T* gx, int rows, \
+                       int cols) { \
+  long long elems = (long long)rows * cols; \
+  if (elems < 2097152 || tn_gemm_threads() <= 1 || \
+      !tn_ew_threads_ok()) { \
+    NAME##_bwd_rows(probs, g, gx, 0, rows, cols); \
+    return; \
+  } \
+  NAME##_ctx c; \
+  c.probs = probs; c.g = g; c.gx = gx; c.rows = rows; c.cols = cols; \
+  int want = tn_gemm_threads() * 2; \
+  c.chunk = (rows + want - 1) / want; \
+  if (c.chunk < 1) c.chunk = 1; \
+  tn_parfor(NAME##_bwd_task, &c, (rows + c.chunk - 1) / c.chunk, \
+            elems); \
+}
+TN_LOGSOFTMAX(float, tn_logsoftmax_f32, tn_softmax_exp_f32, expf, logf)
+TN_LOGSOFTMAX(double, tn_logsoftmax_f64, tn_softmax_exp_f64, exp, log)
+
 #if defined(__AVX2__) && !defined(_MSC_VER)
 #include <immintrin.h>
 /* Transposta f32 8x8 com shuffles (dst = src^T, matrizes
@@ -4204,8 +4294,50 @@ proc tnCeBwdF64(probs: ptr UncheckedArray[float64],
                 gx: ptr UncheckedArray[float64], coef: float64,
                 rows, cols: cint) {.importc: "tn_ce_f64_bwd", nodecl.}
 
+proc tnLogSoftmaxFwdF32(x, y, probs: ptr UncheckedArray[float32],
+                        rows, cols: cint)
+  {.importc: "tn_logsoftmax_f32_fwd", nodecl.}
+proc tnLogSoftmaxFwdF64(x, y, probs: ptr UncheckedArray[float64],
+                        rows, cols: cint)
+  {.importc: "tn_logsoftmax_f64_fwd", nodecl.}
+proc tnLogSoftmaxBwdF32(probs, g, gx: ptr UncheckedArray[float32],
+                        rows, cols: cint)
+  {.importc: "tn_logsoftmax_f32_bwd", nodecl.}
+proc tnLogSoftmaxBwdF64(probs, g, gx: ptr UncheckedArray[float64],
+                        rows, cols: cint)
+  {.importc: "tn_logsoftmax_f64_bwd", nodecl.}
+
 proc logSoftmax*[T](a: Tensor[T], dim = -1): Tensor[T] =
   ## Estável: subtrai o max antes do exp (o gradiente do max cancela).
+  ## Última dim em CPU contígua: kernel fundido um passe/linha.
+  if a.device == devCpu and a.isContiguous and a.ndim >= 1 and
+     normalizeDim(dim, a.ndim) == a.ndim - 1:
+    let cols = a.shape[^1]
+    let rows = a.numel div cols
+    var data = newSeqUninit[T](a.numel)
+    var probs = newSeqUninit[T](a.numel)
+    when T is float32:
+      tnLogSoftmaxFwdF32(a.dataPtr,
+        cast[ptr UncheckedArray[T]](addr data[0]),
+        cast[ptr UncheckedArray[T]](addr probs[0]),
+        rows.cint, cols.cint)
+    else:
+      tnLogSoftmaxFwdF64(a.dataPtr,
+        cast[ptr UncheckedArray[T]](addr data[0]),
+        cast[ptr UncheckedArray[T]](addr probs[0]),
+        rows.cint, cols.cint)
+    result = fromData(a.shape, data, a.requiresGrad)
+    attachGraph(result, [a]):
+      if a.requiresGrad:
+        when T is float32:
+          tnLogSoftmaxBwdF32(
+            cast[ptr UncheckedArray[T]](addr probs[0]),
+            gradAddr(outT), gradAddr(a), rows.cint, cols.cint)
+        else:
+          tnLogSoftmaxBwdF64(
+            cast[ptr UncheckedArray[T]](addr probs[0]),
+            gradAddr(outT), gradAddr(a), rows.cint, cols.cint)
+    return result
   let shifted = a - max(a, dim, keepdim = true)
   shifted - log(sum(exp(shifted), dim, keepdim = true))
 
