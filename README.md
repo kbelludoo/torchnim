@@ -232,6 +232,8 @@ Depois, no seu código: `import torchnim`.
   3,8–7,8 vs 0,24–0,30 cpu_ms; 32³: 0,025–0,029 vs 0,002. Laço
   Nim puro não vetoriza/bloqueia como o microkernel; compile-time
   ganha em fusão elementwise (template), não em matmul ingênuo.
+  **MSE CPU (2026-12-30):** fundido com parciais por tarefa:
+  4096×1024 fwd+bwd 127 → **5,9 cpu_ms**, checksum idêntico.
   **Treino ternário (2026-12-30):** quantizar o peso era laço
   escalar float64 + cópia do tensor (~24,9 cpu_ms num 1024²) e o
   STE era grafo de ops compostas: step BitLinear 64×1024×1024

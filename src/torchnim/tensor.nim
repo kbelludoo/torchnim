@@ -3566,7 +3566,7 @@ proc matmul*[T](a, b: Tensor[T]): Tensor[T] =
     let k = a.shape[1]
     doAssert b.shape[0] == k
     let n = b.shape[1]
-    var data = newSeq[T](m * n)
+    var data = newSeq[T](m * n)  # kernel acumula em alguns caminhos
     let ap = cast[ptr UncheckedArray[T]](addr a.storage.data[a.offset])
     let bp = cast[ptr UncheckedArray[T]](addr b.storage.data[b.offset])
     let op = cast[ptr UncheckedArray[T]](addr data[0])
@@ -3669,11 +3669,143 @@ proc matmul*[T](a, b: Tensor[T]): Tensor[T] =
               b.grad[bGradBase + kk * n + j] +=
                 aik * outT.grad[oBase + i * n + j]
 
+{.emit: """
+
+/* MSE fundido CPU: soma de quadrados com parciais por tarefa +
+   backward axpy. O laco Nim escalar com getFlat custava
+   ~116 cpu_ms num 4096x1024 fwd+bwd. */
+#include <stdlib.h>
+typedef void (*tn_task_fn)(void* ctx, int task);
+void tn_parfor(tn_task_fn fn, void* ctx, int ntasks, long long work);
+int tn_gemm_threads(void);
+#define TN_MSE(T, NAME) \
+typedef struct { \
+  const T* a; const T* b; T* ga; double* partials; \
+  long n; long chunk; double coef; \
+} NAME##_ctx; \
+static double NAME##_range(const T* a, const T* b, long begin, \
+                           long end) { \
+  double s0 = 0, s1 = 0, s2 = 0, s3 = 0; \
+  long i = begin; \
+  for (; i + 4 <= end; i += 4) { \
+    double d0 = (double)a[i] - b[i]; \
+    double d1 = (double)a[i+1] - b[i+1]; \
+    double d2 = (double)a[i+2] - b[i+2]; \
+    double d3 = (double)a[i+3] - b[i+3]; \
+    s0 += d0*d0; s1 += d1*d1; s2 += d2*d2; s3 += d3*d3; \
+  } \
+  for (; i < end; i++) { \
+    double d = (double)a[i] - b[i]; \
+    s0 += d*d; \
+  } \
+  return (s0 + s1) + (s2 + s3); \
+} \
+static void NAME##_fwd_task(void* vctx, int task) { \
+  NAME##_ctx* c = (NAME##_ctx*)vctx; \
+  long begin = (long)task * c->chunk; \
+  long end = begin + c->chunk < c->n ? begin + c->chunk : c->n; \
+  c->partials[task] = begin < end \
+    ? NAME##_range(c->a, c->b, begin, end) : 0; \
+} \
+static void NAME##_bwd_range(const T* a, const T* b, T* ga, \
+                             double coef, long begin, long end) { \
+  for (long i = begin; i < end; i++) \
+    ga[i] += (T)(coef * ((double)a[i] - b[i])); \
+} \
+static void NAME##_bwd_task(void* vctx, int task) { \
+  NAME##_ctx* c = (NAME##_ctx*)vctx; \
+  long begin = (long)task * c->chunk; \
+  long end = begin + c->chunk < c->n ? begin + c->chunk : c->n; \
+  if (begin < end) \
+    NAME##_bwd_range(c->a, c->b, c->ga, c->coef, begin, end); \
+} \
+static int NAME##_ntasks(long n, long* chunk_out) { \
+  const char* e = getenv("TORCHNIM_EW_THREADS"); \
+  if (n < 2097152 || tn_gemm_threads() <= 1 || \
+      (e && e[0] == '0')) { \
+    *chunk_out = n; \
+    return 1; \
+  } \
+  int want = tn_gemm_threads() * 2; \
+  long chunk = (n + want - 1) / want; \
+  if (chunk < 1) chunk = 1; \
+  *chunk_out = chunk; \
+  return (int)((n + chunk - 1) / chunk); \
+} \
+static double NAME##_fwd(const T* a, const T* b, long n, \
+                         double* partials, int max_tasks) { \
+  long chunk; \
+  int ntasks = NAME##_ntasks(n, &chunk); \
+  if (ntasks > max_tasks) ntasks = max_tasks; \
+  NAME##_ctx c; \
+  c.a = a; c.b = b; c.partials = partials; c.n = n; \
+  c.chunk = (n + ntasks - 1) / ntasks; \
+  if (ntasks == 1) \
+    return NAME##_range(a, b, 0, n); \
+  tn_parfor(NAME##_fwd_task, &c, ntasks, n); \
+  double total = 0; \
+  for (int t = 0; t < ntasks; t++) total += partials[t]; \
+  return total; \
+} \
+static void NAME##_bwd(const T* a, const T* b, T* ga, \
+                       double coef, long n) { \
+  long chunk; \
+  int ntasks = NAME##_ntasks(n, &chunk); \
+  if (ntasks == 1) { \
+    NAME##_bwd_range(a, b, ga, coef, 0, n); \
+    return; \
+  } \
+  NAME##_ctx c; \
+  c.a = a; c.b = b; c.ga = ga; c.coef = coef; c.n = n; \
+  c.chunk = chunk; \
+  tn_parfor(NAME##_bwd_task, &c, ntasks, n); \
+}
+TN_MSE(float, tn_mse_f32)
+TN_MSE(double, tn_mse_f64)
+""".}
+
+proc tnMseFwdF32(a, b: ptr UncheckedArray[float32], n: clong,
+                 partials: ptr UncheckedArray[float64],
+                 maxTasks: cint): float64
+  {.importc: "tn_mse_f32_fwd", nodecl.}
+proc tnMseFwdF64(a, b: ptr UncheckedArray[float64], n: clong,
+                 partials: ptr UncheckedArray[float64],
+                 maxTasks: cint): float64
+  {.importc: "tn_mse_f64_fwd", nodecl.}
+proc tnMseBwdF32(a, b, ga: ptr UncheckedArray[float32],
+                 coef: float64, n: clong)
+  {.importc: "tn_mse_f32_bwd", nodecl.}
+proc tnMseBwdF64(a, b, ga: ptr UncheckedArray[float64],
+                 coef: float64, n: clong)
+  {.importc: "tn_mse_f64_bwd", nodecl.}
+
 proc mseLoss*[T](pred, target: Tensor[T]): Tensor[T] =
   doAssert pred.shape == target.shape
   if pred.device == devCuda:
     let diff = pred - target
     return mean(diff * diff)
+  if pred.isContiguous and target.isContiguous:
+    var partials = newSeq[float64](64)
+    let total = when T is float32:
+        tnMseFwdF32(pred.dataPtr, target.dataPtr, pred.numel.clong,
+          cast[ptr UncheckedArray[float64]](addr partials[0]), 64)
+      else:
+        tnMseFwdF64(pred.dataPtr, target.dataPtr, pred.numel.clong,
+          cast[ptr UncheckedArray[float64]](addr partials[0]), 64)
+    result = fromData(newSeq[int](),
+                      @[T(total / pred.numel.float64)],
+                      pred.requiresGrad)
+    attachGraph(result, [pred]):
+      if pred.requiresGrad:
+        let coef = float64(outT.grad[0]) * 2.0 /
+                   pred.numel.float64
+        when T is float32:
+          tnMseBwdF32(pred.dataPtr, target.dataPtr, gradAddr(pred),
+                      coef, pred.numel.clong)
+        else:
+          tnMseBwdF64(pred.dataPtr, target.dataPtr, gradAddr(pred),
+                      coef, pred.numel.clong)
+    return result
   var s = 0.0
   for i in 0 ..< pred.numel:
     let d = float64(pred.getFlat(i) - target.getFlat(i))
