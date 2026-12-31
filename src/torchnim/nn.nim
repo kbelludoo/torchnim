@@ -679,6 +679,145 @@ static int tn_pool_par_ok(long long elems) {
   if (e && e[0] == '0') return 0;
   return elems >= 262144 && tn_gemm_threads() > 1;
 }
+#ifdef TN_NN_AVX2
+/* Pool k2/s2 f32 vetorizado: desentrelaça pares even/odd.
+   Empate no max: primeiro vence (comparacoes estritas na ordem
+   (0,0),(0,1),(1,0),(1,1)). */
+static void tn_pool2_f32_fwd_slices(const float* x, float* y,
+    int* arg, int s0, int s1, int h, int w, int hout, int wout,
+    int is_max) {
+  for (int s = s0; s < s1; s++) {
+    const float* xs = x + (long)s * h * w;
+    float* ys = y + (long)s * hout * wout;
+    int* args = arg + (long)s * hout * wout;
+    for (int ho = 0; ho < hout; ho++) {
+      const float* r0 = xs + (long)(2 * ho) * w;
+      const float* r1 = r0 + w;
+      float* yr = ys + (long)ho * wout;
+      int* ar = args + (long)ho * wout;
+      int wo = 0;
+      for (; wo + 8 <= wout; wo += 8) {
+        __m256 a0 = _mm256_loadu_ps(r0 + 2 * wo);
+        __m256 a1 = _mm256_loadu_ps(r0 + 2 * wo + 8);
+        __m256 b0 = _mm256_loadu_ps(r1 + 2 * wo);
+        __m256 b1 = _mm256_loadu_ps(r1 + 2 * wo + 8);
+        __m256 e0 = _mm256_shuffle_ps(a0, a1, 0x88);
+        __m256 o0 = _mm256_shuffle_ps(a0, a1, 0xDD);
+        __m256 e1 = _mm256_shuffle_ps(b0, b1, 0x88);
+        __m256 o1 = _mm256_shuffle_ps(b0, b1, 0xDD);
+        e0 = _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(e0), 0xD8));
+        o0 = _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(o0), 0xD8));
+        e1 = _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(e1), 0xD8));
+        o1 = _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(o1), 0xD8));
+        if (is_max) {
+          __m256 best = e0;
+          __m256i bidx = _mm256_setzero_si256();
+          __m256 m1 = _mm256_cmp_ps(o0, best, _CMP_GT_OQ);
+          best = _mm256_blendv_ps(best, o0, m1);
+          bidx = _mm256_blendv_epi8(bidx,
+                   _mm256_set1_epi32(1),
+                   _mm256_castps_si256(m1));
+          __m256 m2 = _mm256_cmp_ps(e1, best, _CMP_GT_OQ);
+          best = _mm256_blendv_ps(best, e1, m2);
+          bidx = _mm256_blendv_epi8(bidx,
+                   _mm256_set1_epi32(w),
+                   _mm256_castps_si256(m2));
+          __m256 m3 = _mm256_cmp_ps(o1, best, _CMP_GT_OQ);
+          best = _mm256_blendv_ps(best, o1, m3);
+          bidx = _mm256_blendv_epi8(bidx,
+                   _mm256_set1_epi32(w + 1),
+                   _mm256_castps_si256(m3));
+          _mm256_storeu_ps(yr + wo, best);
+          __m256i base = _mm256_add_epi32(
+            _mm256_set1_epi32(2 * ho * w + 2 * wo),
+            _mm256_mullo_epi32(
+              _mm256_setr_epi32(0,1,2,3,4,5,6,7),
+              _mm256_set1_epi32(2)));
+          _mm256_storeu_si256((__m256i*)(ar + wo),
+                              _mm256_add_epi32(base, bidx));
+        } else {
+          __m256 total = _mm256_add_ps(_mm256_add_ps(e0, o0),
+                                       _mm256_add_ps(e1, o1));
+          _mm256_storeu_ps(yr + wo,
+            _mm256_mul_ps(total, _mm256_set1_ps(0.25f)));
+        }
+      }
+      for (; wo < wout; wo++) {
+        float v0 = r0[2 * wo], v1 = r0[2 * wo + 1];
+        float v2 = r1[2 * wo], v3 = r1[2 * wo + 1];
+        if (is_max) {
+          float best = v0; int bi = 0;
+          if (v1 > best) { best = v1; bi = 1; }
+          if (v2 > best) { best = v2; bi = w; }
+          if (v3 > best) { best = v3; bi = w + 1; }
+          yr[wo] = best;
+          ar[wo] = 2 * ho * w + 2 * wo + bi;
+        } else {
+          yr[wo] = (v0 + v1 + v2 + v3) * 0.25f;
+        }
+      }
+    }
+  }
+}
+static void tn_pool2_f32_bwd_slices(const float* g, const int* arg,
+    float* gx, int s0, int s1, int h, int w, int hout, int wout,
+    int is_max) {
+  for (int s = s0; s < s1; s++) {
+    const float* gs = g + (long)s * hout * wout;
+    float* gxs = gx + (long)s * h * w;
+    if (is_max) {
+      const int* args = arg + (long)s * hout * wout;
+      for (int i = 0; i < hout * wout; i++)
+        gxs[args[i]] += gs[i];
+    } else {
+      for (int ho = 0; ho < hout; ho++) {
+        const float* gr = gs + (long)ho * wout;
+        float* gx0 = gxs + (long)(2 * ho) * w;
+        float* gx1 = gx0 + w;
+        int wo = 0;
+        for (; wo + 8 <= wout; wo += 8) {
+          __m256 gv = _mm256_mul_ps(_mm256_loadu_ps(gr + wo),
+                                    _mm256_set1_ps(0.25f));
+          __m256 lo = _mm256_unpacklo_ps(gv, gv);
+          __m256 hi = _mm256_unpackhi_ps(gv, gv);
+          __m256 d0 = _mm256_permute2f128_ps(lo, hi, 0x20);
+          __m256 d1 = _mm256_permute2f128_ps(lo, hi, 0x31);
+          _mm256_storeu_ps(gx0 + 2 * wo, _mm256_add_ps(
+            _mm256_loadu_ps(gx0 + 2 * wo), d0));
+          _mm256_storeu_ps(gx0 + 2 * wo + 8, _mm256_add_ps(
+            _mm256_loadu_ps(gx0 + 2 * wo + 8), d1));
+          _mm256_storeu_ps(gx1 + 2 * wo, _mm256_add_ps(
+            _mm256_loadu_ps(gx1 + 2 * wo), d0));
+          _mm256_storeu_ps(gx1 + 2 * wo + 8, _mm256_add_ps(
+            _mm256_loadu_ps(gx1 + 2 * wo + 8), d1));
+        }
+        for (; wo < wout; wo++) {
+          float gv = gr[wo] * 0.25f;
+          gx0[2 * wo] += gv; gx0[2 * wo + 1] += gv;
+          gx1[2 * wo] += gv; gx1[2 * wo + 1] += gv;
+        }
+      }
+    }
+  }
+}
+#define TN_POOL2_FWD_HOOK(T) \
+  if (sizeof(T) == 4 && kernel == 2 && stride == 2 && \
+      w == 2 * wout && h == 2 * hout) { \
+    tn_pool2_f32_fwd_slices((const float*)x, (float*)y, arg, \
+                            s0, s1, h, w, hout, wout, is_max); \
+    return; \
+  }
+#define TN_POOL2_BWD_HOOK(T) \
+  if (sizeof(T) == 4 && kernel == 2 && stride == 2 && \
+      w == 2 * wout && h == 2 * hout) { \
+    tn_pool2_f32_bwd_slices((const float*)g, arg, (float*)gx, \
+                            s0, s1, h, w, hout, wout, is_max); \
+    return; \
+  }
+#else
+#define TN_POOL2_FWD_HOOK(T)
+#define TN_POOL2_BWD_HOOK(T)
+#endif
 #define TN_POOL(T, NAME) \
 typedef struct { \
   const T* x; T* y; int* arg; const T* g; T* gx; \
@@ -688,6 +827,7 @@ static void NAME##_fwd_slices(const T* x, T* y, int* arg, \
                               int s0, int s1, int h, int w, \
                               int hout, int wout, int kernel, \
                               int stride, int is_max) { \
+  TN_POOL2_FWD_HOOK(T) \
   for (int s = s0; s < s1; s++) { \
     const T* xs = x + (long)s * h * w; \
     T* ys = y + (long)s * hout * wout; \
@@ -721,6 +861,7 @@ static void NAME##_bwd_slices(const T* g, const int* arg, T* gx, \
                               int s0, int s1, int h, int w, \
                               int hout, int wout, int kernel, \
                               int stride, int is_max) { \
+  TN_POOL2_BWD_HOOK(T) \
   for (int s = s0; s < s1; s++) { \
     const T* gs = g + (long)s * hout * wout; \
     T* gxs = gx + (long)s * h * w; \
