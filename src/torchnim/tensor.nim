@@ -1016,21 +1016,22 @@ static int tn_no_nt(void) {
   if (cached < 0) cached = getenv("TORCHNIM_NO_NT") ? 1 : 0;
   return cached;
 }
-static void tn_bin_f32_nt(int op, const float* a, const float* b,
-                          float* o, int n);
-static void tn_bin_f64_nt(int op, const double* a, const double* b,
-                          double* o, int n);
+static void tn_bin_f32_nt(int op, int mode, const float* a,
+                          const float* b, float* o, int n, int mod);
+static void tn_bin_f64_nt(int op, int mode, const double* a,
+                          const double* b, double* o, int n, int mod);
 #define TN_BIN(T, NAME) \
 static void NAME(int op, int mode, const T* __restrict__ a, \
                  const T* __restrict__ b, T* __restrict__ o, \
                  int n, int mod) { \
-  if (mode == 0 && n >= 1048576 && !tn_no_nt()) { \
+  if (n >= 1048576 && !tn_no_nt() && \
+      (mode == 0 || mod % (sizeof(T) == 4 ? 8 : 4) == 0)) { \
     if (sizeof(T) == 4) \
-      tn_bin_f32_nt(op, (const float*)a, (const float*)b, \
-                    (float*)o, n); \
+      tn_bin_f32_nt(op, mode, (const float*)a, (const float*)b, \
+                    (float*)o, n, mod); \
     else \
-      tn_bin_f64_nt(op, (const double*)a, (const double*)b, \
-                    (double*)o, n); \
+      tn_bin_f64_nt(op, mode, (const double*)a, (const double*)b, \
+                    (double*)o, n, mod); \
     return; \
   } \
   switch (op) { \
@@ -1172,7 +1173,16 @@ TN_UNARY_SCALAR(double, tn_unary_f64, exp, log, tanh, sqrt, fabs, pow)
 /* Definicoes NT (declaradas acima, antes do TN_BIN). Cabeca ate
    alinhar 32B e cauda vao no caminho comum; o miolo usa stream
    store desenrolado 4x. sfence no fim de cada faixa (thread). */
-#define TN_NT_SCALAR(T, OPNAME, I) o[I] = OPNAME(a[I], b[I])
+#define TN_NT_ELEM(I) { \
+    int ai = mode == 2 ? (I) % mod : mode == 4 ? (I) / mod : (I); \
+    int bi = mode == 1 ? (I) % mod : mode == 3 ? (I) / mod : (I); \
+    switch (op) { \
+      case 0: o[I] = a[ai] + b[bi]; break; \
+      case 1: o[I] = a[ai] - b[bi]; break; \
+      case 2: o[I] = a[ai] * b[bi]; break; \
+      default: o[I] = a[ai] / b[bi]; break; \
+    } \
+  }
 #define TN_NT_CASE(LOAD, STREAM, STEP, OP) \
   for (; i + 4 * STEP <= n; i += 4 * STEP) { \
     STREAM(o + i, OP(LOAD(a + i), LOAD(b + i))); \
@@ -1185,66 +1195,67 @@ TN_UNARY_SCALAR(double, tn_unary_f64, exp, log, tanh, sqrt, fabs, pow)
   } \
   for (; i + STEP <= n; i += STEP) \
     STREAM(o + i, OP(LOAD(a + i), LOAD(b + i)));
-#define TN_NT_FN(T, NAME, LOAD, STREAM, STEP, ADD, SUB, MUL, DIV) \
-static void NAME(int op, const T* __restrict__ a, \
+#define TN_NT_FN(T, NAME, VEC, LOAD, STREAM, SET1, STEP, \
+                 ADD, SUB, MUL, DIV) \
+static void NAME(int op, int mode, const T* __restrict__ a, \
                  const T* __restrict__ b, T* __restrict__ o, \
-                 int n) { \
+                 int n, int mod) { \
   int head = (int)(((32 - ((unsigned long)(void*)o & 31)) & 31) / \
                    sizeof(T)); \
   if (head > n) head = n; \
   int i = 0; \
-  for (; i < head; i++) { \
+  for (; i < head; i++) TN_NT_ELEM(i) \
+  if (mode == 0) { \
     switch (op) { \
-      case 0: TN_NT_SCALAR(T, TN_OP_ADD, i); break; \
-      case 1: TN_NT_SCALAR(T, TN_OP_SUB, i); break; \
-      case 2: TN_NT_SCALAR(T, TN_OP_MUL, i); break; \
-      default: TN_NT_SCALAR(T, TN_OP_DIV, i); break; \
+      case 0: TN_NT_CASE(LOAD, STREAM, STEP, ADD); break; \
+      case 1: TN_NT_CASE(LOAD, STREAM, STEP, SUB); break; \
+      case 2: TN_NT_CASE(LOAD, STREAM, STEP, MUL); break; \
+      default: TN_NT_CASE(LOAD, STREAM, STEP, DIV); break; \
+    } \
+  } else { \
+    /* broadcast (bias/escalar por linha): chunk que cruza a \
+       fronteira do mod vai escalar; o resto stream. Fase/linha \
+       incrementais: i%mod por chunk custava mais que o NT \
+       ganhava (bias +9% medido). */ \
+    int phase = i % mod; \
+    int row = i / mod; \
+    for (; i + STEP <= n; i += STEP) { \
+      if (phase + STEP > mod) { \
+        for (int j = 0; j < STEP; j++) TN_NT_ELEM(i + j) \
+      } else { \
+        VEC va = mode == 2 ? LOAD(a + phase) : \
+                 mode == 4 ? SET1(a[row]) : LOAD(a + i); \
+        VEC vb = mode == 1 ? LOAD(b + phase) : \
+                 mode == 3 ? SET1(b[row]) : LOAD(b + i); \
+        switch (op) { \
+          case 0: STREAM(o + i, ADD(va, vb)); break; \
+          case 1: STREAM(o + i, SUB(va, vb)); break; \
+          case 2: STREAM(o + i, MUL(va, vb)); break; \
+          default: STREAM(o + i, DIV(va, vb)); break; \
+        } \
+      } \
+      phase += STEP; \
+      if (phase >= mod) { phase -= mod; row++; } \
     } \
   } \
-  switch (op) { \
-    case 0: TN_NT_CASE(LOAD, STREAM, STEP, ADD); break; \
-    case 1: TN_NT_CASE(LOAD, STREAM, STEP, SUB); break; \
-    case 2: TN_NT_CASE(LOAD, STREAM, STEP, MUL); break; \
-    default: TN_NT_CASE(LOAD, STREAM, STEP, DIV); break; \
-  } \
-  for (; i < n; i++) { \
-    switch (op) { \
-      case 0: TN_NT_SCALAR(T, TN_OP_ADD, i); break; \
-      case 1: TN_NT_SCALAR(T, TN_OP_SUB, i); break; \
-      case 2: TN_NT_SCALAR(T, TN_OP_MUL, i); break; \
-      default: TN_NT_SCALAR(T, TN_OP_DIV, i); break; \
-    } \
-  } \
+  for (; i < n; i++) TN_NT_ELEM(i) \
   _mm_sfence(); \
 }
 #ifdef TN_AVX2
-TN_NT_FN(float, tn_bin_f32_nt, _mm256_loadu_ps, _mm256_stream_ps, 8,
+TN_NT_FN(float, tn_bin_f32_nt, __m256, _mm256_loadu_ps,
+         _mm256_stream_ps, _mm256_set1_ps, 8,
          _mm256_add_ps, _mm256_sub_ps, _mm256_mul_ps, _mm256_div_ps)
-TN_NT_FN(double, tn_bin_f64_nt, _mm256_loadu_pd, _mm256_stream_pd, 4,
+TN_NT_FN(double, tn_bin_f64_nt, __m256d, _mm256_loadu_pd,
+         _mm256_stream_pd, _mm256_set1_pd, 4,
          _mm256_add_pd, _mm256_sub_pd, _mm256_mul_pd, _mm256_div_pd)
 #else
-static void tn_bin_f32_nt(int op, const float* a, const float* b,
-                          float* o, int n) {
-  for (int i = 0; i < n; i++) {
-    switch (op) {
-      case 0: o[i] = a[i] + b[i]; break;
-      case 1: o[i] = a[i] - b[i]; break;
-      case 2: o[i] = a[i] * b[i]; break;
-      default: o[i] = a[i] / b[i]; break;
-    }
-  }
+#define TN_NT_SCALAR_FN(T, NAME) \
+static void NAME(int op, int mode, const T* a, const T* b, \
+                 T* o, int n, int mod) { \
+  for (int i = 0; i < n; i++) TN_NT_ELEM(i) \
 }
-static void tn_bin_f64_nt(int op, const double* a, const double* b,
-                          double* o, int n) {
-  for (int i = 0; i < n; i++) {
-    switch (op) {
-      case 0: o[i] = a[i] + b[i]; break;
-      case 1: o[i] = a[i] - b[i]; break;
-      case 2: o[i] = a[i] * b[i]; break;
-      default: o[i] = a[i] / b[i]; break;
-    }
-  }
-}
+TN_NT_SCALAR_FN(float, tn_bin_f32_nt)
+TN_NT_SCALAR_FN(double, tn_bin_f64_nt)
 #endif
 
 #ifdef TN_VEC_MATH
@@ -1562,8 +1573,210 @@ static void tn_softmax_exp_f64_512(const double* __restrict__ a,
 }
 #endif /* TN_VEC_MATH */
 
+/* Unaria grande com NT store: mesma conta dos caminhos vec/
+   escalar, escrita streaming. Cabeca de alinhamento e cauda no
+   escalar; pow (11) fica escalar inteiro. */
+#ifdef TN_AVX2
+#ifdef TN_VEC_MATH
+static __m256 tn_trans_f32_256(int op, __m256 x) {
+  const __m256 one = _mm256_set1_ps(1.0f);
+  const __m256 zero = _mm256_setzero_ps();
+  switch (op) {
+    case 1: {
+      __m256 u = _mm256_mul_ps(_mm256_set1_ps(0.7978845608028654f),
+        _mm256_add_ps(x, _mm256_mul_ps(_mm256_set1_ps(0.044715f),
+          _mm256_mul_ps(x, _mm256_mul_ps(x, x)))));
+      return _mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(0.5f), x),
+             _mm256_add_ps(one, tn_vtanhf(u))); }
+    case 2: return tn_vtanhf(x);
+    case 3: return _mm256_div_ps(one, _mm256_add_ps(one,
+                  tn_vexpf(_mm256_sub_ps(zero, x))));
+    case 4: return tn_vexpf(x);
+    case 12: return _mm256_div_ps(x, _mm256_add_ps(one,
+                  tn_vexpf(_mm256_sub_ps(zero, x))));
+    default: return tn_vlogf(x);
+  }
+}
+TN_ATTR512_EW
+static __m512 tn_trans_f32_512(int op, __m512 x) {
+  const __m512 one = _mm512_set1_ps(1.0f);
+  const __m512 zero = _mm512_setzero_ps();
+  switch (op) {
+    case 1: {
+      __m512 u = _mm512_mul_ps(_mm512_set1_ps(0.7978845608028654f),
+        _mm512_add_ps(x, _mm512_mul_ps(_mm512_set1_ps(0.044715f),
+          _mm512_mul_ps(x, _mm512_mul_ps(x, x)))));
+      return _mm512_mul_ps(_mm512_mul_ps(_mm512_set1_ps(0.5f), x),
+             _mm512_add_ps(one, tn_vtanhf512(u))); }
+    case 2: return tn_vtanhf512(x);
+    case 3: return _mm512_div_ps(one, _mm512_add_ps(one,
+                  tn_vexpf512(_mm512_sub_ps(zero, x))));
+    case 4: return tn_vexpf512(x);
+    case 12: return _mm512_div_ps(x, _mm512_add_ps(one,
+                  tn_vexpf512(_mm512_sub_ps(zero, x))));
+    default: return tn_vlogf512(x);
+  }
+}
+static __m256d tn_trans_f64_256(int op, __m256d x) {
+  const __m256d one = _mm256_set1_pd(1.0);
+  const __m256d zero = _mm256_setzero_pd();
+  switch (op) {
+    case 1: {
+      __m256d u = _mm256_mul_pd(_mm256_set1_pd(0.7978845608028654),
+        _mm256_add_pd(x, _mm256_mul_pd(_mm256_set1_pd(0.044715),
+          _mm256_mul_pd(x, _mm256_mul_pd(x, x)))));
+      return _mm256_mul_pd(_mm256_mul_pd(_mm256_set1_pd(0.5), x),
+             _mm256_add_pd(one, tn_vtanh(u))); }
+    case 2: return tn_vtanh(x);
+    case 3: return _mm256_div_pd(one, _mm256_add_pd(one,
+                  tn_vexp(_mm256_sub_pd(zero, x))));
+    case 4: return tn_vexp(x);
+    case 12: return _mm256_div_pd(x, _mm256_add_pd(one,
+                  tn_vexp(_mm256_sub_pd(zero, x))));
+    default: return tn_vlog(x);
+  }
+}
+TN_ATTR512_EW
+static __m512d tn_trans_f64_512(int op, __m512d x) {
+  const __m512d one = _mm512_set1_pd(1.0);
+  const __m512d zero = _mm512_setzero_pd();
+  switch (op) {
+    case 1: {
+      __m512d u = _mm512_mul_pd(_mm512_set1_pd(0.7978845608028654),
+        _mm512_add_pd(x, _mm512_mul_pd(_mm512_set1_pd(0.044715),
+          _mm512_mul_pd(x, _mm512_mul_pd(x, x)))));
+      return _mm512_mul_pd(_mm512_mul_pd(_mm512_set1_pd(0.5), x),
+             _mm512_add_pd(one, tn_vtanh512(u))); }
+    case 2: return tn_vtanh512(x);
+    case 3: return _mm512_div_pd(one, _mm512_add_pd(one,
+                  tn_vexp512(_mm512_sub_pd(zero, x))));
+    case 4: return tn_vexp512(x);
+    case 12: return _mm512_div_pd(x, _mm512_add_pd(one,
+                  tn_vexp512(_mm512_sub_pd(zero, x))));
+    default: return tn_vlog512(x);
+  }
+}
+TN_ATTR512_EW
+static int tn_unary_f32_nt512(int op, const float* __restrict__ a,
+                              float* __restrict__ o, int i, int n) {
+  for (; i + 16 <= n; i += 16)
+    _mm512_stream_ps(o + i,
+      tn_trans_f32_512(op, _mm512_loadu_ps(a + i)));
+  return i;
+}
+TN_ATTR512_EW
+static int tn_unary_f64_nt512(int op, const double* __restrict__ a,
+                              double* __restrict__ o, int i, int n) {
+  for (; i + 8 <= n; i += 8)
+    _mm512_stream_pd(o + i,
+      tn_trans_f64_512(op, _mm512_loadu_pd(a + i)));
+  return i;
+}
+#endif /* TN_VEC_MATH */
+static void tn_unary_f32_nt(int op, const float* __restrict__ a,
+                            float* __restrict__ o, int n, float s) {
+  if (op == 11) { tn_unary_f32_scalar(op, a, o, n, s); return; }
+  int head = (int)(((32 - ((unsigned long)(void*)o & 31)) & 31) / 4);
+  if (head > n) head = n;
+  if (head > 0) tn_unary_f32_scalar(op, a, o, head, s);
+  int i = head;
+  int trans = (op >= 1 && op <= 5) || op == 12;
+#ifdef TN_VEC_MATH
+  if (trans && tn_vec512_ok()) {
+    /* stream512 exige 64B: cabeca alinhou 32B; um chunk de 8
+       (32B) alinha 64B quando falta. */
+    if (((unsigned long)(void*)(o + i) & 63) != 0 && i + 8 <= n) {
+      _mm256_stream_ps(o + i,
+        tn_trans_f32_256(op, _mm256_loadu_ps(a + i)));
+      i += 8;
+    }
+    i = tn_unary_f32_nt512(op, a, o, i, n);
+  }
+  if (trans && tn_vec_math_ok()) {
+    for (; i + 8 <= n; i += 8)
+      _mm256_stream_ps(o + i,
+        tn_trans_f32_256(op, _mm256_loadu_ps(a + i)));
+  } else
+#endif
+  if (!trans) {
+    __m256 vs = _mm256_set1_ps(s);
+    __m256 zero = _mm256_setzero_ps();
+    __m256 sign = _mm256_set1_ps(-0.0f);
+    for (; i + 8 <= n; i += 8) {
+      __m256 x = _mm256_loadu_ps(a + i);
+      __m256 y;
+      switch (op) {
+        case 0: y = _mm256_max_ps(x, zero); break;
+        case 6: y = _mm256_sqrt_ps(x); break;
+        case 7: y = _mm256_andnot_ps(sign, x); break;
+        case 8: y = _mm256_sub_ps(zero, x); break;
+        case 9: y = _mm256_add_ps(x, vs); break;
+        case 13: y = _mm256_max_ps(x, vs); break;
+        case 14: y = _mm256_min_ps(x, vs); break;
+        default: y = _mm256_mul_ps(x, vs); break; /* 10 */
+      }
+      _mm256_stream_ps(o + i, y);
+    }
+  }
+  if (i < n) tn_unary_f32_scalar(op, a + i, o + i, n - i, s);
+  _mm_sfence();
+}
+static void tn_unary_f64_nt(int op, const double* __restrict__ a,
+                            double* __restrict__ o, int n, double s) {
+  if (op == 11) { tn_unary_f64_scalar(op, a, o, n, s); return; }
+  int head = (int)(((32 - ((unsigned long)(void*)o & 31)) & 31) / 8);
+  if (head > n) head = n;
+  if (head > 0) tn_unary_f64_scalar(op, a, o, head, s);
+  int i = head;
+  int trans = (op >= 1 && op <= 5) || op == 12;
+#ifdef TN_VEC_MATH
+  if (trans && tn_vec512_ok()) {
+    if (((unsigned long)(void*)(o + i) & 63) != 0 && i + 4 <= n) {
+      _mm256_stream_pd(o + i,
+        tn_trans_f64_256(op, _mm256_loadu_pd(a + i)));
+      i += 4;
+    }
+    i = tn_unary_f64_nt512(op, a, o, i, n);
+  }
+  if (trans && tn_vec_math_ok()) {
+    for (; i + 4 <= n; i += 4)
+      _mm256_stream_pd(o + i,
+        tn_trans_f64_256(op, _mm256_loadu_pd(a + i)));
+  } else
+#endif
+  if (!trans) {
+    __m256d vs = _mm256_set1_pd(s);
+    __m256d zero = _mm256_setzero_pd();
+    __m256d sign = _mm256_set1_pd(-0.0);
+    for (; i + 4 <= n; i += 4) {
+      __m256d x = _mm256_loadu_pd(a + i);
+      __m256d y;
+      switch (op) {
+        case 0: y = _mm256_max_pd(x, zero); break;
+        case 6: y = _mm256_sqrt_pd(x); break;
+        case 7: y = _mm256_andnot_pd(sign, x); break;
+        case 8: y = _mm256_sub_pd(zero, x); break;
+        case 9: y = _mm256_add_pd(x, vs); break;
+        case 13: y = _mm256_max_pd(x, vs); break;
+        case 14: y = _mm256_min_pd(x, vs); break;
+        default: y = _mm256_mul_pd(x, vs); break;
+      }
+      _mm256_stream_pd(o + i, y);
+    }
+  }
+  if (i < n) tn_unary_f64_scalar(op, a + i, o + i, n - i, s);
+  _mm_sfence();
+}
+#endif /* TN_AVX2 */
+
 static void tn_unary_f32(int op, const float* __restrict__ a,
                          float* __restrict__ o, int n, float s) {
+#ifdef TN_AVX2
+  if (n >= 1048576 && !tn_no_nt()) {
+    tn_unary_f32_nt(op, a, o, n, s);
+    return;
+  }
+#endif
 #ifdef TN_VEC_MATH
   if (((op >= 1 && op <= 5) || op == 12) && n >= 16 && tn_vec512_ok()) {
     tn_unary_f32_vec512(op, a, o, n);
@@ -1587,6 +1800,12 @@ static void tn_unary_f32(int op, const float* __restrict__ a,
 }
 static void tn_unary_f64(int op, const double* __restrict__ a,
                          double* __restrict__ o, int n, double s) {
+#ifdef TN_AVX2
+  if (n >= 1048576 && !tn_no_nt()) {
+    tn_unary_f64_nt(op, a, o, n, s);
+    return;
+  }
+#endif
 #ifdef TN_VEC_MATH
   if (((op >= 1 && op <= 5) || op == 12) && n >= 8 && tn_vec512_ok()) {
     tn_unary_f64_vec512(op, a, o, n);

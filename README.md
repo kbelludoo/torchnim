@@ -184,7 +184,14 @@ Depois, no seu código: `import torchnim`.
   tanh/silu/sigmoid muda ~1 ulp (libmvec 512 vs 256). Régua
   contra o PyTorch segue a do lote Kaggle de 2026-12-30 — falta
   remediar lá com o binário atual pra declarar empate nesses
-  casos.
+  casos. **NT também em unária e broadcast (2026-12-31):** relu/
+  tanh/silu e bias grandes escrevem streaming igual à binária
+  (mesmo limiar/desligamento); A/B contra a fatia anterior,
+  mediana cpu_ms: relu 6,7 → **5,3**, tanh 10,0 → **7,5**, silu
+  12,4 → **11,3**, add_bias ~11,4 → **~11,3** (primeira versão
+  do broadcast pagava `i%mod` por chunk e piorou +9%; fase
+  incremental corrigiu), add controle inalterado, checksum
+  idêntico.
   **LayerNorm fundida + RMSNorm (2026-12-30):** LN CPU virou
   kernel de um passe por linha (fwd e bwd, mu/rstd salvos) em vez
   de ~8 passes de ops compostas + grafo; `RMSNorm` nova no mesmo

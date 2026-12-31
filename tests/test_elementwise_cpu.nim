@@ -261,3 +261,14 @@ suite "elementwise/redução CPU":
       check abs(float64(th.getFlat(i)) - tanh(x)) < 2e-6
       check abs(float64(sl.getFlat(i)) -
                 x / (1.0 + exp(-x))) < 2e-6
+    # bias broadcast grande (NT broadcast) + relu grande (NT unária)
+    let m = randn[float32](@[8192, 1024], rng, 0.5, false)
+    let bias = randn[float32](@[1024], rng, 0.5, false)
+    let comBias = m + bias
+    let rl = relu(a)
+    for i in [0, 1, 7, 8, 1023, 1024, 1025, 4_000_001,
+              8192 * 1024 - 1]:
+      check abs(float64(comBias.getFlat(i)) -
+                float64(m.getFlat(i)) -
+                float64(bias.getFlat(i mod 1024))) < 1e-6
+      check rl.getFlat(i) == max(a.getFlat(i), 0.0'f32)
