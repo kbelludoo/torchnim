@@ -46,9 +46,13 @@ import ./cuda as cudabackend
 # passar (medido: add 8M f32, RSS +96 MB/rep e cpu_ms ~199 contra
 # ~10 com freeGraph manual). Saída que o kernel sobrescreve inteira
 # nasce sem zero (newSeqUninit). Transcendentais (tanh/exp/log e os
-# compostos sigmoid/gelu/softmax) usam libmvec AVX2 no Linux/glibc
+# compostos sigmoid/gelu/softmax) usam libmvec no Linux/glibc
 # (dlopen, fallback escalar; erro ~1 ulp contra o libm
-# escalar, como o Sleef do PyTorch; TORCHNIM_NO_VEC_MATH=1 desliga).
+# escalar, como o Sleef do PyTorch; TORCHNIM_NO_VEC_MATH=1 desliga):
+# variantes AVX-512 (16 vias f32) quando CPUID+símbolos permitem
+# (TORCHNIM_NO_VEC512=1 força AVX2), senão AVX2. Binária
+# mesmo-shape com faixa >= 1M elementos usa NT store na saída
+# (TORCHNIM_NO_NT=1 desliga).
 # Soma grande vetoriza com acumuladores em registrador: a ordem de
 # soma muda (erro menor ou igual ao da soma sequencial, em geral).
 when not defined(vcc) and not defined(macosx) and
@@ -922,8 +926,12 @@ void* dlopen(const char*, int) __attribute__((weak));
 void* dlsym(void*, const char*) __attribute__((weak));
 typedef __m256 (*tn_vf32_fn)(__m256);
 typedef __m256d (*tn_vf64_fn)(__m256d);
+typedef __m512 (*tn_vf32_512_fn)(__m512);
+typedef __m512d (*tn_vf64_512_fn)(__m512d);
 static tn_vf32_fn tn_vtanhf, tn_vexpf, tn_vlogf;
 static tn_vf64_fn tn_vtanh, tn_vexp, tn_vlog;
+static tn_vf32_512_fn tn_vtanhf512, tn_vexpf512, tn_vlogf512;
+static tn_vf64_512_fn tn_vtanh512, tn_vexp512, tn_vlog512;
 static int tn_vec_math_ok(void) {
   static int cached = -1;
   if (cached < 0) {
@@ -939,10 +947,34 @@ static int tn_vec_math_ok(void) {
         tn_vlog = (tn_vf64_fn) dlsym(h, "_ZGVcN4v_log");
         cached = (tn_vtanhf && tn_vexpf && tn_vlogf &&
                   tn_vtanh && tn_vexp && tn_vlog) ? 1 : 0;
+        /* Variantes AVX-512 da libmvec (16 vias f32, 8 f64): no
+           Xeon local exp/tanh/silu 8M f32 cairam 2,4-3,8x em
+           cpu-time contra as AVX2, mesmo com o teto FMA AVX-512
+           menor que o AVX2 nesta CPU (sonda do GEMM). So com
+           CPUID avx512f+fma e os 6 simbolos; TORCHNIM_NO_VEC512=1
+           desliga (A/B). Sem elas fica o caminho AVX2. */
+        if (cached && !getenv("TORCHNIM_NO_VEC512") &&
+            __builtin_cpu_supports("avx512f") &&
+            __builtin_cpu_supports("fma")) {
+          tn_vtanhf512 = (tn_vf32_512_fn) dlsym(h, "_ZGVeN16v_tanhf");
+          tn_vexpf512 = (tn_vf32_512_fn) dlsym(h, "_ZGVeN16v_expf");
+          tn_vlogf512 = (tn_vf32_512_fn) dlsym(h, "_ZGVeN16v_logf");
+          tn_vtanh512 = (tn_vf64_512_fn) dlsym(h, "_ZGVeN8v_tanh");
+          tn_vexp512 = (tn_vf64_512_fn) dlsym(h, "_ZGVeN8v_exp");
+          tn_vlog512 = (tn_vf64_512_fn) dlsym(h, "_ZGVeN8v_log");
+          if (!(tn_vtanhf512 && tn_vexpf512 && tn_vlogf512 &&
+                tn_vtanh512 && tn_vexp512 && tn_vlog512)) {
+            tn_vtanhf512 = tn_vexpf512 = tn_vlogf512 = 0;
+            tn_vtanh512 = tn_vexp512 = tn_vlog512 = 0;
+          }
+        }
       }
     }
   }
   return cached;
+}
+static int tn_vec512_ok(void) {
+  return tn_vec_math_ok() && tn_vexpf512 != 0;
 }
 #endif
 
@@ -974,10 +1006,33 @@ static int tn_vec_math_ok(void) {
         o[r*mod+j] = OPNAME(av, b[r*mod+j]); \
     } \
   }
+/* NT store (streaming) p/ saida grande mode 0: evita o
+   read-for-ownership da linha de cache da saida (3 fluxos viram
+   4 sem ele). So >= 1M elementos por faixa (saida >= 4 MiB f32,
+   fora do L2; o uso seguinte le da RAM/L3 de qualquer forma) e
+   desligavel com TORCHNIM_NO_NT=1 p/ A/B. */
+static int tn_no_nt(void) {
+  static int cached = -1;
+  if (cached < 0) cached = getenv("TORCHNIM_NO_NT") ? 1 : 0;
+  return cached;
+}
+static void tn_bin_f32_nt(int op, const float* a, const float* b,
+                          float* o, int n);
+static void tn_bin_f64_nt(int op, const double* a, const double* b,
+                          double* o, int n);
 #define TN_BIN(T, NAME) \
 static void NAME(int op, int mode, const T* __restrict__ a, \
                  const T* __restrict__ b, T* __restrict__ o, \
                  int n, int mod) { \
+  if (mode == 0 && n >= 1048576 && !tn_no_nt()) { \
+    if (sizeof(T) == 4) \
+      tn_bin_f32_nt(op, (const float*)a, (const float*)b, \
+                    (float*)o, n); \
+    else \
+      tn_bin_f64_nt(op, (const double*)a, (const double*)b, \
+                    (double*)o, n); \
+    return; \
+  } \
   switch (op) { \
     case 0: TN_BIN_LOOP(T, TN_OP_ADD); break; \
     case 1: TN_BIN_LOOP(T, TN_OP_SUB); break; \
@@ -1113,6 +1168,84 @@ TN_BIN_BWD(float, tn_bin_bwd_f32)
 TN_BIN_BWD(double, tn_bin_bwd_f64)
 TN_UNARY_SCALAR(float, tn_unary_f32, expf, logf, tanhf, sqrtf, fabsf, powf)
 TN_UNARY_SCALAR(double, tn_unary_f64, exp, log, tanh, sqrt, fabs, pow)
+
+/* Definicoes NT (declaradas acima, antes do TN_BIN). Cabeca ate
+   alinhar 32B e cauda vao no caminho comum; o miolo usa stream
+   store desenrolado 4x. sfence no fim de cada faixa (thread). */
+#define TN_NT_SCALAR(T, OPNAME, I) o[I] = OPNAME(a[I], b[I])
+#define TN_NT_CASE(LOAD, STREAM, STEP, OP) \
+  for (; i + 4 * STEP <= n; i += 4 * STEP) { \
+    STREAM(o + i, OP(LOAD(a + i), LOAD(b + i))); \
+    STREAM(o + i + STEP, \
+           OP(LOAD(a + i + STEP), LOAD(b + i + STEP))); \
+    STREAM(o + i + 2 * STEP, \
+           OP(LOAD(a + i + 2 * STEP), LOAD(b + i + 2 * STEP))); \
+    STREAM(o + i + 3 * STEP, \
+           OP(LOAD(a + i + 3 * STEP), LOAD(b + i + 3 * STEP))); \
+  } \
+  for (; i + STEP <= n; i += STEP) \
+    STREAM(o + i, OP(LOAD(a + i), LOAD(b + i)));
+#define TN_NT_FN(T, NAME, LOAD, STREAM, STEP, ADD, SUB, MUL, DIV) \
+static void NAME(int op, const T* __restrict__ a, \
+                 const T* __restrict__ b, T* __restrict__ o, \
+                 int n) { \
+  int head = (int)(((32 - ((unsigned long)(void*)o & 31)) & 31) / \
+                   sizeof(T)); \
+  if (head > n) head = n; \
+  int i = 0; \
+  for (; i < head; i++) { \
+    switch (op) { \
+      case 0: TN_NT_SCALAR(T, TN_OP_ADD, i); break; \
+      case 1: TN_NT_SCALAR(T, TN_OP_SUB, i); break; \
+      case 2: TN_NT_SCALAR(T, TN_OP_MUL, i); break; \
+      default: TN_NT_SCALAR(T, TN_OP_DIV, i); break; \
+    } \
+  } \
+  switch (op) { \
+    case 0: TN_NT_CASE(LOAD, STREAM, STEP, ADD); break; \
+    case 1: TN_NT_CASE(LOAD, STREAM, STEP, SUB); break; \
+    case 2: TN_NT_CASE(LOAD, STREAM, STEP, MUL); break; \
+    default: TN_NT_CASE(LOAD, STREAM, STEP, DIV); break; \
+  } \
+  for (; i < n; i++) { \
+    switch (op) { \
+      case 0: TN_NT_SCALAR(T, TN_OP_ADD, i); break; \
+      case 1: TN_NT_SCALAR(T, TN_OP_SUB, i); break; \
+      case 2: TN_NT_SCALAR(T, TN_OP_MUL, i); break; \
+      default: TN_NT_SCALAR(T, TN_OP_DIV, i); break; \
+    } \
+  } \
+  _mm_sfence(); \
+}
+#ifdef TN_AVX2
+TN_NT_FN(float, tn_bin_f32_nt, _mm256_loadu_ps, _mm256_stream_ps, 8,
+         _mm256_add_ps, _mm256_sub_ps, _mm256_mul_ps, _mm256_div_ps)
+TN_NT_FN(double, tn_bin_f64_nt, _mm256_loadu_pd, _mm256_stream_pd, 4,
+         _mm256_add_pd, _mm256_sub_pd, _mm256_mul_pd, _mm256_div_pd)
+#else
+static void tn_bin_f32_nt(int op, const float* a, const float* b,
+                          float* o, int n) {
+  for (int i = 0; i < n; i++) {
+    switch (op) {
+      case 0: o[i] = a[i] + b[i]; break;
+      case 1: o[i] = a[i] - b[i]; break;
+      case 2: o[i] = a[i] * b[i]; break;
+      default: o[i] = a[i] / b[i]; break;
+    }
+  }
+}
+static void tn_bin_f64_nt(int op, const double* a, const double* b,
+                          double* o, int n) {
+  for (int i = 0; i < n; i++) {
+    switch (op) {
+      case 0: o[i] = a[i] + b[i]; break;
+      case 1: o[i] = a[i] - b[i]; break;
+      case 2: o[i] = a[i] * b[i]; break;
+      default: o[i] = a[i] / b[i]; break;
+    }
+  }
+}
+#endif
 
 #ifdef TN_VEC_MATH
 /* Transcendentais vetorizados f32 (8 vias) e f64 (4 vias). */
@@ -1256,11 +1389,186 @@ static void tn_unary_f64_bwd_vec(int op, const double* __restrict__ a,
   }
   if (i < n) tn_unary_f64_bwd_scalar(op, a + i, g + i, ga + i, n - i, 0.0);
 }
+/* Transcendentais AVX-512: mesma formula do caminho AVX2, 16/8
+   vias por chamada libmvec. Resto (<16/<8) cai no AVX2. */
+#define TN_ATTR512_EW __attribute__((target("avx512f,fma")))
+TN_ATTR512_EW
+static void tn_unary_f32_vec512(int op, const float* __restrict__ a,
+                                float* __restrict__ o, int n) {
+  const __m512 one = _mm512_set1_ps(1.0f);
+  const __m512 zero = _mm512_setzero_ps();
+  int i = 0;
+  for (; i + 16 <= n; i += 16) {
+    __m512 x = _mm512_loadu_ps(a + i);
+    __m512 y;
+    switch (op) {
+      case 1: { /* gelu */
+        __m512 u = _mm512_mul_ps(_mm512_set1_ps(0.7978845608028654f),
+          _mm512_add_ps(x, _mm512_mul_ps(_mm512_set1_ps(0.044715f),
+            _mm512_mul_ps(x, _mm512_mul_ps(x, x)))));
+        y = _mm512_mul_ps(_mm512_mul_ps(_mm512_set1_ps(0.5f), x),
+              _mm512_add_ps(one, tn_vtanhf512(u)));
+        break; }
+      case 2: y = tn_vtanhf512(x); break;
+      case 3: y = _mm512_div_ps(one, _mm512_add_ps(one,
+                    tn_vexpf512(_mm512_sub_ps(zero, x)))); break;
+      case 4: y = tn_vexpf512(x); break;
+      case 12: y = _mm512_div_ps(x, _mm512_add_ps(one,
+                    tn_vexpf512(_mm512_sub_ps(zero, x)))); break;
+      default: y = tn_vlogf512(x); break; /* 5 log */
+    }
+    _mm512_storeu_ps(o + i, y);
+  }
+  if (i < n) tn_unary_f32_vec(op, a + i, o + i, n - i);
+}
+TN_ATTR512_EW
+static void tn_unary_f32_bwd_vec512(int op,
+                                    const float* __restrict__ a,
+                                    const float* __restrict__ g,
+                                    float* __restrict__ ga, int n) {
+  const __m512 one = _mm512_set1_ps(1.0f);
+  const __m512 zero = _mm512_setzero_ps();
+  int i = 0;
+  for (; i + 16 <= n; i += 16) {
+    __m512 x = _mm512_loadu_ps(a + i);
+    __m512 gv = _mm512_loadu_ps(g + i);
+    __m512 d;
+    switch (op) {
+      case 1: { /* gelu */
+        __m512 u = _mm512_mul_ps(_mm512_set1_ps(0.7978845608028654f),
+          _mm512_add_ps(x, _mm512_mul_ps(_mm512_set1_ps(0.044715f),
+            _mm512_mul_ps(x, _mm512_mul_ps(x, x)))));
+        __m512 th = tn_vtanhf512(u);
+        __m512 du = _mm512_mul_ps(_mm512_set1_ps(0.7978845608028654f),
+          _mm512_add_ps(one, _mm512_mul_ps(
+            _mm512_set1_ps(3.0f * 0.044715f), _mm512_mul_ps(x, x))));
+        d = _mm512_add_ps(
+              _mm512_mul_ps(_mm512_set1_ps(0.5f),
+                            _mm512_add_ps(one, th)),
+              _mm512_mul_ps(_mm512_mul_ps(_mm512_set1_ps(0.5f), x),
+                _mm512_mul_ps(_mm512_sub_ps(one,
+                                _mm512_mul_ps(th, th)), du)));
+        break; }
+      case 2: { __m512 t = tn_vtanhf512(x);
+        d = _mm512_sub_ps(one, _mm512_mul_ps(t, t)); break; }
+      case 3: { __m512 v = _mm512_div_ps(one, _mm512_add_ps(one,
+                    tn_vexpf512(_mm512_sub_ps(zero, x))));
+        d = _mm512_mul_ps(v, _mm512_sub_ps(one, v)); break; }
+      case 12: { __m512 v = _mm512_div_ps(one, _mm512_add_ps(one,
+                    tn_vexpf512(_mm512_sub_ps(zero, x))));
+        d = _mm512_mul_ps(v, _mm512_add_ps(one,
+              _mm512_mul_ps(x, _mm512_sub_ps(one, v)))); break; }
+      default: d = tn_vexpf512(x); break; /* 4 exp */
+    }
+    _mm512_storeu_ps(ga + i, _mm512_add_ps(
+      _mm512_loadu_ps(ga + i), _mm512_mul_ps(gv, d)));
+  }
+  if (i < n) tn_unary_f32_bwd_vec(op, a + i, g + i, ga + i, n - i);
+}
+TN_ATTR512_EW
+static void tn_unary_f64_vec512(int op, const double* __restrict__ a,
+                                double* __restrict__ o, int n) {
+  const __m512d one = _mm512_set1_pd(1.0);
+  const __m512d zero = _mm512_setzero_pd();
+  int i = 0;
+  for (; i + 8 <= n; i += 8) {
+    __m512d x = _mm512_loadu_pd(a + i);
+    __m512d y;
+    switch (op) {
+      case 1: {
+        __m512d u = _mm512_mul_pd(_mm512_set1_pd(0.7978845608028654),
+          _mm512_add_pd(x, _mm512_mul_pd(_mm512_set1_pd(0.044715),
+            _mm512_mul_pd(x, _mm512_mul_pd(x, x)))));
+        y = _mm512_mul_pd(_mm512_mul_pd(_mm512_set1_pd(0.5), x),
+              _mm512_add_pd(one, tn_vtanh512(u)));
+        break; }
+      case 2: y = tn_vtanh512(x); break;
+      case 3: y = _mm512_div_pd(one, _mm512_add_pd(one,
+                    tn_vexp512(_mm512_sub_pd(zero, x)))); break;
+      case 4: y = tn_vexp512(x); break;
+      case 12: y = _mm512_div_pd(x, _mm512_add_pd(one,
+                    tn_vexp512(_mm512_sub_pd(zero, x)))); break;
+      default: y = tn_vlog512(x); break;
+    }
+    _mm512_storeu_pd(o + i, y);
+  }
+  if (i < n) tn_unary_f64_vec(op, a + i, o + i, n - i);
+}
+TN_ATTR512_EW
+static void tn_unary_f64_bwd_vec512(int op,
+                                    const double* __restrict__ a,
+                                    const double* __restrict__ g,
+                                    double* __restrict__ ga, int n) {
+  const __m512d one = _mm512_set1_pd(1.0);
+  const __m512d zero = _mm512_setzero_pd();
+  int i = 0;
+  for (; i + 8 <= n; i += 8) {
+    __m512d x = _mm512_loadu_pd(a + i);
+    __m512d gv = _mm512_loadu_pd(g + i);
+    __m512d d;
+    switch (op) {
+      case 1: {
+        __m512d u = _mm512_mul_pd(_mm512_set1_pd(0.7978845608028654),
+          _mm512_add_pd(x, _mm512_mul_pd(_mm512_set1_pd(0.044715),
+            _mm512_mul_pd(x, _mm512_mul_pd(x, x)))));
+        __m512d th = tn_vtanh512(u);
+        __m512d du = _mm512_mul_pd(_mm512_set1_pd(0.7978845608028654),
+          _mm512_add_pd(one, _mm512_mul_pd(
+            _mm512_set1_pd(3.0 * 0.044715), _mm512_mul_pd(x, x))));
+        d = _mm512_add_pd(
+              _mm512_mul_pd(_mm512_set1_pd(0.5),
+                            _mm512_add_pd(one, th)),
+              _mm512_mul_pd(_mm512_mul_pd(_mm512_set1_pd(0.5), x),
+                _mm512_mul_pd(_mm512_sub_pd(one,
+                                _mm512_mul_pd(th, th)), du)));
+        break; }
+      case 2: { __m512d t = tn_vtanh512(x);
+        d = _mm512_sub_pd(one, _mm512_mul_pd(t, t)); break; }
+      case 3: { __m512d v = _mm512_div_pd(one, _mm512_add_pd(one,
+                    tn_vexp512(_mm512_sub_pd(zero, x))));
+        d = _mm512_mul_pd(v, _mm512_sub_pd(one, v)); break; }
+      case 12: { __m512d v = _mm512_div_pd(one, _mm512_add_pd(one,
+                    tn_vexp512(_mm512_sub_pd(zero, x))));
+        d = _mm512_mul_pd(v, _mm512_add_pd(one,
+              _mm512_mul_pd(x, _mm512_sub_pd(one, v)))); break; }
+      default: d = tn_vexp512(x); break;
+    }
+    _mm512_storeu_pd(ga + i, _mm512_add_pd(
+      _mm512_loadu_pd(ga + i), _mm512_mul_pd(gv, d)));
+  }
+  if (i < n) tn_unary_f64_bwd_vec(op, a + i, g + i, ga + i, n - i);
+}
+TN_ATTR512_EW
+static void tn_softmax_exp_f32_512(const float* __restrict__ a,
+                                   float* __restrict__ o, int n,
+                                   float mx) {
+  __m512 vmx = _mm512_set1_ps(mx);
+  int i = 0;
+  for (; i + 16 <= n; i += 16)
+    _mm512_storeu_ps(o + i, tn_vexpf512(
+      _mm512_sub_ps(_mm512_loadu_ps(a + i), vmx)));
+  for (; i < n; i++) o[i] = expf(a[i] - mx);
+}
+TN_ATTR512_EW
+static void tn_softmax_exp_f64_512(const double* __restrict__ a,
+                                   double* __restrict__ o, int n,
+                                   double mx) {
+  __m512d vmx = _mm512_set1_pd(mx);
+  int i = 0;
+  for (; i + 8 <= n; i += 8)
+    _mm512_storeu_pd(o + i, tn_vexp512(
+      _mm512_sub_pd(_mm512_loadu_pd(a + i), vmx)));
+  for (; i < n; i++) o[i] = exp(a[i] - mx);
+}
 #endif /* TN_VEC_MATH */
 
 static void tn_unary_f32(int op, const float* __restrict__ a,
                          float* __restrict__ o, int n, float s) {
 #ifdef TN_VEC_MATH
+  if (((op >= 1 && op <= 5) || op == 12) && n >= 16 && tn_vec512_ok()) {
+    tn_unary_f32_vec512(op, a, o, n);
+    return;
+  }
   if (((op >= 1 && op <= 5) || op == 12) && n >= 8 && tn_vec_math_ok()) {
     tn_unary_f32_vec(op, a, o, n);
     return;
@@ -1280,6 +1588,10 @@ static void tn_unary_f32(int op, const float* __restrict__ a,
 static void tn_unary_f64(int op, const double* __restrict__ a,
                          double* __restrict__ o, int n, double s) {
 #ifdef TN_VEC_MATH
+  if (((op >= 1 && op <= 5) || op == 12) && n >= 8 && tn_vec512_ok()) {
+    tn_unary_f64_vec512(op, a, o, n);
+    return;
+  }
   if (((op >= 1 && op <= 5) || op == 12) && n >= 4 && tn_vec_math_ok()) {
     tn_unary_f64_vec(op, a, o, n);
     return;
@@ -1300,6 +1612,10 @@ static void tn_unary_f32_bwd(int op, const float* __restrict__ a,
                              const float* __restrict__ g,
                              float* __restrict__ ga, int n, float s) {
 #ifdef TN_VEC_MATH
+  if (((op >= 1 && op <= 4) || op == 12) && n >= 16 && tn_vec512_ok()) {
+    tn_unary_f32_bwd_vec512(op, a, g, ga, n);
+    return;
+  }
   if (((op >= 1 && op <= 4) || op == 12) && n >= 8 && tn_vec_math_ok()) {
     tn_unary_f32_bwd_vec(op, a, g, ga, n);
     return;
@@ -1311,6 +1627,10 @@ static void tn_unary_f64_bwd(int op, const double* __restrict__ a,
                              const double* __restrict__ g,
                              double* __restrict__ ga, int n, double s) {
 #ifdef TN_VEC_MATH
+  if (((op >= 1 && op <= 4) || op == 12) && n >= 8 && tn_vec512_ok()) {
+    tn_unary_f64_bwd_vec512(op, a, g, ga, n);
+    return;
+  }
   if (((op >= 1 && op <= 4) || op == 12) && n >= 4 && tn_vec_math_ok()) {
     tn_unary_f64_bwd_vec(op, a, g, ga, n);
     return;
@@ -1324,6 +1644,10 @@ static void tn_unary_f64_bwd(int op, const double* __restrict__ a,
 static void tn_softmax_exp_f32(const float* __restrict__ a,
                                float* __restrict__ o, int n, float mx) {
 #ifdef TN_VEC_MATH
+  if (n >= 16 && tn_vec512_ok()) {
+    tn_softmax_exp_f32_512(a, o, n, mx);
+    return;
+  }
   if (n >= 8 && tn_vec_math_ok()) {
     __m256 vmx = _mm256_set1_ps(mx);
     int i = 0;
@@ -1339,6 +1663,10 @@ static void tn_softmax_exp_f32(const float* __restrict__ a,
 static void tn_softmax_exp_f64(const double* __restrict__ a,
                                double* __restrict__ o, int n, double mx) {
 #ifdef TN_VEC_MATH
+  if (n >= 8 && tn_vec512_ok()) {
+    tn_softmax_exp_f64_512(a, o, n, mx);
+    return;
+  }
   if (n >= 4 && tn_vec_math_ok()) {
     __m256d vmx = _mm256_set1_pd(mx);
     int i = 0;

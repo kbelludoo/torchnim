@@ -166,6 +166,25 @@ Depois, no seu código: `import torchnim`.
   checksum idêntico: conv fwd+bwd 64×3×28×28→32 251,9 →
   **142,7** (−43%), 32×32×14×14→64 101,5 → **69,1** (−32%),
   BitLinear fwd+bwd 64×1024 25,4 → **24,0** (−6%).
+  **Transcendental AVX-512 + NT store (2026-12-31):** onde ainda
+  perdíamos pro PyTorch (add/silu/tanh puros), dois achados. (1) A
+  libmvec tem variantes AVX-512 (16 vias f32, 8 f64) que não
+  usávamos — só as AVX2; agora dispatch por CPUID+símbolos via
+  dlopen (fallback AVX2/escalar; `TORCHNIM_NO_VEC512=1` desliga),
+  cobrindo gelu/tanh/sigmoid/exp/log/silu fwd+bwd e o exp do
+  softmax/CE. (2) Binária mesmo-shape com faixa ≥ 1M elementos
+  escreve com NT store (streaming), evitando o
+  read-for-ownership da saída (`TORCHNIM_NO_NT=1` desliga; em
+  protótipo o NT perde em cadeia ≤ 1M e ganha ≥ 4M, daí o
+  limiar por faixa). Bench elementwise A/B intercalado (8M f32,
+  host disputado, mediana cpu_ms): tanh 34,6 → **9,4**, silu
+  31,1 → **14,0**, sigmoid 48,7 → **13,1** (rodada única), add
+  14,5 → **12,3** (NT; sem NT 14,5), cadeia mul+add 28,9 →
+  **26,3** com NT. Checksum de add/cadeia idêntico; o de
+  tanh/silu/sigmoid muda ~1 ulp (libmvec 512 vs 256). Régua
+  contra o PyTorch segue a do lote Kaggle de 2026-12-30 — falta
+  remediar lá com o binário atual pra declarar empate nesses
+  casos.
   **LayerNorm fundida + RMSNorm (2026-12-30):** LN CPU virou
   kernel de um passe por linha (fwd e bwd, mu/rstd salvos) em vez
   de ~8 passes de ops compostas + grafo; `RMSNorm` nova no mesmo

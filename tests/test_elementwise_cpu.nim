@@ -236,3 +236,28 @@ suite "elementwise/redução CPU":
     let t = tensor(dados)
     dados[0] = 99.0'f32
     check t.getFlat(0) == 1.0'f32
+
+  test "binária grande (NT store) e transcendente ímpar: valores":
+    # n ímpar > 8M: faixas de thread >= 1M exercitam o caminho
+    # NT (cabeça de alinhamento + cauda) onde ele liga; onde não
+    # liga, o valor tem que ser o mesmo. tanh/silu ímpares
+    # exercitam libmvec AVX-512 (se houver) + cauda AVX2/escalar.
+    let n = 8_388_619
+    var rng = initRand(12)
+    let a = randn[float32](@[n], rng, 0.5, false)
+    let b = randn[float32](@[n], rng, 0.5, false)
+    let soma = a + b
+    let prod = a * b
+    let dif = a - b
+    let th = tanh(a)
+    let sl = silu(a)
+    for i in [0, 1, 7, 8, 15, 16, 17, 1_048_575, 1_048_576,
+              4_000_001, n - 2, n - 1]:
+      let x = float64(a.getFlat(i))
+      let y = float64(b.getFlat(i))
+      check abs(float64(soma.getFlat(i)) - (x + y)) < 1e-6
+      check abs(float64(prod.getFlat(i)) - x * y) < 1e-6
+      check abs(float64(dif.getFlat(i)) - (x - y)) < 1e-6
+      check abs(float64(th.getFlat(i)) - tanh(x)) < 2e-6
+      check abs(float64(sl.getFlat(i)) -
+                x / (1.0 + exp(-x))) < 2e-6
