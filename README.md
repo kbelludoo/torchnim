@@ -209,6 +209,16 @@ Depois, no seu código: `import torchnim`.
   **add puro 9,7×3,6 (0,37×, ainda perdemos)** — skew de
   endereço, chunk menor, prefetch e NT ligado/desligado não
   fecharam o add naquela CPU; causa segue aberta.
+  **exp Estrin + softmax vetorizada (2026-12-31):** bench Kaggle
+  ampliado (gelu/sigmoid/exp/softmax puros) achou softmax 0,50×
+  e exp 0,51×. Linha softmax vetorizada (max exato, soma com 4
+  acumuladores — ordem muda como na soma grande —, escala
+  vetorizada) cortou softmax 8000×1000 de 11,6 → **5,7 ms**
+  (0,90×); exp em Estrin par/impar cortou exp 8M de 5,5 →
+  **4,4 ms** (0,62×, erro máx 1,65e-7), silu 0,89×, sigmoid
+  0,86×, **gelu 1,40× ganhando**, tanh 0,89–1,00×, relu
+  0,94–0,99×, MLP step 1,05–1,09×. Restam add puro (0,38×),
+  exp puro (0,62×) e matmul (0,78–0,87×) atrás naquela CPU.
   **LayerNorm fundida + RMSNorm (2026-12-30):** LN CPU virou
   kernel de um passe por linha (fwd e bwd, mu/rstd salvos) em vez
   de ~8 passes de ops compostas + grafo; `RMSNorm` nova no mesmo

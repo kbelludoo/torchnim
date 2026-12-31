@@ -1327,12 +1327,13 @@ TN_NT_SCALAR_FN(double, tn_bin_f64_nt)
 #endif
 
 #ifdef TN_VEC_MATH
-/* exp f32 AVX2 proprio (reducao Cody-Waite + polinomio grau 7,
-   estilo Sleef/Cephes): a libmvec AVX2 e ~2,6x mais lenta que
-   isto em cpu-time (silu 8M Kaggle 10,7 ms contra 5,2 do
-   PyTorch/Sleef; tanh libmvec empata e fica). Erro relativo
-   maximo medido 1,17e-7 (~1 ulp) em [-80,80] contra exp double.
-   Overflow -> inf, underflow -> 0, NaN preservado.
+/* exp f32 AVX2 proprio (reducao Cody-Waite + polinomio grau 7
+   em Estrin par/impar, estilo Sleef/Cephes): a libmvec AVX2 e
+   ~2,6x mais lenta que isto em cpu-time (silu 8M Kaggle 10,7 ms
+   contra 5,2 do PyTorch/Sleef; tanh libmvec empata e fica).
+   Erro relativo maximo medido 1,65e-7 (~1,4 ulp) em [-80,80]
+   contra exp double. Overflow -> inf (clamp 88,73 estoura o
+   expoente), underflow -> 0, NaN preservado.
    TORCHNIM_NO_FAST_EXP=1 volta p/ libmvec (A/B). */
 static __m256 tn_exp_f32_256(__m256 x) {
   static int use_fast = -1;
@@ -1340,60 +1341,64 @@ static __m256 tn_exp_f32_256(__m256 x) {
   if (!use_fast) return tn_vexpf(x);
   __m256 orig = x;
   __m256 nanmask = _mm256_cmp_ps(x, x, _CMP_UNORD_Q);
-  __m256 big = _mm256_cmp_ps(x, _mm256_set1_ps(88.72284f),
-                             _CMP_GT_OQ);
   __m256 small = _mm256_cmp_ps(x, _mm256_set1_ps(-104.0f),
                                _CMP_LT_OQ);
   x = _mm256_min_ps(_mm256_max_ps(x, _mm256_set1_ps(-87.0f)),
-                    _mm256_set1_ps(88.0f));
+                    _mm256_set1_ps(88.73f));
   __m256 fx = _mm256_mul_ps(x, _mm256_set1_ps(1.4426950408889634f));
   __m256i emm = _mm256_cvtps_epi32(fx);
   __m256 k = _mm256_cvtepi32_ps(emm);
   __m256 r = _mm256_fnmadd_ps(k, _mm256_set1_ps(0.693145751953125f), x);
   r = _mm256_fnmadd_ps(k, _mm256_set1_ps(1.4286068203e-6f), r);
   __m256 r2 = _mm256_mul_ps(r, r);
-  __m256 p = _mm256_set1_ps(1.9875691500e-4f);
-  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.3981999507e-3f));
-  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(8.3334519073e-3f));
-  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(4.1665795894e-2f));
-  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.6666665459e-1f));
-  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(5.0000001201e-1f));
-  __m256 y = _mm256_fmadd_ps(p, r2,
-               _mm256_add_ps(r, _mm256_set1_ps(1.0f)));
+  __m256 A = _mm256_set1_ps(1.3888889e-3f);
+  A = _mm256_fmadd_ps(A, r2, _mm256_set1_ps(4.1666667e-2f));
+  A = _mm256_fmadd_ps(A, r2, _mm256_set1_ps(5.0e-1f));
+  A = _mm256_fmadd_ps(A, r2, _mm256_set1_ps(1.0f));
+  __m256 B = _mm256_set1_ps(1.9841270e-4f);
+  B = _mm256_fmadd_ps(B, r2, _mm256_set1_ps(8.3333333e-3f));
+  B = _mm256_fmadd_ps(B, r2, _mm256_set1_ps(1.6666667e-1f));
+  B = _mm256_fmadd_ps(B, r2, _mm256_set1_ps(1.0f));
+  __m256 y = _mm256_fmadd_ps(r, B, A);
   __m256i pow2 = _mm256_slli_epi32(
     _mm256_add_epi32(emm, _mm256_set1_epi32(127)), 23);
   y = _mm256_mul_ps(y, _mm256_castsi256_ps(pow2));
-  y = _mm256_blendv_ps(y, _mm256_set1_ps(INFINITY), big);
   y = _mm256_blendv_ps(y, _mm256_setzero_ps(), small);
   return _mm256_blendv_ps(y, orig, nanmask);
 }
 /* Transcendentais vetorizados f32 (8 vias) e f64 (4 vias). */
-static void tn_unary_f32_vec(int op, const float* __restrict__ a,
-                             float* __restrict__ o, int n) {
+static __m256 tn_unary_f32_one(int op, __m256 x) {
   const __m256 one = _mm256_set1_ps(1.0f);
   const __m256 zero = _mm256_setzero_ps();
-  int i = 0;
-  for (; i + 8 <= n; i += 8) {
-    __m256 x = _mm256_loadu_ps(a + i);
-    __m256 y;
-    switch (op) {
-      case 1: { /* gelu */
-        __m256 u = _mm256_mul_ps(_mm256_set1_ps(0.7978845608028654f),
-          _mm256_add_ps(x, _mm256_mul_ps(_mm256_set1_ps(0.044715f),
-            _mm256_mul_ps(x, _mm256_mul_ps(x, x)))));
-        y = _mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(0.5f), x),
-              _mm256_add_ps(one, tn_vtanhf(u)));
-        break; }
-      case 2: y = tn_vtanhf(x); break;
-      case 3: y = _mm256_div_ps(one, _mm256_add_ps(one,
-                    tn_exp_f32_256(_mm256_sub_ps(zero, x)))); break;
-      case 4: y = tn_exp_f32_256(x); break;
-      case 12: y = _mm256_div_ps(x, _mm256_add_ps(one,
-                    tn_exp_f32_256(_mm256_sub_ps(zero, x)))); break;
-      default: y = tn_vlogf(x); break; /* 5 log */
-    }
-    _mm256_storeu_ps(o + i, y);
+  switch (op) {
+    case 1: { /* gelu */
+      __m256 u = _mm256_mul_ps(_mm256_set1_ps(0.7978845608028654f),
+        _mm256_add_ps(x, _mm256_mul_ps(_mm256_set1_ps(0.044715f),
+          _mm256_mul_ps(x, _mm256_mul_ps(x, x)))));
+      return _mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(0.5f), x),
+             _mm256_add_ps(one, tn_vtanhf(u))); }
+    case 2: return tn_vtanhf(x);
+    case 3: return _mm256_div_ps(one, _mm256_add_ps(one,
+                   tn_exp_f32_256(_mm256_sub_ps(zero, x))));
+    case 4: return tn_exp_f32_256(x);
+    case 12: return _mm256_div_ps(x, _mm256_add_ps(one,
+                   tn_exp_f32_256(_mm256_sub_ps(zero, x))));
+    default: return tn_vlogf(x); /* 5 log */
   }
+}
+static void tn_unary_f32_vec(int op, const float* __restrict__ a,
+                             float* __restrict__ o, int n) {
+  int i = 0;
+  /* x2: duas cadeias independentes (ILP no polinomio do exp) */
+  for (; i + 16 <= n; i += 16) {
+    __m256 y0 = tn_unary_f32_one(op, _mm256_loadu_ps(a + i));
+    __m256 y1 = tn_unary_f32_one(op, _mm256_loadu_ps(a + i + 8));
+    _mm256_storeu_ps(o + i, y0);
+    _mm256_storeu_ps(o + i + 8, y1);
+  }
+  for (; i + 8 <= n; i += 8)
+    _mm256_storeu_ps(o + i,
+                     tn_unary_f32_one(op, _mm256_loadu_ps(a + i)));
   if (i < n) tn_unary_f32_scalar(op, a + i, o + i, n - i, 0.0f);
 }
 static void tn_unary_f32_bwd_vec(int op, const float* __restrict__ a,
@@ -2006,9 +2011,108 @@ static void tn_softmax_exp_f64(const double* __restrict__ a,
 #endif
   for (int i = 0; i < n; i++) o[i] = exp(a[i] - mx);
 }
+#ifdef TN_AVX2
+/* Linha softmax vetorizada: max exato, soma com 4 acumuladores
+   (ordem muda, como a soma grande; a sequencial custava
+   latencia de ~4 ciclos/elemento: softmax 8000x1000 Kaggle
+   11,6 ms contra 5,8 do PyTorch), escala vetorizada. */
+static void tn_softmax_row_f32(const float* __restrict__ a,
+                               float* __restrict__ o, int n) {
+  __m256 vmx = _mm256_set1_ps(a[0]);
+  int i = 0;
+  for (; i + 8 <= n; i += 8)
+    vmx = _mm256_max_ps(vmx, _mm256_loadu_ps(a + i));
+  __m128 s = _mm_max_ps(_mm256_castps256_ps128(vmx),
+                        _mm256_extractf128_ps(vmx, 1));
+  s = _mm_max_ps(s, _mm_movehl_ps(s, s));
+  s = _mm_max_ss(s, _mm_shuffle_ps(s, s, 1));
+  float mx = _mm_cvtss_f32(s);
+  for (; i < n; i++) if (a[i] > mx) mx = a[i];
+  tn_softmax_exp_f32(a, o, n, mx);
+  __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+  __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
+  i = 0;
+  for (; i + 32 <= n; i += 32) {
+    acc0 = _mm256_add_ps(acc0, _mm256_loadu_ps(o + i));
+    acc1 = _mm256_add_ps(acc1, _mm256_loadu_ps(o + i + 8));
+    acc2 = _mm256_add_ps(acc2, _mm256_loadu_ps(o + i + 16));
+    acc3 = _mm256_add_ps(acc3, _mm256_loadu_ps(o + i + 24));
+  }
+  for (; i + 8 <= n; i += 8)
+    acc0 = _mm256_add_ps(acc0, _mm256_loadu_ps(o + i));
+  __m256 acc = _mm256_add_ps(_mm256_add_ps(acc0, acc1),
+                             _mm256_add_ps(acc2, acc3));
+  __m128 t = _mm_add_ps(_mm256_castps256_ps128(acc),
+                        _mm256_extractf128_ps(acc, 1));
+  t = _mm_add_ps(t, _mm_movehl_ps(t, t));
+  t = _mm_add_ss(t, _mm_shuffle_ps(t, t, 1));
+  float total = _mm_cvtss_f32(t);
+  for (; i < n; i++) total += o[i];
+  __m256 vinv = _mm256_set1_ps(1.0f / total);
+  i = 0;
+  for (; i + 8 <= n; i += 8)
+    _mm256_storeu_ps(o + i, _mm256_mul_ps(_mm256_loadu_ps(o + i),
+                                          vinv));
+  float inv = 1.0f / total;
+  for (; i < n; i++) o[i] *= inv;
+}
+static void tn_softmax_row_f64(const double* __restrict__ a,
+                               double* __restrict__ o, int n) {
+  __m256d vmx = _mm256_set1_pd(a[0]);
+  int i = 0;
+  for (; i + 4 <= n; i += 4)
+    vmx = _mm256_max_pd(vmx, _mm256_loadu_pd(a + i));
+  __m128d s = _mm_max_pd(_mm256_castpd256_pd128(vmx),
+                         _mm256_extractf128_pd(vmx, 1));
+  s = _mm_max_sd(s, _mm_shuffle_pd(s, s, 1));
+  double mx = _mm_cvtsd_f64(s);
+  for (; i < n; i++) if (a[i] > mx) mx = a[i];
+  tn_softmax_exp_f64(a, o, n, mx);
+  __m256d acc0 = _mm256_setzero_pd(), acc1 = _mm256_setzero_pd();
+  __m256d acc2 = _mm256_setzero_pd(), acc3 = _mm256_setzero_pd();
+  i = 0;
+  for (; i + 16 <= n; i += 16) {
+    acc0 = _mm256_add_pd(acc0, _mm256_loadu_pd(o + i));
+    acc1 = _mm256_add_pd(acc1, _mm256_loadu_pd(o + i + 4));
+    acc2 = _mm256_add_pd(acc2, _mm256_loadu_pd(o + i + 8));
+    acc3 = _mm256_add_pd(acc3, _mm256_loadu_pd(o + i + 12));
+  }
+  for (; i + 4 <= n; i += 4)
+    acc0 = _mm256_add_pd(acc0, _mm256_loadu_pd(o + i));
+  __m256d acc = _mm256_add_pd(_mm256_add_pd(acc0, acc1),
+                              _mm256_add_pd(acc2, acc3));
+  __m128d t = _mm_add_pd(_mm256_castpd256_pd128(acc),
+                         _mm256_extractf128_pd(acc, 1));
+  t = _mm_add_sd(t, _mm_shuffle_pd(t, t, 1));
+  double total = _mm_cvtsd_f64(t);
+  for (; i < n; i++) total += o[i];
+  __m256d vinv = _mm256_set1_pd(1.0 / total);
+  i = 0;
+  for (; i + 4 <= n; i += 4)
+    _mm256_storeu_pd(o + i, _mm256_mul_pd(_mm256_loadu_pd(o + i),
+                                          vinv));
+  double inv = 1.0 / total;
+  for (; i < n; i++) o[i] *= inv;
+}
+#define TN_SOFTMAX_ROW_CALL(T) \
+  if (sizeof(T) == 4) { \
+    for (int r = 0; r < rows; r++) \
+      tn_softmax_row_f32((const float*)a + r * last, \
+                         (float*)o + r * last, last); \
+    return; \
+  } else { \
+    for (int r = 0; r < rows; r++) \
+      tn_softmax_row_f64((const double*)a + r * last, \
+                         (double*)o + r * last, last); \
+    return; \
+  }
+#else
+#define TN_SOFTMAX_ROW_CALL(T)
+#endif
 #define TN_SOFTMAX(T, NAME, EXPROW) \
 static void NAME(const T* __restrict__ a, T* __restrict__ o, \
                  int rows, int last) { \
+  TN_SOFTMAX_ROW_CALL(T) \
   for (int r = 0; r < rows; r++) { \
     const T* arow = a + r * last; \
     T* orow = o + r * last; \

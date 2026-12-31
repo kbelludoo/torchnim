@@ -79,6 +79,10 @@ def workload_meta():
     meta["relu_8m"] = ("relu puro 8M", 8_000_000 * 4 * 2, "GB/s")
     meta["tanh_8m"] = ("tanh puro 8M", 8_000_000 * 4 * 2, "GB/s")
     meta["silu_8m"] = ("silu puro 8M", 8_000_000 * 4 * 2, "GB/s")
+    meta["gelu_8m"] = ("gelu puro 8M", 8_000_000 * 4 * 2, "GB/s")
+    meta["sigmoid_8m"] = ("sigmoid puro 8M", 8_000_000 * 4 * 2, "GB/s")
+    meta["exp_8m"] = ("exp puro 8M", 8_000_000 * 4 * 2, "GB/s")
+    meta["softmax_8m"] = ("softmax 8000x1000", 8_000_000 * 4 * 2, "GB/s")
     meta["mlp_step"] = ("MLP step 256x784-128-10 Adam",
                         3 * 2.0 * 256 * (784 * 128 + 128 * 10), "GFLOPS")
     return meta
@@ -362,7 +366,14 @@ def torch_bench(threads, quick):
                 ("relu_8m", 2, lambda: torch.relu(a20)),
                 ("tanh_8m", 2, lambda: torch.tanh(a20)),
                 ("silu_8m", 2,
-                 lambda: torch.nn.functional.silu(a20))]
+                 lambda: torch.nn.functional.silu(a20)),
+                ("gelu_8m", 2,
+                 lambda: torch.nn.functional.gelu(
+                     a20, approximate="tanh")),
+                ("sigmoid_8m", 2, lambda: torch.sigmoid(a20)),
+                ("exp_8m", 2, lambda: torch.exp(a20)),
+                ("softmax_8m", 2,
+                 lambda: torch.softmax(a20.view(8000, 1000), dim=1))]
         for name, arrays, f in pure:
             for _ in range(warmup):
                 chk = float(f().double().sum())

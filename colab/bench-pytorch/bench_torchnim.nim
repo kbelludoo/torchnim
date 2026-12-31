@@ -140,7 +140,12 @@ proc benchElementwise(n, reps: int) =
       ("add_8m_skew", 3, proc (): Tensor[float32] = a + bSkew),
       ("relu_8m", 2, proc (): Tensor[float32] = relu(a20)),
       ("tanh_8m", 2, proc (): Tensor[float32] = tanh(a20)),
-      ("silu_8m", 2, proc (): Tensor[float32] = silu(a20))]:
+      ("silu_8m", 2, proc (): Tensor[float32] = silu(a20)),
+      ("gelu_8m", 2, proc (): Tensor[float32] = gelu(a20)),
+      ("sigmoid_8m", 2, proc (): Tensor[float32] = sigmoid(a20)),
+      ("exp_8m", 2, proc (): Tensor[float32] = exp(a20)),
+      ("softmax_8m", 2, proc (): Tensor[float32] =
+        softmax(reshape(a20, @[8000, 1000]), dim = 1))]:
     var pchk = 0.0
     for _ in 1 .. warmup:
       pchk = checksum(f())
