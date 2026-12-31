@@ -1393,6 +1393,387 @@ static void tn_ternary_f32(const float* w, float* q, float* scales,
 #endif
 
 TN_TERNARY(double, tn_ternary_f64, fabs)
+
+/* Preparo ternario fundido: quantiza ja transposto no layout
+   [in, out] que o matmul consome (qT[c*rows + r]), num buffer so.
+   src_t=0: w e [out, in] (BitLinear), escala por linha;
+   src_t=1: w e [in, out] (forwardBit), escala por coluna.
+   Antes o forward pagava quantize + contiguous(wq.t) no
+   BitLinear e detach + transpose + quantize + transpose no
+   forwardBit: 2-4 buffers do tamanho do peso por chamada, e
+   preparar custava mais que o matmul de lote pequeno. A
+   aritmetica e identica a do tn_ternary (mesma ordem de soma da
+   escala, mesmo round): qT e bit a bit o
+   contiguous(ternaryQuantize(w).t) de antes.
+   Escrita transposta ingenua (uma coluna por tarefa) perde para
+   as copias: threads dividem as mesmas linhas de cache do qT
+   (false sharing) e cada store cai numa linha diferente. Por
+   isso src_t=0 quantiza em blocos de linhas com transposta
+   8x8 em registrador e src_t=1 em blocos de colunas com as
+   somas parciais por lane da escala: leitura e escrita
+   sequenciais, bloco alinhado a linha de cache. */
+#define TN_TERNARY_T(T, NAME, FABS) \
+typedef struct { \
+  const T* w; T* qT; T* scales; int rows, cols, chunk, src_t; \
+} NAME##_ctx; \
+static void NAME##_scales(const T* w, T* scales, int r0, int r1, \
+                          int rows, int cols) { \
+  for (int r = r0; r < r1; r++) { \
+    double s = 0; \
+    for (int c = 0; c < cols; c++) \
+      s += FABS((double)w[(long)c * rows + r]); \
+    scales[r] = (T)(s / cols); \
+  } \
+} \
+static void NAME##_quant_rows(const T* w, T* qT, \
+                              const T* scales, int c0, int c1, \
+                              int rows, int cols) { \
+  for (int c = c0; c < c1; c++) { \
+    const T* wr = w + (long)c * rows; \
+    T* qr = qT + (long)c * rows; \
+    for (int r = 0; r < rows; r++) { \
+      double sc = (double)scales[r]; \
+      double v = sc == 0 ? 0 : round((double)wr[r] / sc); \
+      if (v > 1) v = 1; else if (v < -1) v = -1; \
+      qr[r] = (T)(v * sc); \
+    } \
+  } \
+} \
+static void NAME##_blocks(const T* w, T* qT, int r0, int r1, \
+                          int rows, int cols) { \
+  for (int rb = r0; rb < r1; rb += 16) { \
+    int re = rb + 16 < r1 ? rb + 16 : r1; \
+    double sc[16]; \
+    for (int r = rb; r < re; r++) { \
+      double s = 0; \
+      for (int c = 0; c < cols; c++) \
+        s += FABS((double)w[(long)r * cols + c]); \
+      sc[r - rb] = s / cols; \
+    } \
+    for (int cb = 0; cb < cols; cb += 32) { \
+      int ce = cb + 32 < cols ? cb + 32 : cols; \
+      for (int r = rb; r < re; r++) { \
+        for (int c = cb; c < ce; c++) { \
+          double v = sc[r - rb] == 0 ? 0 \
+            : round((double)w[(long)r * cols + c] / sc[r - rb]); \
+          if (v > 1) v = 1; else if (v < -1) v = -1; \
+          qT[(long)c * rows + r] = (T)(v * sc[r - rb]); \
+        } \
+      } \
+    } \
+  } \
+} \
+static void NAME##_task(void* vctx, int task) { \
+  NAME##_ctx* c = (NAME##_ctx*)vctx; \
+  int begin = task * c->chunk; \
+  if (c->src_t == 2) { \
+    int end = begin + c->chunk < c->cols ? begin + c->chunk \
+                                         : c->cols; \
+    if (begin < end) \
+      NAME##_quant_rows(c->w, c->qT, c->scales, begin, end, \
+                        c->rows, c->cols); \
+    return; \
+  } \
+  int end = begin + c->chunk < c->rows ? begin + c->chunk \
+                                       : c->rows; \
+  if (begin >= end) return; \
+  if (c->src_t == 1) \
+    NAME##_scales(c->w, c->scales, begin, end, c->rows, c->cols); \
+  else \
+    NAME##_blocks(c->w, c->qT, begin, end, c->rows, c->cols); \
+} \
+static void NAME(const T* w, T* qT, int rows, int cols, \
+                 int src_t) { \
+  int par = tn_quant_par_ok((long long)rows * cols); \
+  int want = tn_gemm_threads() * 2; \
+  if (!src_t) { \
+    if (!par) { NAME##_blocks(w, qT, 0, rows, rows, cols); return; } \
+    int chunk = ((rows + want - 1) / want + 15) / 16 * 16; \
+    NAME##_ctx c; \
+    c.w = w; c.qT = qT; c.scales = 0; c.rows = rows; \
+    c.cols = cols; c.chunk = chunk; c.src_t = 0; \
+    tn_parfor(NAME##_task, &c, (rows + chunk - 1) / chunk, \
+              (long long)rows * cols); \
+    return; \
+  } \
+  T* scales = (T*)malloc(sizeof(T) * (rows > 0 ? rows : 1)); \
+  if (!par) { \
+    NAME##_scales(w, scales, 0, rows, rows, cols); \
+    NAME##_quant_rows(w, qT, scales, 0, cols, rows, cols); \
+    free(scales); \
+    return; \
+  } \
+  NAME##_ctx c; \
+  c.w = w; c.qT = qT; c.scales = scales; c.rows = rows; \
+  c.cols = cols; c.src_t = 1; \
+  c.chunk = (rows + want - 1) / want; \
+  tn_parfor(NAME##_task, &c, (rows + c.chunk - 1) / c.chunk, \
+            (long long)rows * cols); \
+  c.src_t = 2; \
+  c.chunk = (cols + want - 1) / want; \
+  tn_parfor(NAME##_task, &c, (cols + c.chunk - 1) / c.chunk, \
+            (long long)rows * cols); \
+  free(scales); \
+}
+TN_TERNARY_T(double, tn_ternary_t_f64, fabs)
+#if defined(__AVX2__) && !defined(_MSC_VER)
+typedef struct {
+  const float* w; float* qT;
+  int rows, cols, chunk, src_t;
+} tn_ternary_t_avx2_ctx;
+/* src_t=1, bloco de colunas [o0, o1): escala por coluna com as
+   mesmas somas parciais por lane do caminho antigo (partial[l]
+   acumula |w[i][o]| com i%8==l, na ordem; a arvore do hsum e a
+   mesma), lendo w sequencial; depois quantiza sequencial. Sem
+   barreira nem buffer de escalas: o bloco inteiro e da tarefa. */
+static void tn_ternary_t_colblock(const float* w, float* qT,
+                                  int o0, int o1, int rows,
+                                  int cols) {
+  const __m256 absmask = _mm256_castsi256_ps(
+    _mm256_set1_epi32(0x7fffffff));
+  const __m256 one = _mm256_set1_ps(1.0f);
+  const __m256 mone = _mm256_set1_ps(-1.0f);
+  int main_cols = cols & ~7;
+  for (int ob = o0; ob < o1; ob += 8) {
+    if (ob + 8 > rows) {
+      /* cauda de colunas: escalar, mesma aritmetica */
+      for (int o = ob; o < o1 && o < rows; o++) {
+        __m256 acc = _mm256_setzero_ps();
+        int c = 0;
+        for (; c + 8 <= cols; c += 8)
+          acc = _mm256_add_ps(acc, _mm256_and_ps(_mm256_set_ps(
+            w[(long)(c + 7) * rows + o],
+            w[(long)(c + 6) * rows + o],
+            w[(long)(c + 5) * rows + o],
+            w[(long)(c + 4) * rows + o],
+            w[(long)(c + 3) * rows + o],
+            w[(long)(c + 2) * rows + o],
+            w[(long)(c + 1) * rows + o],
+            w[(long)c * rows + o]), absmask));
+        __m128 s128 = _mm_add_ps(_mm256_castps256_ps128(acc),
+                                 _mm256_extractf128_ps(acc, 1));
+        s128 = _mm_add_ps(s128, _mm_movehl_ps(s128, s128));
+        s128 = _mm_add_ss(s128, _mm_shuffle_ps(s128, s128, 1));
+        float s = _mm_cvtss_f32(s128);
+        for (; c < cols; c++) s += fabsf(w[(long)c * rows + o]);
+        float sc = s / (float)cols;
+        for (c = 0; c < cols; c++) {
+          float v;
+          if (sc == 0) v = 0;
+          else if (c >= main_cols) {
+            v = roundf(w[(long)c * rows + o] / sc);
+            if (v > 1) v = 1; else if (v < -1) v = -1;
+            v *= sc;
+          } else {
+            __m256 vv = _mm256_mul_ps(
+              _mm256_set1_ps(w[(long)c * rows + o]),
+              _mm256_set1_ps(1.0f / sc));
+            vv = _mm256_round_ps(vv, _MM_FROUND_TO_NEAREST_INT);
+            vv = _mm256_max_ps(mone, _mm256_min_ps(one, vv));
+            float tmp[8];
+            _mm256_storeu_ps(tmp,
+              _mm256_mul_ps(vv, _mm256_set1_ps(sc)));
+            v = tmp[0];
+          }
+          qT[(long)c * rows + o] = v;
+        }
+      }
+      continue;
+    }
+    __m256 partial[8];
+    for (int l = 0; l < 8; l++) partial[l] = _mm256_setzero_ps();
+    for (int c = 0; c < main_cols; c++)
+      partial[c & 7] = _mm256_add_ps(partial[c & 7],
+        _mm256_and_ps(_mm256_loadu_ps(w + (long)c * rows + ob),
+                      absmask));
+    __m256 s = _mm256_add_ps(
+      _mm256_add_ps(_mm256_add_ps(partial[0], partial[4]),
+                    _mm256_add_ps(partial[2], partial[6])),
+      _mm256_add_ps(_mm256_add_ps(partial[1], partial[5]),
+                    _mm256_add_ps(partial[3], partial[7])));
+    for (int c = main_cols; c < cols; c++)
+      s = _mm256_add_ps(s, _mm256_and_ps(
+        _mm256_loadu_ps(w + (long)c * rows + ob), absmask));
+    __m256 vsc = _mm256_div_ps(s, _mm256_set1_ps((float)cols));
+    /* inv = 1/sc por elemento (divisao IEEE, igual ao escalar);
+       sc==0 -> inv 0, q sai 0 como no caminho antigo */
+    __m256 vinv = _mm256_div_ps(one, vsc);
+    vinv = _mm256_andnot_ps(
+      _mm256_cmp_ps(vsc, _mm256_setzero_ps(), _CMP_EQ_OQ), vinv);
+    for (int c = 0; c < cols; c++) {
+      float* qr = qT + (long)c * rows + ob;
+      if (c >= main_cols) {
+        float sc8[8];
+        _mm256_storeu_ps(sc8, vsc);
+        for (int lane = 0; lane < 8; lane++) {
+          float sc = sc8[lane];
+          float v = sc == 0 ? 0
+            : roundf(w[(long)c * rows + ob + lane] / sc);
+          if (v > 1) v = 1; else if (v < -1) v = -1;
+          qr[lane] = v * sc;
+        }
+        continue;
+      }
+      __m256 v = _mm256_mul_ps(
+        _mm256_loadu_ps(w + (long)c * rows + ob), vinv);
+      v = _mm256_round_ps(v, _MM_FROUND_TO_NEAREST_INT);
+      v = _mm256_max_ps(mone, _mm256_min_ps(one, v));
+      _mm256_storeu_ps(qr, _mm256_mul_ps(v, vsc));
+    }
+  }
+}
+/* src_t=0: blocos de 32 linhas; escala exata por linha e
+   quantizacao com transposta 8x8 em registrador (leitura e
+   escrita sequenciais) */
+static void tn_ternary_t_blocks(const float* w, float* qT,
+                                int r0, int r1, int rows,
+                                int cols) {
+  const __m256 absmask = _mm256_castsi256_ps(
+    _mm256_set1_epi32(0x7fffffff));
+  const __m256 one = _mm256_set1_ps(1.0f);
+  const __m256 mone = _mm256_set1_ps(-1.0f);
+  int main_cols = cols & ~7;
+  for (int rb = r0; rb < r1; rb += 32) {
+    int re = rb + 32 < r1 ? rb + 32 : r1;
+    float sc[32];
+    for (int r = rb; r < re; r++) {
+      const float* wr = w + (long)r * cols;
+      __m256 acc = _mm256_setzero_ps();
+      int c = 0;
+      for (; c + 8 <= cols; c += 8)
+        acc = _mm256_add_ps(acc, _mm256_and_ps(
+          _mm256_loadu_ps(wr + c), absmask));
+      __m128 s128 = _mm_add_ps(_mm256_castps256_ps128(acc),
+                               _mm256_extractf128_ps(acc, 1));
+      s128 = _mm_add_ps(s128, _mm_movehl_ps(s128, s128));
+      s128 = _mm_add_ss(s128, _mm_shuffle_ps(s128, s128, 1));
+      float s = _mm_cvtss_f32(s128);
+      for (; c < cols; c++) s += fabsf(wr[c]);
+      sc[r - rb] = s / (float)cols;
+    }
+    for (int r = rb; r + 8 <= re; r += 8) {
+      __m256 vinv[8], vsc[8];
+      for (int i = 0; i < 8; i++) {
+        float s = sc[r - rb + i];
+        vsc[i] = _mm256_set1_ps(s);
+        vinv[i] = _mm256_set1_ps(s == 0 ? 0.0f : 1.0f / s);
+      }
+      for (int cb = 0; cb < main_cols; cb += 8) {
+        __m256 a[8];
+        for (int i = 0; i < 8; i++) {
+          __m256 v = _mm256_mul_ps(
+            _mm256_loadu_ps(w + (long)(r + i) * cols + cb),
+            vinv[i]);
+          v = _mm256_round_ps(v, _MM_FROUND_TO_NEAREST_INT);
+          v = _mm256_max_ps(mone, _mm256_min_ps(one, v));
+          a[i] = _mm256_mul_ps(v, vsc[i]);
+        }
+        __m256 t0 = _mm256_unpacklo_ps(a[0], a[1]);
+        __m256 t1 = _mm256_unpackhi_ps(a[0], a[1]);
+        __m256 t2 = _mm256_unpacklo_ps(a[2], a[3]);
+        __m256 t3 = _mm256_unpackhi_ps(a[2], a[3]);
+        __m256 t4 = _mm256_unpacklo_ps(a[4], a[5]);
+        __m256 t5 = _mm256_unpackhi_ps(a[4], a[5]);
+        __m256 t6 = _mm256_unpacklo_ps(a[6], a[7]);
+        __m256 t7 = _mm256_unpackhi_ps(a[6], a[7]);
+        __m256 u0 = _mm256_shuffle_ps(t0, t2, 0x44);
+        __m256 u1 = _mm256_shuffle_ps(t0, t2, 0xEE);
+        __m256 u2 = _mm256_shuffle_ps(t1, t3, 0x44);
+        __m256 u3 = _mm256_shuffle_ps(t1, t3, 0xEE);
+        __m256 u4 = _mm256_shuffle_ps(t4, t6, 0x44);
+        __m256 u5 = _mm256_shuffle_ps(t4, t6, 0xEE);
+        __m256 u6 = _mm256_shuffle_ps(t5, t7, 0x44);
+        __m256 u7 = _mm256_shuffle_ps(t5, t7, 0xEE);
+        _mm256_storeu_ps(qT + (long)cb * rows + r,
+          _mm256_permute2f128_ps(u0, u4, 0x20));
+        _mm256_storeu_ps(qT + (long)(cb + 1) * rows + r,
+          _mm256_permute2f128_ps(u1, u5, 0x20));
+        _mm256_storeu_ps(qT + (long)(cb + 2) * rows + r,
+          _mm256_permute2f128_ps(u2, u6, 0x20));
+        _mm256_storeu_ps(qT + (long)(cb + 3) * rows + r,
+          _mm256_permute2f128_ps(u3, u7, 0x20));
+        _mm256_storeu_ps(qT + (long)(cb + 4) * rows + r,
+          _mm256_permute2f128_ps(u0, u4, 0x31));
+        _mm256_storeu_ps(qT + (long)(cb + 5) * rows + r,
+          _mm256_permute2f128_ps(u1, u5, 0x31));
+        _mm256_storeu_ps(qT + (long)(cb + 6) * rows + r,
+          _mm256_permute2f128_ps(u2, u6, 0x31));
+        _mm256_storeu_ps(qT + (long)(cb + 7) * rows + r,
+          _mm256_permute2f128_ps(u3, u7, 0x31));
+      }
+      for (int i = 0; i < 8; i++) {
+        float s = sc[r - rb + i];
+        for (int c = main_cols; c < cols; c++) {
+          float v = s == 0 ? 0
+            : roundf(w[(long)(r + i) * cols + c] / s);
+          if (v > 1) v = 1; else if (v < -1) v = -1;
+          qT[(long)c * rows + r + i] = v * s;
+        }
+      }
+    }
+    /* cauda de linhas do bloco (< 8): mesma aritmetica */
+    for (int r = rb + ((re - rb) & ~7); r < re; r++) {
+      float s = sc[r - rb];
+      const float* wr = w + (long)r * cols;
+      if (s == 0) {
+        for (int c = 0; c < cols; c++)
+          qT[(long)c * rows + r] = 0;
+        continue;
+      }
+      __m256 vinv = _mm256_set1_ps(1.0f / s);
+      __m256 vsc = _mm256_set1_ps(s);
+      int c = 0;
+      for (; c < main_cols; c += 8) {
+        __m256 v = _mm256_mul_ps(_mm256_loadu_ps(wr + c), vinv);
+        v = _mm256_round_ps(v, _MM_FROUND_TO_NEAREST_INT);
+        v = _mm256_max_ps(mone, _mm256_min_ps(one, v));
+        float tmp[8];
+        _mm256_storeu_ps(tmp, _mm256_mul_ps(v, vsc));
+        for (int lane = 0; lane < 8; lane++)
+          qT[(long)(c + lane) * rows + r] = tmp[lane];
+      }
+      for (; c < cols; c++) {
+        float v = roundf(wr[c] / s);
+        if (v > 1) v = 1; else if (v < -1) v = -1;
+        qT[(long)c * rows + r] = v * s;
+      }
+    }
+  }
+}
+static void tn_ternary_t_avx2_task(void* vctx, int task) {
+  tn_ternary_t_avx2_ctx* c = (tn_ternary_t_avx2_ctx*)vctx;
+  int begin = task * c->chunk;
+  int end = begin + c->chunk < c->rows ? begin + c->chunk
+                                       : c->rows;
+  if (begin >= end) return;
+  if (c->src_t)
+    tn_ternary_t_colblock(c->w, c->qT, begin, end, c->rows,
+                          c->cols);
+  else
+    tn_ternary_t_blocks(c->w, c->qT, begin, end, c->rows,
+                        c->cols);
+}
+static void tn_ternary_t_f32(const float* w, float* qT, int rows,
+                             int cols, int src_t) {
+  if (!tn_quant_par_ok((long long)rows * cols)) {
+    if (src_t)
+      tn_ternary_t_colblock(w, qT, 0, rows, rows, cols);
+    else
+      tn_ternary_t_blocks(w, qT, 0, rows, rows, cols);
+    return;
+  }
+  int want = tn_gemm_threads() * 2;
+  int chunk = ((rows + want - 1) / want + 31) / 32 * 32;
+  tn_ternary_t_avx2_ctx c;
+  c.w = w; c.qT = qT; c.rows = rows; c.cols = cols;
+  c.chunk = chunk; c.src_t = src_t;
+  tn_parfor(tn_ternary_t_avx2_task, &c,
+            (rows + chunk - 1) / chunk,
+            (long long)rows * cols);
+}
+#else
+TN_TERNARY_T(float, tn_ternary_t_f32, fabs)
+#endif
 """.}
 
 proc tnTernaryF32(w, q, scales: ptr UncheckedArray[float32],
@@ -1401,6 +1782,12 @@ proc tnTernaryF32(w, q, scales: ptr UncheckedArray[float32],
 proc tnTernaryF64(w, q, scales: ptr UncheckedArray[float64],
                   packed: ptr byte, rows, cols, mode: cint)
   {.importc: "tn_ternary_f64", nodecl.}
+proc tnTernaryTF32(w, qT: ptr UncheckedArray[float32],
+                   rows, cols, srcT: cint)
+  {.importc: "tn_ternary_t_f32", nodecl.}
+proc tnTernaryTF64(w, qT: ptr UncheckedArray[float64],
+                   rows, cols, srcT: cint)
+  {.importc: "tn_ternary_t_f64", nodecl.}
 
 # ---------------------------------------------------------------- BitLinear
 # Pesos ternários {-1, 0, +1} (1,58-bit, estilo BitNet b1.58):
@@ -1478,6 +1865,27 @@ proc ternaryQuantize*[T](w: Tensor[T]): Tensor[T] =
   let qt = tensor(q, @[rows, cols])
   if w.device == devCuda: qt.cuda() else: qt
 
+proc ternaryQuantizeT*[T](w: Tensor[T],
+                          srcTransposed: bool): Tensor[T] =
+  ## Preparo ternário fundido (CPU): quantiza já transposto no
+  ## layout [in, out] que o matmul consome, num buffer só — sem
+  ## detach, sem transposta materializada. `srcTransposed=false`:
+  ## `w` é [out, in] (BitLinear), escala por linha; `true`: `w` é
+  ## [in, out] (forwardBit), escala por coluna de saída. O valor
+  ## é bit a bit o `contiguous(ternaryQuantize(w).t)` de antes
+  ## (no forwardBit, o de `ternaryQuantize(contiguous(w.t)).t`).
+  doAssert w.ndim == 2 and w.device == devCpu and w.isContiguous
+  let outF = if srcTransposed: w.shape[1] else: w.shape[0]
+  let inF = if srcTransposed: w.shape[0] else: w.shape[1]
+  result = empty[T](@[inF, outF])
+  if outF == 0 or inF == 0: return result
+  when T is float32:
+    tnTernaryTF32(w.dataPtr, result.dataPtr, outF.cint, inF.cint,
+                  srcTransposed.cint)
+  else:
+    tnTernaryTF64(w.dataPtr, result.dataPtr, outF.cint, inF.cint,
+                  srcTransposed.cint)
+
 proc bitLinearNode[T](wMaster, bias, x: Tensor[T],
                       transposeGrad: bool): Tensor[T] =
   ## Forward ternário + STE como nó único (CPU): quantiza, matmul,
@@ -1486,12 +1894,17 @@ proc bitLinearNode[T](wMaster, bias, x: Tensor[T],
   ## ~95 cpu_ms num step 64x1024x1024 contra ~10 do Linear float:
   ## era grafo/cópia/backward strided, não o matmul. dW do STE é o
   ## gradiente em relação ao peso ternário, direto pro mestre.
-  let outF = wMaster.shape[0]
-  let inF = wMaster.shape[1]
+  ## `transposeGrad=false`: mestre [out, in] (BitLinear); `true`:
+  ## mestre [in, out] (forwardBit) e o dW volta transposto. O
+  ## preparo é fundido: um buffer só, já no layout do matmul.
+  let outF = if transposeGrad: wMaster.shape[1]
+             else: wMaster.shape[0]
+  let inF = if transposeGrad: wMaster.shape[0]
+            else: wMaster.shape[1]
   let rows = x.numel div inF
-  let wq = ternaryQuantize(wMaster)
+  let wqT = ternaryQuantizeT(wMaster, transposeGrad)  # [in, out]
   let x2 = reshape(x, @[rows, inF])
-  let y2 = matmul(x2, contiguous(wq.t)) + bias
+  let y2 = matmul(x2, wqT) + bias
   var outShape = x.shape
   outShape[^1] = outF
   let weight = wMaster
@@ -1499,10 +1912,10 @@ proc bitLinearNode[T](wMaster, bias, x: Tensor[T],
     proc (grad: seq[T]) =
       let g = tensor(grad, @[rows, outF])
       if x.requiresGrad:
-        let dx = matmul(g, wq)
-        let gp = x.gradPtr
-        let dp = dx.dataPtr
-        for i in 0 ..< dx.numel: gp[i] += dp[i]
+        # dx = g @ wq direto do layout [in, out], sem
+        # materializar a transposta do peso
+        mmTbKernel(g.dataPtr, wqT.dataPtr, x.gradPtr,
+                   rows, inF, outF)
       if weight.requiresGrad:
         let dw = matmul(contiguous(g.t), x2)   # [out, in]
         let gp = weight.gradPtr
@@ -1536,39 +1949,9 @@ proc forwardBit*[T](l: Linear[T], x: Tensor[T]): Tensor[T] =
   ## parâmetros, forward com peso ternário.
   if x.device == devCpu and x.isContiguous and
      l.weight.device == devCpu and l.weight.isContiguous:
-    # mestre transposto sem grafo; gradiente volta transposto
-    # direto pro peso original via nó com pai = l.weight
-    let wT = contiguous(detach(l.weight).t)
-    let outF = wT.shape[0]
-    let inF = wT.shape[1]
-    let rows = x.numel div inF
-    let wq = ternaryQuantize(wT)
-    let x2 = reshape(x, @[rows, inF])
-    let y2 = matmul(x2, contiguous(wq.t)) + l.bias
-    var outShape = x.shape
-    outShape[^1] = outF
-    let weight = l.weight
-    let bias = l.bias
-    return node(outShape, y2.data, [x, weight, bias],
-      proc (grad: seq[T]) =
-        let g = tensor(grad, @[rows, outF])
-        if x.requiresGrad:
-          let dx = matmul(g, wq)
-          let gp = x.gradPtr
-          let dp = dx.dataPtr
-          for i in 0 ..< dx.numel: gp[i] += dp[i]
-        if weight.requiresGrad:
-          let dw = matmul(contiguous(g.t), x2)
-          let gp = weight.gradPtr
-          let dp = dw.dataPtr
-          for o in 0 ..< outF:
-            for i in 0 ..< inF:
-              gp[i * outF + o] += dp[o * inF + i]
-        if bias.requiresGrad:
-          let db = sum(g, dim = 0)
-          let gp = bias.gradPtr
-          let dp = db.dataPtr
-          for i in 0 ..< outF: gp[i] += dp[i])
+    # mesmo nó fundido do BitLinear, com o mestre [in, out]:
+    # preparo num buffer só, dW volta transposto pro peso original
+    return bitLinearNode(l.weight, l.bias, x, true)
   let wT = contiguous(l.weight.t)          # [out, in]
   let wq = ternaryQuantize(wT)
   let wSte = contiguous((wq + (wT - detach(wT))).t)

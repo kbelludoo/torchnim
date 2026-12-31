@@ -3702,7 +3702,10 @@ proc mmKernel[T](a, b, o: ptr UncheckedArray[T], m, k, n: int) =
   when T is float32: tnMmF32(a, b, o, m.cint, k.cint, n.cint)
   else: tnMmF64(a, b, o, m.cint, k.cint, n.cint)
 
-proc mmTbKernel[T](g, b, o: ptr UncheckedArray[T], m, k, n: int) =
+proc mmTbKernel*[T](g, b, o: ptr UncheckedArray[T], m, k, n: int) =
+  ## dA = dOut @ B^T acumulando em `o` (B é [k, n] contíguo).
+  ## Exportado para nós fundidos (BitLinear) não materializarem
+  ## a transposta do peso só para o backward.
   when T is float32: tnMmTbF32(g, b, o, m.cint, k.cint, n.cint)
   else: tnMmTbF64(g, b, o, m.cint, k.cint, n.cint)
 
