@@ -119,6 +119,11 @@ def workload_meta():
     meta["sum_8m"] = ("Soma total 8M", 8_000_000 * 4, "GB/s")
     meta["dropout_fwdbwd"] = ("Dropout fwd+bwd 8M p=0.5",
                               8_000_000 * 4 * 3, "GB/s")
+    for nm, desc in (("mean_last", "mean dim=-1 4096x1024"),
+                     ("sum_last", "sum dim=-1 4096x1024"),
+                     ("max_last", "max dim=-1 4096x1024"),
+                     ("mean_first", "mean dim=0 4096x1024")):
+        meta[nm] = (desc, 4096 * 1024 * 4, "GB/s")
     return meta
 
 
@@ -649,6 +654,25 @@ def torch_bench(threads, quick):
         record("dropout_fwdbwd", 8_000_000, reps, ts,
                8_000_000 * 4 * 3, "GB/s", 0.0)
 
+    def bench_reduce(reps):
+        a = fill(4096 * 1024, 1).reshape(4096, 1024)
+        with torch.no_grad():
+            for name, f in (
+                    ("mean_last", lambda: a.mean(dim=-1)),
+                    ("sum_last", lambda: a.sum(dim=-1)),
+                    ("max_last", lambda: a.max(dim=-1).values),
+                    ("mean_first", lambda: a.mean(dim=0))):
+                chk = float(f().double().sum())
+                ts = []
+                for it in range(warmup + reps):
+                    t0 = time.perf_counter()
+                    y = f()
+                    if it >= warmup:
+                        ts.append((time.perf_counter() - t0) * 1000.0)
+                    chk = float(y.double().sum())
+                record(name, 4096, reps, ts, 4096 * 1024 * 4,
+                       "GB/s", chk)
+
     bench_mlp(reps_for(15))
     bench_bit(reps_for(15))
     bench_norm(reps_for(15))
@@ -656,6 +680,7 @@ def torch_bench(threads, quick):
     bench_pool_emb(reps_for(15))
     bench_misc(reps_for(15))
     bench_dropout(reps_for(15))
+    bench_reduce(reps_for(15))
     return results
 
 

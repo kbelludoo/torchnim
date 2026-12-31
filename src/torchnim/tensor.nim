@@ -2633,10 +2633,38 @@ static void NAME(const T* a, T* o, int rows, int last, T scale) { \
 }
 TN_PAR_SUM_LAST(float, tn_red_f32_sum_last_par, tn_red_f32_sum_last)
 TN_PAR_SUM_LAST(double, tn_red_f64_sum_last_par, tn_red_f64_sum_last)
-TN_PAR_ROWS(float, tn_red_f32_max_last_val_par,
-            tn_red_f32_max_last_val)
-TN_PAR_ROWS(double, tn_red_f64_max_last_val_par,
-            tn_red_f64_max_last_val)
+/* max ultima dim: saida [rows], offset da faixa e begin (nao
+   begin*last como no softmax; bug achado pelo bench 4096x1024
+   inferencia: escrita fora do buffer). */
+#define TN_PAR_MAX_LAST(T, NAME, IMPL) \
+typedef struct { const T* a; T* o; int last; } NAME##_ctx; \
+static void NAME##_range(void* vctx, int begin, int end) { \
+  NAME##_ctx* x = (NAME##_ctx*)vctx; \
+  IMPL(x->a + (long)begin * x->last, x->o + begin, end - begin, \
+       x->last); \
+} \
+static void NAME(const T* a, T* o, int rows, int last) { \
+  NAME##_ctx ctx; \
+  ctx.a = a; ctx.o = o; ctx.last = last; \
+  int threads = tn_gemm_threads(); \
+  if ((long long)rows * last < 2097152 || threads <= 1 || \
+      !tn_ew_threads_ok()) { \
+    IMPL(a, o, rows, last); \
+    return; \
+  } \
+  int want = threads * 2; \
+  int chunk = (rows + want - 1) / want; \
+  if (chunk < 1) chunk = 1; \
+  tn_range_ctx rc; \
+  rc.fn = NAME##_range; rc.ctx = &ctx; rc.n = rows; \
+  rc.chunk = chunk; \
+  tn_parfor(tn_range_task, &rc, (rows + chunk - 1) / chunk, \
+            (long long)rows * last); \
+}
+TN_PAR_MAX_LAST(float, tn_red_f32_max_last_val_par,
+                tn_red_f32_max_last_val)
+TN_PAR_MAX_LAST(double, tn_red_f64_max_last_val_par,
+                tn_red_f64_max_last_val)
 
 /* Cross-entropy fundida CPU: por linha, softmax estavel + loss;
    guarda probs p/ o backward (grad = (probs - onehot) * g/N).

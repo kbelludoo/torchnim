@@ -437,6 +437,24 @@ proc benchDropout(reps: int) =
   report("dropout_fwdbwd", 8_000_000, reps, ts,
          float64(8_000_000 * 4 * 3), "GB/s", chk)
 
+proc benchReduce(reps: int) =
+  let a = tensor(fillData(4096 * 1024, 1), @[4096, 1024], false)
+  for (name, f) in [
+      ("mean_last", proc(): Tensor[float32] = mean(a, dim = -1)),
+      ("sum_last", proc(): Tensor[float32] = sum(a, dim = -1)),
+      ("max_last", proc(): Tensor[float32] = max(a, dim = -1)),
+      ("mean_first", proc(): Tensor[float32] = mean(a, dim = 0))]:
+    var ts: seq[float64]
+    var chk = 0.0
+    for _ in 1 .. warmup: chk = checksum(f())
+    for _ in 1 .. reps:
+      let t0 = epochTime()
+      let y = f()
+      ts.add (epochTime() - t0) * 1000.0
+      chk = checksum(y)
+    report(name, 4096, reps, ts, float64(4096 * 1024 * 4),
+           "GB/s", chk)
+
 when isMainModule:
   echo &"torchnim bench CPU f32 (quick={quick}, warmup={warmup}, " &
        &"OMP_NUM_THREADS={getEnv(\"OMP_NUM_THREADS\", \"(padrao)\")})"
@@ -450,3 +468,4 @@ when isMainModule:
   benchPoolEmb(repsFor(15))
   benchMisc(repsFor(15))
   benchDropout(repsFor(15))
+  benchReduce(repsFor(15))
