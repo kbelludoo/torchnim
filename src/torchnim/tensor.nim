@@ -5195,7 +5195,87 @@ static void NAME(const T* __restrict__ g, \
 }
 TN_SCATTER_ROWS(float, tn_scatter_rows_f32)
 TN_SCATTER_ROWS(double, tn_scatter_rows_f64)
+/* Embedding paralelo: fwd copia linhas (dst disjunto por indice);
+   bwd particiona por idx % nthreads (dst disjunto por tarefa,
+   deterministico, sem atomics; cada tarefa varre os indices).
+   Antes serial: embedding 8192x256 Kaggle 6,6 ms contra 3,0
+   do PyTorch. */
+#include <stdlib.h>
+typedef void (*tn_task_fn)(void* ctx, int task);
+void tn_parfor(tn_task_fn fn, void* ctx, int ntasks, long long work);
+int tn_gemm_threads(void);
+#define TN_INDEX_ROWS(T, NAME, SERIAL) \
+typedef struct { \
+  const T* src; const long* idx; T* dst; T* gx; \
+  int nidx, row, chunk, nparts; \
+} NAME##_ctx; \
+static void NAME##_fwd_task(void* vctx, int task) { \
+  NAME##_ctx* c = (NAME##_ctx*)vctx; \
+  int begin = task * c->chunk; \
+  int end = begin + c->chunk < c->nidx ? begin + c->chunk : c->nidx; \
+  for (int i = begin; i < end; i++) \
+    memcpy(c->dst + (long)i * c->row, \
+           c->src + c->idx[i] * c->row, sizeof(T) * c->row); \
+} \
+static void NAME##_fwd(const T* src, const long* idx, T* dst, \
+                       int nidx, int row) { \
+  NAME##_ctx c; \
+  c.src = src; c.idx = idx; c.dst = dst; c.nidx = nidx; \
+  c.row = row; \
+  int want = tn_gemm_threads() * 2; \
+  c.chunk = (nidx + want - 1) / want; \
+  if (c.chunk < 1) c.chunk = 1; \
+  tn_parfor(NAME##_fwd_task, &c, (nidx + c.chunk - 1) / c.chunk, \
+            (long long)nidx * row); \
+} \
+static void NAME##_bwd_task(void* vctx, int task) { \
+  NAME##_ctx* c = (NAME##_ctx*)vctx; \
+  for (int i = 0; i < c->nidx; i++) { \
+    if ((int)(c->idx[i] % c->nparts) != task) continue; \
+    T* dst = c->gx + c->idx[i] * c->row; \
+    const T* src = c->src + (long)i * c->row; \
+    for (int j = 0; j < c->row; j++) dst[j] += src[j]; \
+  } \
+} \
+static void NAME##_bwd(const T* g, const long* idx, T* gx, \
+                       int nidx, int row) { \
+  int threads = tn_gemm_threads(); \
+  const char* e = getenv("TORCHNIM_EW_THREADS"); \
+  if (threads <= 1 || (long long)nidx * row < 262144 || \
+      (e && e[0] == '0')) { \
+    SERIAL(g, idx, gx, nidx, row); \
+    return; \
+  } \
+  NAME##_ctx c; \
+  c.src = g; c.idx = idx; c.gx = gx; c.nidx = nidx; c.row = row; \
+  c.nparts = threads; \
+  tn_parfor(NAME##_bwd_task, &c, threads, \
+            (long long)nidx * row * 4); \
+}
+TN_INDEX_ROWS(float, tn_index_rows_f32, tn_scatter_rows_f32)
+TN_INDEX_ROWS(double, tn_index_rows_f64, tn_scatter_rows_f64)
 """.}
+
+proc tnIndexRowsFwdF32(src: ptr UncheckedArray[float32],
+                       idx: ptr UncheckedArray[clong],
+                       dst: ptr UncheckedArray[float32],
+                       nidx, row: cint)
+  {.importc: "tn_index_rows_f32_fwd", nodecl.}
+proc tnIndexRowsFwdF64(src: ptr UncheckedArray[float64],
+                       idx: ptr UncheckedArray[clong],
+                       dst: ptr UncheckedArray[float64],
+                       nidx, row: cint)
+  {.importc: "tn_index_rows_f64_fwd", nodecl.}
+proc tnIndexRowsBwdF32(g: ptr UncheckedArray[float32],
+                       idx: ptr UncheckedArray[clong],
+                       gx: ptr UncheckedArray[float32],
+                       nidx, row: cint)
+  {.importc: "tn_index_rows_f32_bwd", nodecl.}
+proc tnIndexRowsBwdF64(g: ptr UncheckedArray[float64],
+                       idx: ptr UncheckedArray[clong],
+                       gx: ptr UncheckedArray[float64],
+                       nidx, row: cint)
+  {.importc: "tn_index_rows_f64_bwd", nodecl.}
 
 proc tnScatterRowsF32(g: ptr UncheckedArray[float32],
                       idx: ptr UncheckedArray[clong],
@@ -5240,24 +5320,31 @@ proc indexSelect*[T](t: Tensor[T], dim: int,
     # caminho rápido: copia linhas inteiras (é o batch do DataLoader)
     let rowSize = t.numel div t.shape[0]
     var data = newSeqUninit[T](indices.len * rowSize)
+    var idxCopy = newSeq[clong](indices.len)
     for i, idx in indices:
       doAssert idx >= 0 and idx < t.shape[0]
-      copyMem(addr data[i * rowSize],
-              addr t.storage.data[t.offset + idx * rowSize],
-              rowSize * sizeof(T))
+      idxCopy[i] = idx.clong
+    if indices.len > 0:
+      let srcPtr = cast[ptr UncheckedArray[T]](
+        addr t.storage.data[t.offset])
+      let dstPtr = cast[ptr UncheckedArray[T]](addr data[0])
+      let idxPtr = cast[ptr UncheckedArray[clong]](
+        addr idxCopy[0])
+      when T is float32:
+        tnIndexRowsFwdF32(srcPtr, idxPtr, dstPtr,
+                          indices.len.cint, rowSize.cint)
+      else:
+        tnIndexRowsFwdF64(srcPtr, idxPtr, dstPtr,
+                          indices.len.cint, rowSize.cint)
     result = fromData(outShape, data, t.requiresGrad)
-    var idxCopy = newSeq[clong](if t.requiresGrad: indices.len
-                                else: 0)
-    for i, idx in indices:
-      if t.requiresGrad: idxCopy[i] = idx.clong
     attachGraph(result, [t]):
       if idxCopy.len > 0:
         when T is float32:
-          tnScatterRowsF32(gradAddr(outT),
+          tnIndexRowsBwdF32(gradAddr(outT),
             cast[ptr UncheckedArray[clong]](addr idxCopy[0]),
             gradAddr(t), idxCopy.len.cint, rowSize.cint)
         else:
-          tnScatterRowsF64(gradAddr(outT),
+          tnIndexRowsBwdF64(gradAddr(outT),
             cast[ptr UncheckedArray[clong]](addr idxCopy[0]),
             gradAddr(t), idxCopy.len.cint, rowSize.cint)
     return result

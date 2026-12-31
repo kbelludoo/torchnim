@@ -346,6 +346,53 @@ proc benchConv(reps: int) =
          3.0 * 2.0 * float64(8 * 32 * 32 * 64 * 32 * 9),
          "GFLOPS", chk)
 
+proc benchPoolEmb(reps: int) =
+  let x = tensor(fillData(64 * 32 * 28 * 28, 1), @[64, 32, 28, 28],
+                 true)
+  for (name, f) in [
+      ("maxpool_fwdbwd", proc(): Tensor[float32] = maxPool2d(x, 2)),
+      ("avgpool_fwdbwd", proc(): Tensor[float32] = avgPool2d(x, 2))]:
+    let y0 = f()
+    let chk = checksum(y0)
+    freeGraph(y0)
+    var ts: seq[float64]
+    for _ in 1 .. warmup:
+      zeroGrad(@[x])
+      let loss = sum(f())
+      loss.backward()
+      freeGraph(loss)
+    for _ in 1 .. reps:
+      zeroGrad(@[x])
+      let t0 = epochTime()
+      let loss = sum(f())
+      loss.backward()
+      ts.add (epochTime() - t0) * 1000.0
+      freeGraph(loss)
+    report(name, 64, reps, ts, float64(64 * 32 * 28 * 28 * 4 * 2),
+           "GB/s", chk)
+  let emb = Embedding[float32](
+    weight: tensor(fillData(10000 * 256, 3), @[10000, 256], true))
+  var idx = newSeq[int](8192)
+  for i in 0 ..< idx.len: idx[i] = (i * 37) mod 10000
+  let y0 = emb.forward(idx)
+  let chk = checksum(y0)
+  freeGraph(y0)
+  var ts: seq[float64]
+  for _ in 1 .. warmup:
+    zeroGrad(@[emb.weight])
+    let loss = sum(emb.forward(idx))
+    loss.backward()
+    freeGraph(loss)
+  for _ in 1 .. reps:
+    zeroGrad(@[emb.weight])
+    let t0 = epochTime()
+    let loss = sum(emb.forward(idx))
+    loss.backward()
+    ts.add (epochTime() - t0) * 1000.0
+    freeGraph(loss)
+  report("embedding_fwdbwd", 8192, reps, ts,
+         float64(8192 * 256 * 4 * 2), "GB/s", chk)
+
 when isMainModule:
   echo &"torchnim bench CPU f32 (quick={quick}, warmup={warmup}, " &
        &"OMP_NUM_THREADS={getEnv(\"OMP_NUM_THREADS\", \"(padrao)\")})"
@@ -356,3 +403,4 @@ when isMainModule:
   benchBit(repsFor(15))
   benchNorm(repsFor(15))
   benchConv(repsFor(7))
+  benchPoolEmb(repsFor(15))

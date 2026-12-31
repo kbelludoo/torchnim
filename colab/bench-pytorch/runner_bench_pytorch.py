@@ -108,6 +108,12 @@ def workload_meta():
     meta["conv2d_fwdbwd"] = ("Conv2d fwd+bwd 8x32x32x32->64 k3",
                              3 * 2.0 * 8 * 32 * 32 * 64 * 32 * 9,
                              "GFLOPS")
+    meta["maxpool_fwdbwd"] = ("MaxPool2d fwd+bwd 64x32x28x28 k2",
+                              64 * 32 * 28 * 28 * 4 * 2, "GB/s")
+    meta["avgpool_fwdbwd"] = ("AvgPool2d fwd+bwd 64x32x28x28 k2",
+                              64 * 32 * 28 * 28 * 4 * 2, "GB/s")
+    meta["embedding_fwdbwd"] = ("Embedding fwd+bwd 8192x256/10000",
+                                8192 * 256 * 4 * 2, "GB/s")
     return meta
 
 
@@ -564,10 +570,47 @@ def torch_bench(threads, quick):
         record("conv2d_fwdbwd", 8, reps, ts,
                3 * 2.0 * 8 * 32 * 32 * 64 * 32 * 9, "GFLOPS", chk)
 
+    def bench_pool_emb(reps):
+        x = fill(64 * 32 * 28 * 28, 1).reshape(64, 32, 28, 28)
+        x.requires_grad_(True)
+        for name, f in (
+                ("maxpool_fwdbwd",
+                 lambda: torch.nn.functional.max_pool2d(x, 2)),
+                ("avgpool_fwdbwd",
+                 lambda: torch.nn.functional.avg_pool2d(x, 2))):
+            with torch.no_grad():
+                chk = float(f().double().sum())
+            ts = []
+            for it in range(warmup + reps):
+                x.grad = None
+                t0 = time.perf_counter()
+                loss = f().sum()
+                loss.backward()
+                if it >= warmup:
+                    ts.append((time.perf_counter() - t0) * 1000.0)
+            record(name, 64, reps, ts, 64 * 32 * 28 * 28 * 4 * 2,
+                   "GB/s", chk)
+        emb = torch.nn.Embedding(10000, 256)
+        with torch.no_grad():
+            emb.weight.copy_(fill(10000 * 256, 3).reshape(10000, 256))
+            idx = torch.tensor([(i * 37) % 10000 for i in range(8192)])
+            chk = float(emb(idx).double().sum())
+        ts = []
+        for it in range(warmup + reps):
+            emb.weight.grad = None
+            t0 = time.perf_counter()
+            loss = emb(idx).sum()
+            loss.backward()
+            if it >= warmup:
+                ts.append((time.perf_counter() - t0) * 1000.0)
+        record("embedding_fwdbwd", 8192, reps, ts,
+               8192 * 256 * 4 * 2, "GB/s", chk)
+
     bench_mlp(reps_for(15))
     bench_bit(reps_for(15))
     bench_norm(reps_for(15))
     bench_conv(reps_for(7))
+    bench_pool_emb(reps_for(15))
     return results
 
 
