@@ -330,6 +330,128 @@ static void NAME##_col2im(const T* dcol, T* gx, int n, int cin, \
   if (c.chunk < 1) c.chunk = 1; \
   tn_parfor(NAME##_col2im_task, &c, \
             (slices + c.chunk - 1) / c.chunk, elems); \
+} \
+/* im2col transposto [kdim, n*hw]: GEMM vira [cout,kdim]@[kdim,rows] \
+   (N grande, saida ja NCHW sem permute) e col2im le o mesmo layout. \
+   Paralelo por fatias (ni,ci): escrita sequencial em wo. */ \
+static void NAME##_im2colt_slices(const T* x, T* col, int s0, \
+                                  int s1, int n, int cin, int h, \
+                                  int w, int hout, int wout, \
+                                  int kh, int kw, int stride, \
+                                  int padding) { \
+  int hw = hout * wout; \
+  int rows = n * hw; \
+  for (int s = s0; s < s1; s++) { \
+    int ni = s / cin, ci = s % cin; \
+    const T* xs = x + ((long)ni * cin + ci) * h * w; \
+    for (int ki = 0; ki < kh; ki++) \
+      for (int kj = 0; kj < kw; kj++) { \
+        T* dst = col + ((long)ni * cin * kh * kw + \
+                        (ci * kh + ki) * kw + kj) * hw; \
+        for (int ho = 0; ho < hout; ho++) { \
+          int hi = ho * stride + ki - padding; \
+          T* drow = dst + (long)ho * wout; \
+          if (hi < 0 || hi >= h) { \
+            for (int wo = 0; wo < wout; wo++) drow[wo] = (T)0; \
+          } else { \
+            const T* xrow = xs + (long)hi * w; \
+            for (int wo = 0; wo < wout; wo++) { \
+              int wi = wo * stride + kj - padding; \
+              drow[wo] = (wi >= 0 && wi < w) ? xrow[wi] : (T)0; \
+            } \
+          } \
+        } \
+      } \
+  } \
+} \
+static void NAME##_im2colt_task(void* vctx, int task) { \
+  NAME##_ctx* c = (NAME##_ctx*)vctx; \
+  int slices = c->n * c->cin; \
+  int begin = task * c->chunk; \
+  int end = begin + c->chunk < slices ? begin + c->chunk : slices; \
+  if (begin < end) \
+    NAME##_im2colt_slices(c->x, c->col, begin, end, c->n, c->cin, \
+                          c->h, c->w, c->hout, c->wout, c->kh, \
+                          c->kw, c->stride, c->padding); \
+} \
+static void NAME##_im2colt(const T* x, T* col, int n, int cin, \
+                           int h, int w, int hout, int wout, \
+                           int kh, int kw, int stride, \
+                           int padding) { \
+  int slices = n * cin; \
+  long long elems = (long long)n * hout * wout * cin * kh * kw; \
+  if (!tn_conv_par_ok(elems)) { \
+    NAME##_im2colt_slices(x, col, 0, slices, n, cin, h, w, hout, \
+                          wout, kh, kw, stride, padding); \
+    return; \
+  } \
+  NAME##_ctx c; \
+  c.x = x; c.col = col; c.n = n; c.cin = cin; c.h = h; c.w = w; \
+  c.hout = hout; c.wout = wout; c.kh = kh; c.kw = kw; \
+  c.stride = stride; c.padding = padding; \
+  int want = tn_gemm_threads() * 2; \
+  c.chunk = (slices + want - 1) / want; \
+  if (c.chunk < 1) c.chunk = 1; \
+  tn_parfor(NAME##_im2colt_task, &c, \
+            (slices + c.chunk - 1) / c.chunk, elems); \
+} \
+static void NAME##_col2imt_slices(const T* dcol, T* gx, int s0, \
+                                  int s1, int n, int cin, int h, \
+                                  int w, int hout, int wout, \
+                                  int kh, int kw, int stride, \
+                                  int padding) { \
+  int hw = hout * wout; \
+  int rows = n * hw; \
+  for (int s = s0; s < s1; s++) { \
+    int ni = s / cin, ci = s % cin; \
+    T* gxs = gx + (long)s * h * w; \
+    for (int ki = 0; ki < kh; ki++) \
+      for (int kj = 0; kj < kw; kj++) { \
+        const T* src = dcol + ((long)ni * cin * kh * kw + \
+                               (ci * kh + ki) * kw + kj) * hw; \
+        for (int ho = 0; ho < hout; ho++) { \
+          int hi = ho * stride + ki - padding; \
+          if (hi < 0 || hi >= h) continue; \
+          const T* srow = src + (long)ho * wout; \
+          T* grow = gxs + (long)hi * w; \
+          for (int wo = 0; wo < wout; wo++) { \
+            int wi = wo * stride + kj - padding; \
+            if (wi >= 0 && wi < w) grow[wi] += srow[wo]; \
+          } \
+        } \
+      } \
+  } \
+} \
+static void NAME##_col2imt_task(void* vctx, int task) { \
+  NAME##_ctx* c = (NAME##_ctx*)vctx; \
+  int slices = c->n * c->cin; \
+  int begin = task * c->chunk; \
+  int end = begin + c->chunk < slices ? begin + c->chunk : slices; \
+  if (begin < end) \
+    NAME##_col2imt_slices(c->dcol, c->gx, begin, end, c->n, \
+                          c->cin, c->h, c->w, c->hout, c->wout, \
+                          c->kh, c->kw, c->stride, c->padding); \
+} \
+static void NAME##_col2imt(const T* dcol, T* gx, int n, int cin, \
+                           int h, int w, int hout, int wout, \
+                           int kh, int kw, int stride, \
+                           int padding) { \
+  int slices = n * cin; \
+  long long elems = (long long)n * hout * wout * cin * kh * kw; \
+  if (!tn_conv_par_ok(elems)) { \
+    NAME##_col2imt_slices(dcol, gx, 0, slices, n, cin, h, w, hout, \
+                          wout, kh, kw, stride, padding); \
+    return; \
+  } \
+  NAME##_ctx c; \
+  c.dcol = dcol; c.gx = gx; c.n = n; c.cin = cin; c.h = h; \
+  c.w = w; c.hout = hout; c.wout = wout; c.kh = kh; c.kw = kw; \
+  c.stride = stride; c.padding = padding; \
+  int want = tn_gemm_threads() * 2; \
+  c.chunk = (slices + want - 1) / want; \
+  if (c.chunk < 1) c.chunk = 1; \
+  tn_parfor(NAME##_col2imt_task, &c, \
+            (slices + c.chunk - 1) / c.chunk, elems); \
 }
 TN_CONV(float, tn_conv_f32)
 TN_CONV(double, tn_conv_f64)
@@ -402,6 +524,22 @@ proc tnCol2imF32(dcol, gx: ptr UncheckedArray[float32],
 proc tnCol2imF64(dcol, gx: ptr UncheckedArray[float64],
                  n, cin, h, w, hout, wout, kh, kw, stride,
                  padding: cint) {.importc: "tn_conv_f64_col2im", nodecl.}
+proc tnIm2colTF32(x, col: ptr UncheckedArray[float32],
+                  n, cin, h, w, hout, wout, kh, kw, stride,
+                  padding: cint)
+  {.importc: "tn_conv_f32_im2colt", nodecl.}
+proc tnIm2colTF64(x, col: ptr UncheckedArray[float64],
+                  n, cin, h, w, hout, wout, kh, kw, stride,
+                  padding: cint)
+  {.importc: "tn_conv_f64_im2colt", nodecl.}
+proc tnCol2imTF32(dcol, gx: ptr UncheckedArray[float32],
+                  n, cin, h, w, hout, wout, kh, kw, stride,
+                  padding: cint)
+  {.importc: "tn_conv_f32_col2imt", nodecl.}
+proc tnCol2imTF64(dcol, gx: ptr UncheckedArray[float64],
+                  n, cin, h, w, hout, wout, kh, kw, stride,
+                  padding: cint)
+  {.importc: "tn_conv_f64_col2imt", nodecl.}
 
 proc forward*[T](c: Conv2d[T], x: Tensor[T]): Tensor[T] =
   ## x: [N, Cin, H, W] -> [N, Cout, Hout, Wout], via im2col + matmul
@@ -421,21 +559,32 @@ proc forward*[T](c: Conv2d[T], x: Tensor[T]): Tensor[T] =
     # col2im em kernel. (Antes: índices montados em Nim a cada
     # forward + gather/scatter escalar no grafo.)
     let rows = n * hout * wout
+    let hw = hout * wout
     let kdim = cin * kh * kw
-    var col = empty[T](@[rows, kdim])
+    # im2col transposto por imagem [n, kdim, hw]: GEMM
+    # [cout,kdim]@[kdim,hw] por imagem (N=hw grande, saida ja
+    # NCHW sem permute; antes [rows,kdim]@[kdim,cout] + permute
+    # NHWC->NCHW + transposta do grad no backward).
+    var colT = empty[T](@[n, kdim, hw])
     when T is float32:
-      tnIm2colF32(x.dataPtr, col.dataPtr, n.cint, cin.cint,
-                  h.cint, w.cint, hout.cint, wout.cint, kh.cint,
-                  kw.cint, c.stride.cint, c.padding.cint)
+      tnIm2colTF32(x.dataPtr, colT.dataPtr, n.cint, cin.cint,
+                   h.cint, w.cint, hout.cint, wout.cint, kh.cint,
+                   kw.cint, c.stride.cint, c.padding.cint)
     else:
-      tnIm2colF64(x.dataPtr, col.dataPtr, n.cint, cin.cint,
-                  h.cint, w.cint, hout.cint, wout.cint, kh.cint,
-                  kw.cint, c.stride.cint, c.padding.cint)
+      tnIm2colTF64(x.dataPtr, colT.dataPtr, n.cint, cin.cint,
+                   h.cint, w.cint, hout.cint, wout.cint, kh.cint,
+                   kw.cint, c.stride.cint, c.padding.cint)
     let wmat = reshape(c.weight, @[cout, kdim])  # view do mestre
-    let outFlat = matmul(col, contiguous(wmat.t)) + c.bias
-    let outT = contiguous(
-      permute(reshape(outFlat, @[n, hout, wout, cout]),
-              @[0, 3, 1, 2]))
+    var outT = zeros[T](@[n, cout, hout, wout])
+    for ni in 0 ..< n:
+      let colNi = reshape(slice(colT, 0, ni, ni + 1), @[kdim, hw])
+      # bias como [cout,1] (broadcast mode 3); [1,cout,1,1] no
+      # tensor 4D caia no broadcast generico escalar com div/mod
+      let yNi = matmul(wmat, colNi) + reshape(c.bias, @[cout, 1])
+      let op = cast[ptr UncheckedArray[T]](
+        cast[uint](outT.dataPtr) +
+        uint(ni * cout * hw * sizeof(T)))
+      copyMem(op, yNi.dataPtr, cout * hw * sizeof(T))
     let weight = c.weight
     let bias = c.bias
     let stride = c.stride
@@ -443,40 +592,47 @@ proc forward*[T](c: Conv2d[T], x: Tensor[T]): Tensor[T] =
     return node(@[n, cout, hout, wout], takeData(outT),
                 [x, weight, bias],
       proc (grad: openArray[T]) =
-        # grad [n, cout, hout, wout] -> g [rows, cout] num passe só,
-        # direto do openArray (antes: tensor(grad) copiava o grad
-        # inteiro e o permute copiava de novo)
-        var g = newSeqUninit[T](rows * cout)
-        let hw = hout * wout
-        let gp0 = cast[ptr UncheckedArray[T]](addr g[0])
-        let gradPtr = cast[ptr UncheckedArray[T]](
+        # grad ja esta em [n, cout, hw]: GEMMs por imagem direto
+        # do ponteiro, sem transposta do grad.
+        let gp0 = cast[ptr UncheckedArray[T]](
           unsafeAddr grad[0])
-        when T is float32:
-          tnConvGradTF32(gradPtr, gp0, n.cint, cout.cint, hw.cint)
-        else:
-          tnConvGradTF64(gradPtr, gp0, n.cint, cout.cint, hw.cint)
+        proc offsetP(p: ptr UncheckedArray[T],
+                     elems: int): ptr UncheckedArray[T] =
+          cast[ptr UncheckedArray[T]](
+            cast[uint](p) + uint(elems * sizeof(T)))
         if bias.requiresGrad:
-          when T is float32:
-            tnConvBiasF32(gp0, bias.gradPtr, rows.cint, cout.cint)
-          else:
-            tnConvBiasF64(gp0, bias.gradPtr, rows.cint, cout.cint)
+          let gp = bias.gradPtr
+          for ni in 0 ..< n:
+            for co in 0 ..< cout:
+              var acc: T = 0
+              let base = (ni * cout + co) * hw
+              for pos in 0 ..< hw: acc += grad[base + pos]
+              gp[co] += acc
         if weight.requiresGrad:
-          mmTaKernel(gp0, col.dataPtr, weight.gradPtr,
-                     rows, cout, kdim)  # dw [cout, kdim]
+          for ni in 0 ..< n:
+            # dw += g[cout,hw] @ colT[ni]^T
+            mmTbKernel(offsetP(gp0, ni * cout * hw),
+                       offsetP(colT.dataPtr, ni * kdim * hw),
+                       weight.gradPtr, cout, kdim, hw)
         if x.requiresGrad:
-          var dcol = newSeq[T](rows * kdim)  # kernel acumula
-          let dp = cast[ptr UncheckedArray[T]](addr dcol[0])
-          mmKernel(gp0, wmat.dataPtr, dp, rows, cout, kdim)
+          var dcolT = newSeq[T](n * kdim * hw)
+          let dp = cast[ptr UncheckedArray[T]](addr dcolT[0])
+          for ni in 0 ..< n:
+            # dcolT[ni] = wmat^T @ g[ni]
+            mmTaKernel(wmat.dataPtr,
+                       offsetP(gp0, ni * cout * hw),
+                       offsetP(dp, ni * kdim * hw),
+                       cout, kdim, hw)
           when T is float32:
-            tnCol2imF32(dp, x.gradPtr, n.cint,
-                        cin.cint, h.cint, w.cint, hout.cint,
-                        wout.cint, kh.cint, kw.cint,
-                        stride.cint, padding.cint)
+            tnCol2imTF32(dp, x.gradPtr, n.cint,
+                         cin.cint, h.cint, w.cint, hout.cint,
+                         wout.cint, kh.cint, kw.cint,
+                         stride.cint, padding.cint)
           else:
-            tnCol2imF64(dp, x.gradPtr, n.cint,
-                        cin.cint, h.cint, w.cint, hout.cint,
-                        wout.cint, kh.cint, kw.cint,
-                        stride.cint, padding.cint))
+            tnCol2imTF64(dp, x.gradPtr, n.cint,
+                         cin.cint, h.cint, w.cint, hout.cint,
+                         wout.cint, kh.cint, kw.cint,
+                         stride.cint, padding.cint))
   # im2col: linhas = posições de saída, colunas = janela achatada
   var indices = newSeq[int](n * hout * wout * cin * kh * kw)
   var pos = 0
