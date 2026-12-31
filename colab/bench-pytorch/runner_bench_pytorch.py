@@ -99,6 +99,12 @@ def workload_meta():
     meta["packed_fwd_m256"] = (
         "PackedBitLinear fwd m=256 1024x1024 (torch: Linear float)",
         2.0 * 256 * 1024 * 1024, "GFLOPS")
+    meta["layernorm_fwdbwd"] = ("LayerNorm fwd+bwd 4096x1024",
+                                4096 * 1024 * 4 * 4, "GB/s")
+    meta["rmsnorm_fwdbwd"] = ("RMSNorm fwd+bwd 4096x1024",
+                              4096 * 1024 * 4 * 4, "GB/s")
+    meta["crossentropy_fwdbwd"] = ("CrossEntropy fwd+bwd 4096x1000",
+                                   4096 * 1000 * 4 * 3, "GB/s")
     return meta
 
 
@@ -496,8 +502,46 @@ def torch_bench(threads, quick):
     bench_matmul(512, reps_for(15))
     bench_matmul(1024, reps_for(7))
     bench_elementwise(8_000_000, reps_for(7))
+    def bench_norm(reps):
+        rows, cols = 4096, 1024
+        x = fill(rows * cols, 1).reshape(rows, cols).requires_grad_(True)
+        ln = torch.nn.LayerNorm(cols)
+        rn = torch.nn.RMSNorm(cols)
+        for name, mod in (("layernorm_fwdbwd", ln),
+                          ("rmsnorm_fwdbwd", rn)):
+            with torch.no_grad():
+                chk = float(mod(x).double().sum())
+            params = [x] + list(ln.parameters()) + list(rn.parameters())
+            ts = []
+            for it in range(warmup + reps):
+                for p in params:
+                    p.grad = None
+                t0 = time.perf_counter()
+                loss = mod(x).sum()
+                loss.backward()
+                if it >= warmup:
+                    ts.append((time.perf_counter() - t0) * 1000.0)
+            record(name, rows, reps, ts, rows * cols * 4 * 4,
+                   "GB/s", chk)
+        logits = fill(rows * 1000, 1).reshape(rows, 1000)
+        logits.requires_grad_(True)
+        targets = torch.tensor([(i * 37) % 1000 for i in range(rows)])
+        chk = float(torch.nn.functional.cross_entropy(
+            logits, targets).detach())
+        ts = []
+        for it in range(warmup + reps):
+            logits.grad = None
+            t0 = time.perf_counter()
+            loss = torch.nn.functional.cross_entropy(logits, targets)
+            loss.backward()
+            if it >= warmup:
+                ts.append((time.perf_counter() - t0) * 1000.0)
+        record("crossentropy_fwdbwd", rows, reps, ts,
+               rows * 1000 * 4 * 3, "GB/s", chk)
+
     bench_mlp(reps_for(15))
     bench_bit(reps_for(15))
+    bench_norm(reps_for(15))
     return results
 
 

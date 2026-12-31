@@ -266,6 +266,56 @@ proc benchBit(reps: int) =
     report(name, m, preps, pts, 2.0 * float64(m * d * d),
            "GFLOPS", pchk)
 
+proc benchNorm(reps: int) =
+  ## LayerNorm/RMSNorm fwd+bwd 4096x1024 e CE 4096x1000.
+  const rows = 4096
+  const cols = 1024
+  let x = tensor(fillData(rows * cols, 1), @[rows, cols], true)
+  let ln = initLayerNorm[float32](cols)
+  let rn = initRMSNorm[float32](cols)
+  for (name, f) in [
+      ("layernorm_fwdbwd", proc(): Tensor[float32] = ln.forward(x)),
+      ("rmsnorm_fwdbwd", proc(): Tensor[float32] = rn.forward(x))]:
+    let y0 = f()
+    let chk = checksum(y0)
+    freeGraph(y0)
+    var ts: seq[float64]
+    for _ in 1 .. warmup:
+      zeroGrad(@[x] & ln.parameters & rn.parameters)
+      let loss = sum(f())
+      loss.backward()
+      freeGraph(loss)
+    for _ in 1 .. reps:
+      zeroGrad(@[x] & ln.parameters & rn.parameters)
+      let t0 = epochTime()
+      let loss = sum(f())
+      loss.backward()
+      ts.add (epochTime() - t0) * 1000.0
+      freeGraph(loss)
+    report(name, rows, reps, ts, float64(rows * cols * 4 * 4),
+           "GB/s", chk)
+  let logits = tensor(fillData(rows * 1000, 1), @[rows, 1000], true)
+  var targets = newSeq[int](rows)
+  for i in 0 ..< rows: targets[i] = (i * 37) mod 1000
+  let ce0 = crossEntropyLoss(logits, targets)
+  let chkCe = float64(ce0.item())
+  freeGraph(ce0)
+  var ts: seq[float64]
+  for _ in 1 .. warmup:
+    zeroGrad(@[logits])
+    let loss = crossEntropyLoss(logits, targets)
+    loss.backward()
+    freeGraph(loss)
+  for _ in 1 .. reps:
+    zeroGrad(@[logits])
+    let t0 = epochTime()
+    let loss = crossEntropyLoss(logits, targets)
+    loss.backward()
+    ts.add (epochTime() - t0) * 1000.0
+    freeGraph(loss)
+  report("crossentropy_fwdbwd", rows, reps, ts,
+         float64(rows * 1000 * 4 * 3), "GB/s", chkCe)
+
 when isMainModule:
   echo &"torchnim bench CPU f32 (quick={quick}, warmup={warmup}, " &
        &"OMP_NUM_THREADS={getEnv(\"OMP_NUM_THREADS\", \"(padrao)\")})"
@@ -274,3 +324,4 @@ when isMainModule:
   benchElementwise(8_000_000, repsFor(7))
   benchMlp(repsFor(15))
   benchBit(repsFor(15))
+  benchNorm(repsFor(15))

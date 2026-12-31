@@ -826,6 +826,237 @@ static void NAME(const T* __restrict__ x, \
 }
 TN_RMS_BWD(float, tn_rms_bwd_f32)
 TN_RMS_BWD(double, tn_rms_bwd_f64)
+#ifdef TN_NN_AVX2
+/* LN/RMS f32 AVX2 explicitos (reducoes com 4 acumuladores
+   vetoriais; ordem de soma muda, declarado). LN 4096x1024
+   fwd+bwd Kaggle era 13,3 ms contra 6,3 do PyTorch. */
+static float tn_nn_hsum(__m256 v) {
+  __m128 s = _mm_add_ps(_mm256_castps256_ps128(v),
+                        _mm256_extractf128_ps(v, 1));
+  s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+  s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+  return _mm_cvtss_f32(s);
+}
+static void tn_ln_fwd_f32_vec(const float* __restrict__ x,
+    const float* __restrict__ gamma, const float* __restrict__ beta,
+    float* __restrict__ y, float* __restrict__ mu_out,
+    float* __restrict__ rstd_out, int rows, int cols, double eps) {
+  for (int r = 0; r < rows; r++) {
+    const float* xr = x + (long)r * cols;
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+    int j = 0;
+    for (; j + 32 <= cols; j += 32) {
+      a0 = _mm256_add_ps(a0, _mm256_loadu_ps(xr + j));
+      a1 = _mm256_add_ps(a1, _mm256_loadu_ps(xr + j + 8));
+      a2 = _mm256_add_ps(a2, _mm256_loadu_ps(xr + j + 16));
+      a3 = _mm256_add_ps(a3, _mm256_loadu_ps(xr + j + 24));
+    }
+    for (; j + 8 <= cols; j += 8)
+      a0 = _mm256_add_ps(a0, _mm256_loadu_ps(xr + j));
+    float sum = tn_nn_hsum(_mm256_add_ps(_mm256_add_ps(a0, a1),
+                                         _mm256_add_ps(a2, a3)));
+    for (; j < cols; j++) sum += xr[j];
+    float mu = sum / (float)cols;
+    __m256 vmu = _mm256_set1_ps(mu);
+    a0 = a1 = a2 = a3 = _mm256_setzero_ps();
+    j = 0;
+    for (; j + 32 <= cols; j += 32) {
+      __m256 d0 = _mm256_sub_ps(_mm256_loadu_ps(xr + j), vmu);
+      __m256 d1 = _mm256_sub_ps(_mm256_loadu_ps(xr + j + 8), vmu);
+      __m256 d2 = _mm256_sub_ps(_mm256_loadu_ps(xr + j + 16), vmu);
+      __m256 d3 = _mm256_sub_ps(_mm256_loadu_ps(xr + j + 24), vmu);
+      a0 = _mm256_fmadd_ps(d0, d0, a0);
+      a1 = _mm256_fmadd_ps(d1, d1, a1);
+      a2 = _mm256_fmadd_ps(d2, d2, a2);
+      a3 = _mm256_fmadd_ps(d3, d3, a3);
+    }
+    for (; j + 8 <= cols; j += 8) {
+      __m256 d = _mm256_sub_ps(_mm256_loadu_ps(xr + j), vmu);
+      a0 = _mm256_fmadd_ps(d, d, a0);
+    }
+    float vsum = tn_nn_hsum(_mm256_add_ps(_mm256_add_ps(a0, a1),
+                                          _mm256_add_ps(a2, a3)));
+    for (; j < cols; j++) { float d = xr[j] - mu; vsum += d * d; }
+    float rstd = 1.0f / sqrtf(vsum / (float)cols + (float)eps);
+    mu_out[r] = mu;
+    rstd_out[r] = rstd;
+    __m256 vrstd = _mm256_set1_ps(rstd);
+    float* yr = y + (long)r * cols;
+    j = 0;
+    for (; j + 8 <= cols; j += 8) {
+      __m256 xhat = _mm256_mul_ps(
+        _mm256_sub_ps(_mm256_loadu_ps(xr + j), vmu), vrstd);
+      _mm256_storeu_ps(yr + j, _mm256_fmadd_ps(
+        xhat, _mm256_loadu_ps(gamma + j),
+        _mm256_loadu_ps(beta + j)));
+    }
+    for (; j < cols; j++)
+      yr[j] = (xr[j] - mu) * rstd * gamma[j] + beta[j];
+  }
+}
+static void tn_ln_bwd_f32_vec(const float* __restrict__ x,
+    const float* __restrict__ gamma, const float* __restrict__ g,
+    const float* __restrict__ mu_in,
+    const float* __restrict__ rstd_in, float* __restrict__ gx,
+    float* __restrict__ dgamma, float* __restrict__ dbeta,
+    int rows, int cols, int do_x, int do_gamma, int do_beta) {
+  for (int r = 0; r < rows; r++) {
+    const float* xr = x + (long)r * cols;
+    const float* gr = g + (long)r * cols;
+    float mu = mu_in[r];
+    float rstd = rstd_in[r];
+    __m256 vmu = _mm256_set1_ps(mu);
+    __m256 vrstd = _mm256_set1_ps(rstd);
+    __m256 s1 = _mm256_setzero_ps(), s2 = _mm256_setzero_ps();
+    int j = 0;
+    for (; j + 8 <= cols; j += 8) {
+      __m256 xhat = _mm256_mul_ps(
+        _mm256_sub_ps(_mm256_loadu_ps(xr + j), vmu), vrstd);
+      __m256 gv = _mm256_loadu_ps(gr + j);
+      __m256 dxhat = _mm256_mul_ps(gv, _mm256_loadu_ps(gamma + j));
+      s1 = _mm256_add_ps(s1, dxhat);
+      s2 = _mm256_fmadd_ps(dxhat, xhat, s2);
+      if (do_gamma)
+        _mm256_storeu_ps(dgamma + j, _mm256_fmadd_ps(
+          gv, xhat, _mm256_loadu_ps(dgamma + j)));
+      if (do_beta)
+        _mm256_storeu_ps(dbeta + j, _mm256_add_ps(
+          _mm256_loadu_ps(dbeta + j), gv));
+    }
+    float s_dxhat = tn_nn_hsum(s1);
+    float s_dxhat_xhat = tn_nn_hsum(s2);
+    for (; j < cols; j++) {
+      float xhat = (xr[j] - mu) * rstd;
+      float dxhat = gr[j] * gamma[j];
+      s_dxhat += dxhat;
+      s_dxhat_xhat += dxhat * xhat;
+      if (do_gamma) dgamma[j] += gr[j] * xhat;
+      if (do_beta) dbeta[j] += gr[j];
+    }
+    if (do_x) {
+      float* gxr = gx + (long)r * cols;
+      float coef = rstd / (float)cols;
+      __m256 vcoef = _mm256_set1_ps(coef);
+      __m256 vcols = _mm256_set1_ps((float)cols);
+      __m256 vs1 = _mm256_set1_ps(s_dxhat);
+      __m256 vs2 = _mm256_set1_ps(s_dxhat_xhat);
+      j = 0;
+      for (; j + 8 <= cols; j += 8) {
+        __m256 xhat = _mm256_mul_ps(
+          _mm256_sub_ps(_mm256_loadu_ps(xr + j), vmu), vrstd);
+        __m256 dxhat = _mm256_mul_ps(_mm256_loadu_ps(gr + j),
+                                     _mm256_loadu_ps(gamma + j));
+        __m256 val = _mm256_fnmadd_ps(xhat, vs2,
+                       _mm256_sub_ps(_mm256_mul_ps(vcols, dxhat),
+                                     vs1));
+        _mm256_storeu_ps(gxr + j, _mm256_fmadd_ps(
+          vcoef, val, _mm256_loadu_ps(gxr + j)));
+      }
+      for (; j < cols; j++) {
+        float xhat = (xr[j] - mu) * rstd;
+        float dxhat = gr[j] * gamma[j];
+        gxr[j] += coef * ((float)cols * dxhat - s_dxhat -
+                          xhat * s_dxhat_xhat);
+      }
+    }
+  }
+}
+static void tn_rms_fwd_f32_vec(const float* __restrict__ x,
+    const float* __restrict__ gamma, float* __restrict__ y,
+    float* __restrict__ rstd_out, int rows, int cols, double eps) {
+  for (int r = 0; r < rows; r++) {
+    const float* xr = x + (long)r * cols;
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+    int j = 0;
+    for (; j + 32 <= cols; j += 32) {
+      __m256 x0 = _mm256_loadu_ps(xr + j);
+      __m256 x1 = _mm256_loadu_ps(xr + j + 8);
+      __m256 x2 = _mm256_loadu_ps(xr + j + 16);
+      __m256 x3 = _mm256_loadu_ps(xr + j + 24);
+      a0 = _mm256_fmadd_ps(x0, x0, a0);
+      a1 = _mm256_fmadd_ps(x1, x1, a1);
+      a2 = _mm256_fmadd_ps(x2, x2, a2);
+      a3 = _mm256_fmadd_ps(x3, x3, a3);
+    }
+    for (; j + 8 <= cols; j += 8) {
+      __m256 xv = _mm256_loadu_ps(xr + j);
+      a0 = _mm256_fmadd_ps(xv, xv, a0);
+    }
+    float sum = tn_nn_hsum(_mm256_add_ps(_mm256_add_ps(a0, a1),
+                                         _mm256_add_ps(a2, a3)));
+    for (; j < cols; j++) sum += xr[j] * xr[j];
+    float rstd = 1.0f / sqrtf(sum / (float)cols + (float)eps);
+    rstd_out[r] = rstd;
+    __m256 vrstd = _mm256_set1_ps(rstd);
+    float* yr = y + (long)r * cols;
+    j = 0;
+    for (; j + 8 <= cols; j += 8)
+      _mm256_storeu_ps(yr + j, _mm256_mul_ps(
+        _mm256_mul_ps(_mm256_loadu_ps(xr + j), vrstd),
+        _mm256_loadu_ps(gamma + j)));
+    for (; j < cols; j++) yr[j] = xr[j] * rstd * gamma[j];
+  }
+}
+static void tn_rms_bwd_f32_vec(const float* __restrict__ x,
+    const float* __restrict__ gamma, const float* __restrict__ g,
+    const float* __restrict__ rstd_in, float* __restrict__ gx,
+    float* __restrict__ dgamma, int rows, int cols,
+    int do_x, int do_gamma) {
+  for (int r = 0; r < rows; r++) {
+    const float* xr = x + (long)r * cols;
+    const float* gr = g + (long)r * cols;
+    float rstd = rstd_in[r];
+    __m256 vrstd = _mm256_set1_ps(rstd);
+    __m256 sacc = _mm256_setzero_ps();
+    int j = 0;
+    for (; j + 8 <= cols; j += 8) {
+      __m256 xhat = _mm256_mul_ps(_mm256_loadu_ps(xr + j), vrstd);
+      __m256 gv = _mm256_loadu_ps(gr + j);
+      sacc = _mm256_fmadd_ps(
+        _mm256_mul_ps(gv, _mm256_loadu_ps(gamma + j)), xhat, sacc);
+      if (do_gamma)
+        _mm256_storeu_ps(dgamma + j, _mm256_fmadd_ps(
+          gv, xhat, _mm256_loadu_ps(dgamma + j)));
+    }
+    float s = tn_nn_hsum(sacc);
+    for (; j < cols; j++) {
+      float xhat = xr[j] * rstd;
+      s += gr[j] * gamma[j] * xhat;
+      if (do_gamma) dgamma[j] += gr[j] * xhat;
+    }
+    if (do_x) {
+      float* gxr = gx + (long)r * cols;
+      float coef = rstd / (float)cols;
+      __m256 vcoef_s = _mm256_set1_ps(coef * s);
+      j = 0;
+      for (; j + 8 <= cols; j += 8) {
+        __m256 xhat = _mm256_mul_ps(_mm256_loadu_ps(xr + j), vrstd);
+        __m256 val = _mm256_fnmadd_ps(vcoef_s, xhat,
+          _mm256_mul_ps(vrstd, _mm256_mul_ps(
+            _mm256_loadu_ps(gr + j),
+            _mm256_loadu_ps(gamma + j))));
+        _mm256_storeu_ps(gxr + j, _mm256_add_ps(
+          _mm256_loadu_ps(gxr + j), val));
+      }
+      for (; j < cols; j++) {
+        float xhat = xr[j] * rstd;
+        gxr[j] += rstd * gr[j] * gamma[j] - coef * xhat * s;
+      }
+    }
+  }
+}
+#define TN_LN_F32_IMPL tn_ln_fwd_f32_vec
+#define TN_LN_BWD_F32_IMPL tn_ln_bwd_f32_vec
+#define TN_RMS_F32_IMPL tn_rms_fwd_f32_vec
+#define TN_RMS_BWD_F32_IMPL tn_rms_bwd_f32_vec
+#else
+#define TN_LN_F32_IMPL tn_ln_fwd_f32
+#define TN_LN_BWD_F32_IMPL tn_ln_bwd_f32
+#define TN_RMS_F32_IMPL tn_rms_fwd_f32
+#define TN_RMS_BWD_F32_IMPL tn_rms_bwd_f32
+#endif
 
 /* LN/RMS com threads por linha (pool do tensor.nim). Forward:
    linhas disjuntas. Backward: dgamma/dbeta acumulam entre linhas,
@@ -875,7 +1106,7 @@ static void NAME(const T* x, const T* gamma, const T* beta, \
   tn_parfor(NAME##_task, &c, (rows + c.chunk - 1) / c.chunk, \
             (long long)rows * cols); \
 }
-TN_LN_FWD_PAR(float, tn_ln_fwd_f32_par, tn_ln_fwd_f32)
+TN_LN_FWD_PAR(float, tn_ln_fwd_f32_par, TN_LN_F32_IMPL)
 TN_LN_FWD_PAR(double, tn_ln_fwd_f64_par, tn_ln_fwd_f64)
 #define TN_RMS_FWD_PAR(T, NAME, IMPL) \
 typedef struct { \
@@ -905,7 +1136,7 @@ static void NAME(const T* x, const T* gamma, T* y, T* rstd, \
   tn_parfor(NAME##_task, &c, (rows + c.chunk - 1) / c.chunk, \
             (long long)rows * cols); \
 }
-TN_RMS_FWD_PAR(float, tn_rms_fwd_f32_par, tn_rms_fwd_f32)
+TN_RMS_FWD_PAR(float, tn_rms_fwd_f32_par, TN_RMS_F32_IMPL)
 TN_RMS_FWD_PAR(double, tn_rms_fwd_f64_par, tn_rms_fwd_f64)
 #define TN_LN_BWD_PAR(T, NAME, IMPL) \
 typedef struct { \
@@ -963,7 +1194,7 @@ static void NAME(const T* x, const T* gamma, const T* g, \
   } \
   free(partials); \
 }
-TN_LN_BWD_PAR(float, tn_ln_bwd_f32_par, tn_ln_bwd_f32)
+TN_LN_BWD_PAR(float, tn_ln_bwd_f32_par, TN_LN_BWD_F32_IMPL)
 TN_LN_BWD_PAR(double, tn_ln_bwd_f64_par, tn_ln_bwd_f64)
 #define TN_RMS_BWD_PAR(T, NAME, IMPL) \
 typedef struct { \
@@ -1008,7 +1239,7 @@ static void NAME(const T* x, const T* gamma, const T* g, \
     } \
   free(partials); \
 }
-TN_RMS_BWD_PAR(float, tn_rms_bwd_f32_par, tn_rms_bwd_f32)
+TN_RMS_BWD_PAR(float, tn_rms_bwd_f32_par, TN_RMS_BWD_F32_IMPL)
 TN_RMS_BWD_PAR(double, tn_rms_bwd_f64_par, tn_rms_bwd_f64)
 """.}
 

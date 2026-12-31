@@ -230,7 +230,14 @@ Depois, no seu código: `import torchnim`.
   (0,79×)**. Adam/SGD CPU paralelizados por faixas (antes
   seriais) cortaram o BitLinear step de treino 256×1024 de
   19,0 → **15,6 ms (0,74× do Linear float+Adam, 11,5 ms)** —
-  resto é GEMM (0,79–0,87×) + preparo ternário.
+  resto é GEMM (0,79–0,87×) + preparo ternário. Adam f32
+  virou AVX2 em float32 (1M params local 2,37 → 0,46 ms).
+  **LN/RMS AVX2 (2026-12-31):** bench novo de normas/CE achou
+  LayerNorm fwd+bwd 4096×1024 em 0,47×; kernels f32
+  vetorizados (reduções com 4 acumuladores) cortaram LN de
+  13,3 → **9,3 ms (0,66×)** e RMSNorm de 9,9 → 9,0 ms
+  (**4,43×** contra o RMSNorm do PyTorch naquela CPU);
+  CrossEntropy fwd+bwd 4096×1000 em 0,80–0,82×.
   **LayerNorm fundida + RMSNorm (2026-12-30):** LN CPU virou
   kernel de um passe por linha (fwd e bwd, mu/rstd salvos) em vez
   de ~8 passes de ops compostas + grafo; `RMSNorm` nova no mesmo
