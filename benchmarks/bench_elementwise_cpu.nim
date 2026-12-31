@@ -60,7 +60,7 @@ let f32n = float64(N * 4)
 
 var rng = initRand(42)
 let a = randn[float32](@[N], rng, 0.5, false)
-let needB = run(0) or run(1) or run(11)
+let needB = run(0) or run(1) or run(11) or run(14)
 let b = if needB: randn[float32](@[N], rng, 0.5, false)
         else: randn[float32](@[1], rng, 0.5, false)
 let a2 = a.reshape(@[Rows, Cols])   # view, mesmo storage de a
@@ -94,6 +94,12 @@ if run(10):
     proc (): Tensor[float64] = a64 + b64)
 if run(12): benchCase("sum_first_f32_8192x1024", f32n, reps(30),
   proc (): Tensor[float32] = sum(a2, dim = 0))
+if run(13): benchCase("silu_f32_8m", 2 * f32n, reps(10),
+  proc (): Tensor[float32] = silu(a))
+if run(14): benchCase("mul_add_eager_f32_8m", 5 * f32n, reps(20),
+  # cadeia eager: intermediário de mesmo tamanho morre a cada rep;
+  # é o caso que o cache de buffers CPU deve acelerar (reuso).
+  proc (): Tensor[float32] = a * b + a)
 if run(11):
   # forward+backward de mul (gradiente nos dois lados); bytes lógicos
   # aproximados: fwd 3 fluxos + bwd lê a,b,g e escreve ga,gb = 5.

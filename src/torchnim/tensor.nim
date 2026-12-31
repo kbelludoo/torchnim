@@ -198,10 +198,22 @@ template attachGraph[T](res: Tensor[T], ps: openArray[Tensor[T]],
     res.backwardFn = proc () =
       body
 
-proc fromData[T](shape: seq[int], data: seq[T],
+proc fromData[T](shape: seq[int], data: sink seq[T],
                  requiresGrad = false): Tensor[T] =
+  # `sink`: sem ele, passar a saída de uma op p/ cá copiava o
+  # buffer inteiro (32 MiB num add 8M f32). Medido em 2026-12-30:
+  # alocar+liberar `empty` 8M em laço custava ~4,8 cpu_ms/rep com
+  # a cópia e ~0,0003 sem — o gargalo das ops puras era essa
+  # cópia escondida, não kernel nem alocação. Cache de buffers
+  # CPU por tamanho (free-list no destrutor do storage) foi
+  # implementado e medido na mesma fatia e PIOROU (silu 4M
+  # 3,9 -> 7,2 cpu_ms; cadeia mul+add +18%): o alocador do Nim já
+  # reusa os chunks grandes e o cache só fixava as mesmas páginas
+  # físicas contra os fluxos de entrada (conflito de cache com
+  # tamanhos potência de 2). Não reintroduzir sem medir.
   doAssert data.len == numel(shape)
-  newTensor(shape, Storage[T](data: data, n: data.len),
+  let n = data.len
+  newTensor(shape, Storage[T](data: move(data), n: n),
             contiguousStrides(shape), 0, requiresGrad)
 
 # ------------------------------------------------------------ device/CUDA
@@ -332,13 +344,13 @@ proc empty*[T](shape: openArray[int]): Tensor[T] =
   fromData(@shape, newSeqUninit[T](numel(shape)), false)
 
 proc ones*[T](shape: openArray[int], requiresGrad = false): Tensor[T] =
-  var data = newSeq[T](numel(shape))
+  var data = newSeqUninit[T](numel(shape))
   for i in 0 ..< data.len: data[i] = T(1)
   fromData(@shape, data, requiresGrad)
 
 proc randn*[T](shape: openArray[int], rng: var Rand, scale = 1.0,
                requiresGrad = false): Tensor[T] =
-  var data = newSeq[T](numel(shape))
+  var data = newSeqUninit[T](numel(shape))
   for i in 0 ..< data.len:
     data[i] = T(rng.gauss(mu = 0.0, sigma = scale))
   fromData(@shape, data, requiresGrad)
@@ -4380,7 +4392,7 @@ proc logSoftmax*[T](a: Tensor[T], dim = -1): Tensor[T] =
 
 # ------------------------------------------- suporte a ops customizadas
 
-proc node*[T](shape: openArray[int], data: seq[T],
+proc node*[T](shape: openArray[int], data: sink seq[T],
               parents: openArray[Tensor[T]],
               backwardFn: proc (grad: seq[T]) {.closure.}): Tensor[T] =
   ## Cria um nó do grafo para uma op customizada (nn, losses...).
@@ -4390,7 +4402,7 @@ proc node*[T](shape: openArray[int], data: seq[T],
   for p in parents:
     doAssert p.device == devCpu, "node customizado é CPU na v1"
     if p.requiresGrad: anyGrad = true
-  result = fromData(@shape, data, anyGrad)
+  result = fromData(@shape, move(data), anyGrad)
   attachGraph(result, parents):
     backwardFn(outT.grad)
 

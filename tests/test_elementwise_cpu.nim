@@ -205,3 +205,34 @@ suite "elementwise/redução CPU":
       let lm = sum(silu(a)).item
       a.setFlat(i, orig)
       check abs(float64(a.grad[i]) - (lp - lm) / (2 * h)) < 1e-6
+
+  test "saída grande sem cópia escondida: valor e semântica de cópia":
+    # Regressão do `sink` em fromData/node: a saída da op não pode
+    # ser copiada ao virar tensor (era ~4,8 cpu_ms num add 8M),
+    # mas `tensor(seq)` do usuário continua copiando, como o
+    # torch.tensor: mutar o seq depois não muda o tensor.
+    var rng = initRand(11)
+    let a = randn[float32](@[1_000_000], rng, 0.5, false)
+    let b = randn[float32](@[1_000_000], rng, 0.5, false)
+    var esperado = 0.0
+    for i in 0 ..< 1_000_000:
+      esperado += float64(a.getFlat(i)) + float64(b.getFlat(i))
+    var y: Tensor[float32]
+    for rep in 1 .. 5:
+      y = a + b
+      var soma = 0.0
+      for i in 0 ..< 1_000_000: soma += float64(y.getFlat(i))
+      check abs(soma - esperado) < 1e-3
+    let view = y.reshape(@[1000, 1000])
+    y = nil
+    check abs(float64(view.getFlat(0)) -
+              float64(a.getFlat(0)) - float64(b.getFlat(0))) < 1e-6
+    var z: Tensor[float32]
+    for rep in 1 .. 3:
+      z = zeros[float32](@[1_000_000])
+      check z.getFlat(0) == 0 and z.getFlat(500_000) == 0 and
+            z.getFlat(999_999) == 0
+    var dados = @[1.0'f32, 2.0, 3.0]
+    let t = tensor(dados)
+    dados[0] = 99.0'f32
+    check t.getFlat(0) == 1.0'f32

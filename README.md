@@ -57,7 +57,7 @@ Depois, no seu código: `import torchnim`.
   determinístico e salvar/carregar pesos (`saveStateDict`/`loadStateDict`;
   **safetensors** ler/escrever com `saveSafetensors`/`loadSafetensors`,
   F32/F64, metadata, erro claro em dtype errado — fase 5)
-- **73 testes CPU** (17 tensor + 13 nn + 6 transformer + 6 safetensors + 11 ONNX + 11 elementwise/redução + 3 GEMM + 6 mini IA) (+ testes GPU em `tests/test_cuda.nim`, `tests/test_gpt_cuda.nim` e `tests/test_mega_cuda.nim`, com skip limpo sem GPU), incluindo gradcheck (analítico vs numérico, erro < 1e-6) de
+- **74 testes CPU** (17 tensor + 13 nn + 6 transformer + 6 safetensors + 11 ONNX + 12 elementwise/redução + 3 GEMM + 6 mini IA) (+ testes GPU em `tests/test_cuda.nim`, `tests/test_gpt_cuda.nim` e `tests/test_mega_cuda.nim`, com skip limpo sem GPU), incluindo gradcheck (analítico vs numérico, erro < 1e-6) de
   views/broadcast/elementwise/reduções/softmax/cat/matmul em lote, Conv2d,
   pooling, Embedding, LayerNorm, CrossEntropy e indexSelect
 - **MNIST de verdade** (`examples/mnist.nim`, baixa o dataset na 1ª vez):
@@ -135,6 +135,21 @@ Depois, no seu código: `import torchnim`.
   188–193 fundido) — para isso o kernel certo é a unária vetorizada
   (nova `silu`: `a*sigmoid(a)` 27,2 → **18,3 ms cpu** num kernel
   só). `empty` (sem inicializar, como `torch.empty`) entrou junto.
+  **Cópia escondida na saída da op (2026-12-30):** a hipótese era
+  alocação nova por op (cache de buffers CPU por tamanho, estilo
+  caching allocator); implementado e medido, o cache **piorou**
+  (silu 4M 3,9 → 7,2 ms cpu; cadeia mul+add +18%) — o alocador do
+  Nim já reusa os chunks grandes e o cache só fixava as mesmas
+  páginas físicas contra os fluxos de entrada. O gargalo real era
+  outro: `fromData`/`node` recebiam o `seq` de saída **sem
+  `sink`**, copiando o buffer inteiro a cada op (32 MiB num add
+  8M f32). Com `sink`+move: alocar+liberar `empty` 8M em laço
+  4,8 → **0,0003 ms cpu/rep**; bench elementwise intercalado A/B
+  (host disputado, mediana cpu_ms, checksum idêntico): relu 8M
+  13,0 → **6,9**, silu 35,3 → **28,6**, tanh 34,4 → **29,6**;
+  add/mul+add/mul fwd+bwd dentro do ruído do host. Casos novos
+  `silu`/`mul_add_eager` no `bench_elementwise_cpu` (índices
+  13/14).
   **LayerNorm fundida + RMSNorm (2026-12-30):** LN CPU virou
   kernel de um passe por linha (fwd e bwd, mu/rstd salvos) em vez
   de ~8 passes de ops compostas + grafo; `RMSNorm` nova no mesmo
