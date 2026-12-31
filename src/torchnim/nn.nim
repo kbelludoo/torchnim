@@ -1824,7 +1824,74 @@ static void NAME(T* mask, long n, double p, T scale, \
 }
 TN_DROPOUT(float, tn_dropout_mask_f32)
 TN_DROPOUT(double, tn_dropout_mask_f64)
+/* Dropout fundido CPU: gera mascara byte + y=x*mask*scale num
+   passe (antes mascara float + mul binaria + backward binario:
+   46,5 ms num 8M fwd+bwd Kaggle, ja ganhando do PyTorch 160).
+   RNG xorshift64* por bloco, u em float (fluxo muda, declarado). */
+#define TN_DROPOUT_FUSED(T, NAME) \
+typedef struct { \
+  const T* x; T* y; unsigned char* mask; const T* g; T* gx; \
+  long n; double p; T scale; uint64_t seed; \
+} NAME##_ctx; \
+static void NAME##_fwd_task(void* vctx, int task) { \
+  NAME##_ctx* c = (NAME##_ctx*)vctx; \
+  long begin = (long)task * 65536; \
+  long end = begin + 65536 < c->n ? begin + 65536 : c->n; \
+  uint64_t s = c->seed + (uint64_t)task * 0x9E3779B97F4A7C15ULL; \
+  if (s == 0) s = 0x2545F4914F6CDD1DULL; \
+  float pf = (float)c->p; \
+  for (long i = begin; i < end; i++) { \
+    s ^= s >> 12; s ^= s << 25; s ^= s >> 27; \
+    uint64_t v = s * 0x2545F4914F6CDD1DULL; \
+    float u = (float)(v >> 40) * (1.0f / 16777216.0f); \
+    unsigned char keep = u >= pf ? 1 : 0; \
+    c->mask[i] = keep; \
+    c->y[i] = keep ? c->x[i] * c->scale : (T)0; \
+  } \
+} \
+static void NAME##_fwd(const T* x, T* y, unsigned char* mask, \
+                       long n, double p, T scale, uint64_t seed) { \
+  NAME##_ctx c; \
+  c.x = x; c.y = y; c.mask = mask; c.n = n; c.p = p; \
+  c.scale = scale; c.seed = seed; \
+  tn_parfor(NAME##_fwd_task, &c, (int)((n + 65535) / 65536), n); \
+} \
+static void NAME##_bwd_task(void* vctx, int task) { \
+  NAME##_ctx* c = (NAME##_ctx*)vctx; \
+  long begin = (long)task * 65536; \
+  long end = begin + 65536 < c->n ? begin + 65536 : c->n; \
+  for (long i = begin; i < end; i++) \
+    if (c->mask[i]) c->gx[i] += c->g[i] * c->scale; \
+} \
+static void NAME##_bwd(const T* g, const unsigned char* mask, \
+                       T* gx, long n, T scale) { \
+  NAME##_ctx c; \
+  c.g = g; c.mask = (unsigned char*)mask; c.gx = gx; c.n = n; \
+  c.scale = scale; \
+  tn_parfor(NAME##_bwd_task, &c, (int)((n + 65535) / 65536), n); \
+}
+TN_DROPOUT_FUSED(float, tn_dropout_f32)
+TN_DROPOUT_FUSED(double, tn_dropout_f64)
 """.}
+
+proc tnDropoutFwdF32(x, y: ptr UncheckedArray[float32],
+                     mask: ptr byte, n: clong, p: float64,
+                     scale: float32, seed: uint64)
+  {.importc: "tn_dropout_f32_fwd", nodecl.}
+proc tnDropoutFwdF64(x, y: ptr UncheckedArray[float64],
+                     mask: ptr byte, n: clong, p: float64,
+                     scale: float64, seed: uint64)
+  {.importc: "tn_dropout_f64_fwd", nodecl.}
+proc tnDropoutBwdF32(g: ptr UncheckedArray[float32],
+                     mask: ptr byte,
+                     gx: ptr UncheckedArray[float32],
+                     n: clong, scale: float32)
+  {.importc: "tn_dropout_f32_bwd", nodecl.}
+proc tnDropoutBwdF64(g: ptr UncheckedArray[float64],
+                     mask: ptr byte,
+                     gx: ptr UncheckedArray[float64],
+                     n: clong, scale: float64)
+  {.importc: "tn_dropout_f64_bwd", nodecl.}
 
 proc tnDropoutMaskF32(mask: ptr UncheckedArray[float32], n: clong,
                       p: float64, scale: float32, seed: uint64)
@@ -1840,7 +1907,6 @@ proc dropout*[T](x: Tensor[T], p: float64, rng: var Rand,
   if not training or p == 0.0:
     return x
   doAssert p > 0.0 and p < 1.0
-  var maskT = empty[T](x.shape)
   let scale = T(1.0 / (1.0 - p))
   # Seed sorteado do rng do chamador; a máscara em si é gerada
   # em kernel C (xorshift64* por bloco fixo, determinística
@@ -1848,6 +1914,32 @@ proc dropout*[T](x: Tensor[T], p: float64, rng: var Rand,
   # antigo — declarado; estatística é a mesma.
   let seed = uint64(rng.rand(high(int32))) or
              (uint64(rng.rand(high(int32))) shl 32)
+  if x.device == devCpu and x.isContiguous:
+    var data = newSeqUninit[T](x.numel)
+    var mask = newSeq[byte](x.numel)
+    if x.numel > 0:
+      when T is float32:
+        tnDropoutFwdF32(x.dataPtr,
+          cast[ptr UncheckedArray[T]](addr data[0]),
+          cast[ptr byte](addr mask[0]), x.numel.clong, p, scale,
+          seed)
+      else:
+        tnDropoutFwdF64(x.dataPtr,
+          cast[ptr UncheckedArray[T]](addr data[0]),
+          cast[ptr byte](addr mask[0]), x.numel.clong, p, scale,
+          seed)
+    return node(x.shape, data, [x],
+      proc (grad: openArray[T]) =
+        if x.requiresGrad and grad.len > 0:
+          let gp = cast[ptr UncheckedArray[T]](
+            unsafeAddr grad[0])
+          when T is float32:
+            tnDropoutBwdF32(gp, cast[ptr byte](addr mask[0]),
+                            x.gradPtr, grad.len.clong, scale)
+          else:
+            tnDropoutBwdF64(gp, cast[ptr byte](addr mask[0]),
+                            x.gradPtr, grad.len.clong, scale))
+  var maskT = empty[T](x.shape)
   when T is float32:
     tnDropoutMaskF32(maskT.dataPtr, x.numel.clong, p, scale, seed)
   else:

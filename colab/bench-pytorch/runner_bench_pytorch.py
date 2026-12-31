@@ -117,6 +117,8 @@ def workload_meta():
     meta["transpose_4096"] = ("Transposta 4096x4096 contigua",
                               4096 * 4096 * 4 * 2, "GB/s")
     meta["sum_8m"] = ("Soma total 8M", 8_000_000 * 4, "GB/s")
+    meta["dropout_fwdbwd"] = ("Dropout fwd+bwd 8M p=0.5",
+                              8_000_000 * 4 * 3, "GB/s")
     return meta
 
 
@@ -634,12 +636,26 @@ def torch_bench(threads, quick):
             record("sum_8m", 8_000_000, reps, ts, 8_000_000 * 4,
                    "GB/s", chk)
 
+    def bench_dropout(reps):
+        x = fill(8_000_000, 1).requires_grad_(True)
+        ts = []
+        for it in range(warmup + reps):
+            x.grad = None
+            t0 = time.perf_counter()
+            loss = torch.nn.functional.dropout(x, 0.5, True).sum()
+            loss.backward()
+            if it >= warmup:
+                ts.append((time.perf_counter() - t0) * 1000.0)
+        record("dropout_fwdbwd", 8_000_000, reps, ts,
+               8_000_000 * 4 * 3, "GB/s", 0.0)
+
     bench_mlp(reps_for(15))
     bench_bit(reps_for(15))
     bench_norm(reps_for(15))
     bench_conv(reps_for(7))
     bench_pool_emb(reps_for(15))
     bench_misc(reps_for(15))
+    bench_dropout(reps_for(15))
     return results
 
 

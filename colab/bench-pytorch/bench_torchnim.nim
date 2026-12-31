@@ -25,7 +25,7 @@
 ##     colab/bench-pytorch/bench_torchnim.nim
 ## BENCH_QUICK=1 reduz reps/warmup (o runner passa o mesmo p/ torch).
 
-import std/[algorithm, os, strformat, times]
+import std/[algorithm, os, random, strformat, times]
 import torchnim/tensor
 import torchnim/nn
 import torchnim/optim
@@ -417,6 +417,26 @@ proc benchMisc(reps: int) =
   report("sum_8m", 8_000_000, reps, ts, float64(8_000_000 * 4),
          "GB/s", chk)
 
+proc benchDropout(reps: int) =
+  let x = tensor(fillData(8_000_000, 1), @[8_000_000], true)
+  var rng = initRand(42)
+  var ts: seq[float64]
+  var chk = 0.0
+  for _ in 1 .. warmup:
+    zeroGrad(@[x])
+    let loss = sum(dropout(x, 0.5, rng))
+    loss.backward()
+    freeGraph(loss)
+  for _ in 1 .. reps:
+    zeroGrad(@[x])
+    let t0 = epochTime()
+    let loss = sum(dropout(x, 0.5, rng))
+    loss.backward()
+    ts.add (epochTime() - t0) * 1000.0
+    freeGraph(loss)
+  report("dropout_fwdbwd", 8_000_000, reps, ts,
+         float64(8_000_000 * 4 * 3), "GB/s", chk)
+
 when isMainModule:
   echo &"torchnim bench CPU f32 (quick={quick}, warmup={warmup}, " &
        &"OMP_NUM_THREADS={getEnv(\"OMP_NUM_THREADS\", \"(padrao)\")})"
@@ -429,3 +449,4 @@ when isMainModule:
   benchConv(repsFor(7))
   benchPoolEmb(repsFor(15))
   benchMisc(repsFor(15))
+  benchDropout(repsFor(15))
