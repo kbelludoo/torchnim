@@ -114,9 +114,9 @@ proc initGPT*[T: float32 | float64](vocabSize, blockSize, nLayer, nHead,
     result.blocks.add initBlock[T](nEmbd, nHead, blockSize, rng, dropoutP,
                                    bitLinear)
 
-proc forward*[T](model: GPT[T], idx: seq[seq[int]],
-                 rng: var Rand, training = false): Tensor[T] =
-  ## idx: [B, T] -> logits [B, T, vocabSize]
+proc forwardHidden*[T](model: GPT[T], idx: seq[seq[int]],
+                       rng: var Rand, training = false): Tensor[T] =
+  ## idx: [B, T] -> estados [B, T, nEmbd] antes da cabeça.
   let t = idx[0].len
   doAssert t <= model.blockSize
   var positions = newSeq[int](t)
@@ -125,20 +125,29 @@ proc forward*[T](model: GPT[T], idx: seq[seq[int]],
   h = dropout(h, model.dropoutP, rng, training)
   for blk in model.blocks:
     h = blk.forward(h, rng, training)
-  h = model.lnF.forward(h)
+  model.lnF.forward(h)
+
+proc forward*[T](model: GPT[T], idx: seq[seq[int]],
+                 rng: var Rand, training = false): Tensor[T] =
+  ## idx: [B, T] -> logits [B, T, vocabSize]
+  let h = model.forwardHidden(idx, rng, training)
   # cabeça amarrada ao embedding, achatada pro matmul 2D rápido
-  let flat = reshape(h, @[idx.len * t, model.nEmbd])
+  let flat = reshape(h, @[idx.len * idx[0].len, model.nEmbd])
   reshape(matmul(flat, contiguous(model.tokEmb.weight.t)),
-          @[idx.len, t, model.vocabSize])
+          @[idx.len, idx[0].len, model.vocabSize])
 
 proc loss*[T](model: GPT[T], idx, targets: seq[seq[int]],
               rng: var Rand, training = true): Tensor[T] =
-  let logits = model.forward(idx, rng, training)
+  ## Cabeça + cross-entropy fundidos (linearCrossEntropyLoss):
+  ## sem materializar logits/probs/dlogits em buffers separados
+  ## nem copiar o peso transposto a cada step. Loss equivalente
+  ## à composição antiga (ver tensor.nim).
+  let h = model.forwardHidden(idx, rng, training)
   var flatTargets: seq[int]
   for row in targets: flatTargets.add row
-  crossEntropyLoss(reshape(logits, @[idx.len * idx[0].len,
-                                     model.vocabSize]),
-                   flatTargets)
+  linearCrossEntropyLoss(
+    reshape(h, @[idx.len * idx[0].len, model.nEmbd]),
+    model.tokEmb.weight, flatTargets)
 
 proc cuda*[T](model: GPT[T]): GPT[T] =
   ## Cópia do modelo com parâmetros (e máscara causal) na GPU, como

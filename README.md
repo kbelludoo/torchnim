@@ -51,12 +51,13 @@ Depois, no seu código: `import torchnim`.
 - `nn` (módulos `torchnim/nn`, `torchnim/optim`, `torchnim/dataset`,
   `torchnim/serialize`; `import torchnim` traz tudo): `Linear`, `Conv2d`
   (stride/padding, via im2col+matmul), `maxPool2d`/`avgPool2d`, `flatten`,
-  `Embedding`, `LayerNorm`, `Dropout`, `crossEntropyLoss`, `mseLoss`,
+  `Embedding`, `LayerNorm`, `Dropout`, `crossEntropyLoss`,
+  `linearCrossEntropyLoss` (cabeça+CE fundidos), `mseLoss`,
   otimizadores SGD com momentum e **Adam/AdamW**, `DataLoader` com shuffle
   determinístico e salvar/carregar pesos (`saveStateDict`/`loadStateDict`;
   **safetensors** ler/escrever com `saveSafetensors`/`loadSafetensors`,
   F32/F64, metadata, erro claro em dtype errado — fase 5)
-- **59 testes CPU** (16 tensor + 11 nn + 6 transformer + 6 safetensors + 11 ONNX + 9 elementwise/redução) (+ testes GPU em `tests/test_cuda.nim`, `tests/test_gpt_cuda.nim` e `tests/test_mega_cuda.nim`, com skip limpo sem GPU), incluindo gradcheck (analítico vs numérico, erro < 1e-6) de
+- **73 testes CPU** (17 tensor + 13 nn + 6 transformer + 6 safetensors + 11 ONNX + 11 elementwise/redução + 3 GEMM + 6 mini IA) (+ testes GPU em `tests/test_cuda.nim`, `tests/test_gpt_cuda.nim` e `tests/test_mega_cuda.nim`, com skip limpo sem GPU), incluindo gradcheck (analítico vs numérico, erro < 1e-6) de
   views/broadcast/elementwise/reduções/softmax/cat/matmul em lote, Conv2d,
   pooling, Embedding, LayerNorm, CrossEntropy e indexSelect
 - **MNIST de verdade** (`examples/mnist.nim`, baixa o dataset na 1ª vez):
@@ -255,6 +256,23 @@ Depois, no seu código: `import torchnim`.
   **cat CPU (2026-12-30):** blocos contíguos via copyMem/axpy
   em vez de mapa de índices em Nim: 2×4096×1024 fwd+bwd
   298 → **13,8 cpu_ms**, checksum idêntico.
+  **Linear+CrossEntropy fundido (2026-12-30):** a cabeça do GPT
+  fazia `matmul(h, contiguous(w.t))` + CE — cópia transposta do
+  peso a cada step, logits/probs/dlogits em três buffers [N, V].
+  `linearCrossEntropyLoss(x, weight, targets)` (weight [classes, C],
+  layout do embedding/cabeça amarrada, sem bias) roda os mesmos
+  três GEMMs num buffer só: logits viram exp não-escalado no lugar
+  (1/total por linha entra no backward) e depois dlogits no lugar,
+  acumulando direto nos grads (cabeça amarrada soma com o embedding).
+  Loss idêntica à composição e checksum do bench idêntico; grads
+  podem diferir em ulps pela ordem de soma do GEMM. `GPT.loss` usa
+  o fundido; `forward`/geração não mudam; GPU cai na composição
+  (matmul + CE da GPU). Bench `benchmarks/bench_linear_ce_cpu.nim`
+  fwd+bwd, mediana, cpu-time 1 thread (host disputado, cota ~1,5
+  CPU: wall não é régua aqui): N=4096 C=128 V=96 7,1 → **6,4
+  cpu_ms**, V=1024 74,3 → **69,4**, C=256 V=1024 123,5 → **112,9**.
+  Ganho modesto declarado: os GEMMs dominam e os flops são os
+  mesmos; o que sai é passe de memória, cópia transposta e grafo.
   **Treino ternário (2026-12-30):** quantizar o peso era laço
   escalar float64 + cópia do tensor (~24,9 cpu_ms num 1024²) e o
   STE era grafo de ops compostas: step BitLinear 64×1024×1024

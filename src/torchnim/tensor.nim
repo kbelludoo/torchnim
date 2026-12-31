@@ -4431,6 +4431,201 @@ proc crossEntropyLossCpu*[T](logits: Tensor[T],
                      cast[ptr UncheckedArray[cint]](addr tgt[0]),
                      logits.gradPtr, coef, rows.cint, cols.cint))
 
+# Linear+CrossEntropy fundido CPU: a cabeça do GPT fazia
+# matmul(h, contiguous(w.t)) + CE — cópia transposta do peso a cada
+# step (e scatter no backward), logits + probs + dlogits em três
+# buffers [N, V] e grad zerado dos nós intermediários. Aqui os três
+# GEMMs são os mesmos (h@w^T, dlogits@w, dlogits^T@h, acumulando
+# direto nos grads), mas num buffer só: logits viram probs no lugar
+# (CE in-place guarda o logit do alvo antes de sobrescrever,
+# sem escalar as probs: 1/total por linha entra no backward) e
+# o buffer vira dlogits no lugar. Loss idêntica à do caminho atual
+# (mesma fórmula e ordem por linha); grads podem diferir em ulps
+# pela ordem de soma do GEMM com a matriz não transposta.
+{.emit: """
+/* CE in-place p/ o linear+CE fundido: logits -> probs -> dlogits
+   no mesmo buffer. Threads por linha acima de 2M elementos,
+   como o CE comum. */
+#define TN_CE_INPLACE(T, NAME, EXPROW, LOG) \
+typedef struct { \
+  T* buf; const int* targets; T* row_aux; T coef; \
+  int rows, cols, chunk; \
+} NAME##_ctx; \
+static void NAME##_fwd_rows(T* buf, const int* targets, \
+                            T* row_aux, int rows, int r0, \
+                            int r1, int cols) { \
+  for (int r = r0; r < r1; r++) { \
+    T* lr = buf + (long)r * cols; \
+    T mx = lr[0]; \
+    for (int j = 1; j < cols; j++) if (lr[j] > mx) mx = lr[j]; \
+    T lt = lr[targets[r]]; \
+    EXPROW(lr, lr, cols, mx); \
+    T total = 0; \
+    for (int j = 0; j < cols; j++) total += lr[j]; \
+    /* sem escalar as probs: guarda 1/total por linha e o \
+       backward aplica (um passe a menos sobre o buffer) */ \
+    row_aux[rows + r] = (T)1 / total; \
+    row_aux[r] = (mx + LOG(total)) - lt; \
+  } \
+} \
+static void NAME##_bwd_rows(T* buf, const int* targets, \
+                            const T* row_aux, int rows, \
+                            T coef, int r0, int r1, int cols) { \
+  for (int r = r0; r < r1; r++) { \
+    T* pr = buf + (long)r * cols; \
+    int t = targets[r]; \
+    T inv = row_aux[rows + r]; \
+    for (int j = 0; j < cols; j++) \
+      pr[j] = (pr[j] * inv - (j == t ? (T)1 : (T)0)) * coef; \
+  } \
+} \
+static void NAME##_fwd_task(void* vctx, int task) { \
+  NAME##_ctx* c = (NAME##_ctx*)vctx; \
+  int begin = task * c->chunk; \
+  int end = begin + c->chunk < c->rows ? begin + c->chunk \
+                                       : c->rows; \
+  if (begin < end) \
+    NAME##_fwd_rows(c->buf, c->targets, c->row_aux, c->rows, \
+                    begin, end, c->cols); \
+} \
+static void NAME##_bwd_task(void* vctx, int task) { \
+  NAME##_ctx* c = (NAME##_ctx*)vctx; \
+  int begin = task * c->chunk; \
+  int end = begin + c->chunk < c->rows ? begin + c->chunk \
+                                       : c->rows; \
+  if (begin < end) \
+    NAME##_bwd_rows(c->buf, c->targets, c->row_aux, c->rows, \
+                    c->coef, begin, end, c->cols); \
+} \
+static void NAME##_fwd(T* buf, const int* targets, T* row_aux, \
+                       int rows, int cols) { \
+  long long elems = (long long)rows * cols; \
+  if (elems < 2097152 || tn_gemm_threads() <= 1 || \
+      !tn_ew_threads_ok()) { \
+    NAME##_fwd_rows(buf, targets, row_aux, rows, 0, rows, cols); \
+    return; \
+  } \
+  NAME##_ctx c; \
+  c.buf = buf; c.targets = targets; c.row_aux = row_aux; \
+  c.rows = rows; c.cols = cols; \
+  int want = tn_gemm_threads() * 2; \
+  c.chunk = (rows + want - 1) / want; \
+  if (c.chunk < 1) c.chunk = 1; \
+  tn_parfor(NAME##_fwd_task, &c, (rows + c.chunk - 1) / c.chunk, \
+            elems); \
+} \
+static void NAME##_bwd(T* buf, const int* targets, \
+                       const T* row_aux, T coef, int rows, \
+                       int cols) { \
+  long long elems = (long long)rows * cols; \
+  if (elems < 2097152 || tn_gemm_threads() <= 1 || \
+      !tn_ew_threads_ok()) { \
+    NAME##_bwd_rows(buf, targets, row_aux, rows, coef, 0, rows, \
+                    cols); \
+    return; \
+  } \
+  NAME##_ctx c; \
+  c.buf = buf; c.targets = targets; c.row_aux = (T*)row_aux; \
+  c.coef = coef; c.rows = rows; c.cols = cols; \
+  int want = tn_gemm_threads() * 2; \
+  c.chunk = (rows + want - 1) / want; \
+  if (c.chunk < 1) c.chunk = 1; \
+  tn_parfor(NAME##_bwd_task, &c, (rows + c.chunk - 1) / c.chunk, \
+            elems); \
+}
+TN_CE_INPLACE(float, tn_ceip_f32, tn_softmax_exp_f32, logf)
+TN_CE_INPLACE(double, tn_ceip_f64, tn_softmax_exp_f64, log)
+""".}
+
+proc tnCeIpFwdF32(buf: ptr UncheckedArray[float32],
+                  targets: ptr UncheckedArray[cint],
+                  rowLoss: ptr UncheckedArray[float32],
+                  rows, cols: cint)
+  {.importc: "tn_ceip_f32_fwd", nodecl.}
+proc tnCeIpFwdF64(buf: ptr UncheckedArray[float64],
+                  targets: ptr UncheckedArray[cint],
+                  rowLoss: ptr UncheckedArray[float64],
+                  rows, cols: cint)
+  {.importc: "tn_ceip_f64_fwd", nodecl.}
+proc tnCeIpBwdF32(buf: ptr UncheckedArray[float32],
+                  targets: ptr UncheckedArray[cint],
+                  rowAux: ptr UncheckedArray[float32],
+                  coef: float32, rows, cols: cint)
+  {.importc: "tn_ceip_f32_bwd", nodecl.}
+proc tnCeIpBwdF64(buf: ptr UncheckedArray[float64],
+                  targets: ptr UncheckedArray[cint],
+                  rowAux: ptr UncheckedArray[float64],
+                  coef: float64, rows, cols: cint)
+  {.importc: "tn_ceip_f64_bwd", nodecl.}
+
+proc linearCrossEntropyLoss*[T](x, weight: Tensor[T],
+                                targets: openArray[int]): Tensor[T] =
+  ## Cross-entropy média da cabeça linear, fundida: equivale a
+  ## `crossEntropyLoss(matmul(x, contiguous(weight.t)), targets)`,
+  ## com x [N, C] e weight [classes, C] (layout do embedding /
+  ## cabeça amarrada, diferente do Linear [in, out]; sem bias).
+  ## CPU contíguo roda fundido num buffer [N, classes] só; fora
+  ## disso cai na composição (contiguous preserva o autograd; na
+  ## GPU, matmul + CE fundida da GPU).
+  doAssert x.ndim == 2 and weight.ndim == 2 and
+           x.shape[1] == weight.shape[1] and
+           targets.len == x.shape[0],
+    &"linearCrossEntropyLoss: x {x.shape} weight {weight.shape} " &
+    &"targets {targets.len}"
+  if x.device == devCuda or weight.device == devCuda:
+    doAssert x.device == devCuda and weight.device == devCuda,
+      "linearCrossEntropyLoss entre CPU e CUDA: mova os dois"
+    return crossEntropyLossCuda(
+      matmul(x, contiguous(weight.t)), targets)
+  if not x.isContiguous or not weight.isContiguous:
+    return linearCrossEntropyLoss(contiguous(x),
+                                  contiguous(weight), targets)
+  let (rows, cols, vocab) = (x.shape[0], x.shape[1], weight.shape[0])
+  var tgt = newSeq[cint](rows)
+  for i, t in targets:
+    doAssert t >= 0 and t < vocab
+    tgt[i] = t.cint
+  var buf = newSeq[T](rows * vocab)  # GEMM acumula: nasce zerado
+  let xp = cast[ptr UncheckedArray[T]](addr x.storage.data[x.offset])
+  let wp = cast[ptr UncheckedArray[T]](
+    addr weight.storage.data[weight.offset])
+  let bp = cast[ptr UncheckedArray[T]](addr buf[0])
+  mmTbKernel(xp, wp, bp, rows, vocab, cols)  # logits = x @ weight^T
+  var rowAux = newSeqUninit[T](2 * rows)  # [loss | 1/total]
+  when T is float32:
+    tnCeIpFwdF32(bp, cast[ptr UncheckedArray[cint]](addr tgt[0]),
+                 cast[ptr UncheckedArray[T]](addr rowAux[0]),
+                 rows.cint, vocab.cint)
+  else:
+    tnCeIpFwdF64(bp, cast[ptr UncheckedArray[cint]](addr tgt[0]),
+                 cast[ptr UncheckedArray[T]](addr rowAux[0]),
+                 rows.cint, vocab.cint)
+  var total = T(0)
+  for i in 0 ..< rows: total += rowAux[i]
+  node(newSeq[int](), @[total / T(rows)], [x, weight],
+    proc (grad: seq[T]) =
+      if x.requiresGrad or weight.requiresGrad:
+        # bp recalculado de buf: a closure precisa segurar o seq,
+        # não só o ponteiro cru (senão o buffer morre no retorno)
+        let bp = cast[ptr UncheckedArray[T]](addr buf[0])
+        let coef = grad[0] / T(rows)
+        when T is float32:
+          tnCeIpBwdF32(bp,
+                       cast[ptr UncheckedArray[cint]](addr tgt[0]),
+                       cast[ptr UncheckedArray[T]](addr rowAux[0]),
+                       coef, rows.cint, vocab.cint)
+        else:
+          tnCeIpBwdF64(bp,
+                       cast[ptr UncheckedArray[cint]](addr tgt[0]),
+                       cast[ptr UncheckedArray[T]](addr rowAux[0]),
+                       coef, rows.cint, vocab.cint)
+        if x.requiresGrad:
+          ensureGrad(x)
+          mmKernel(bp, wp, gradAddr(x), rows, vocab, cols)
+        if weight.requiresGrad:
+          ensureGrad(weight)
+          mmTaKernel(bp, xp, gradAddr(weight), rows, vocab, cols))
+
 proc dataPtr*[T](t: Tensor[T]): ptr UncheckedArray[T] =
   ## Ponteiro cru pros dados CPU (tensor contíguo). Para kernels CPU.
   doAssert t.device == devCpu, "dataPtr é CPU; tensor está na GPU"

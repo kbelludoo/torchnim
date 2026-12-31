@@ -86,6 +86,59 @@ suite "torchnim fase 2: nn":
     gradcheck([logits], proc (): Tensor[float64] =
       crossEntropyLoss(logits, @[0, 1]))
 
+  test "linear+CrossEntropy fundido = composição (loss e grads)":
+    # equivalência numérica contra matmul(x, contiguous(w.t)) + CE,
+    # em forma ímpar (bordas do GEMM) f64 e f32, com grad prévio
+    # no peso (acumulação, caso da cabeça amarrada ao embedding)
+    for (n, c, v) in [(37, 13, 29), (64, 32, 48)]:
+      var rng = initRand(43)
+      let x = randn[float64](@[n, c], rng, 1.0, true)
+      let w = randn[float64](@[v, c], rng, 0.5, true)
+      var targets = newSeq[int](n)
+      for i in 0 ..< n: targets[i] = (i * 7) mod v
+      zeroGrad([x, w])
+      let lossRef = crossEntropyLoss(matmul(x, contiguous(w.t)),
+                                     targets)
+      lossRef.backward()
+      let gxRef = x.grad
+      let gwRef = w.grad
+      zeroGrad([x, w])
+      w.grad[0] = 0.25  # contribuição de outro ramo (embedding)
+      let lossF = linearCrossEntropyLoss(x, w, targets)
+      lossF.backward()
+      check abs(lossF.item - lossRef.item) < 1e-9
+      for i in 0 ..< x.numel:
+        check abs(x.grad[i] - gxRef[i]) < 1e-9
+      check abs(w.grad[0] - (gwRef[0] + 0.25)) < 1e-9
+      for i in 1 ..< w.numel:
+        check abs(w.grad[i] - gwRef[i]) < 1e-9
+      gradcheck([x, w], proc (): Tensor[float64] =
+        linearCrossEntropyLoss(x, w, targets))
+    var rng32 = initRand(47)
+    let x32 = randn[float32](@[128, 64], rng32, 1.0, true)
+    let w32 = randn[float32](@[96, 64], rng32, 0.2, true)
+    var t32 = newSeq[int](128)
+    for i in 0 ..< 128: t32[i] = (i * 5) mod 96
+    zeroGrad([x32, w32])
+    let ref32 = crossEntropyLoss(matmul(x32, contiguous(w32.t)), t32)
+    ref32.backward()
+    let gx32 = x32.grad
+    zeroGrad([x32, w32])
+    let f32 = linearCrossEntropyLoss(x32, w32, t32)
+    f32.backward()
+    check abs(float64(f32.item) - float64(ref32.item)) < 1e-5
+    for i in 0 ..< x32.numel:
+      check abs(float64(x32.grad[i]) - float64(gx32[i])) < 1e-5
+    # x não-contíguo (view transposta) cai na composição via
+    # contiguous e mantém o autograd
+    var rngT = initRand(53)
+    let xt = randn[float64](@[13, 37], rngT, 1.0, true)
+    let wt = randn[float64](@[29, 13], rngT, 0.5, true)
+    var tt = newSeq[int](37)
+    for i in 0 ..< 37: tt[i] = i mod 29
+    gradcheck([xt, wt], proc (): Tensor[float64] =
+      linearCrossEntropyLoss(xt.t, wt, tt))
+
   test "indexSelect gradcheck (dim do meio)":
     var rng = initRand(41)
     let x = randn[float64](@[3, 5, 2], rng, 1.0, true)
