@@ -2402,7 +2402,13 @@ static int tn_ew_threads_ok(void) {
 }
 static void tn_par_range(tn_range_fn fn, void* ctx, int n, int align) {
   int threads = tn_gemm_threads();
-  if (n < 2097152 || threads <= 1 || !tn_ew_threads_ok()) {
+  static int ew_min = -1;
+  if (ew_min < 0) {
+    const char* e = getenv("TORCHNIM_EW_MIN");
+    ew_min = e ? atoi(e) : 2097152;
+    if (ew_min < 1) ew_min = 1;
+  }
+  if (n < ew_min || threads <= 1 || !tn_ew_threads_ok()) {
     fn(ctx, 0, n);
     return;
   }

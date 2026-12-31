@@ -132,12 +132,18 @@ proc benchElementwise(n, reps: int) =
   # linear); mesmo a20 do lado PyTorch, fora do tempo.
   let a20 = a * 20.0
   # diagnóstico de conflito de cache set: b deslocado 1024 floats
-  let bSkew = slice(tensor(fillData(n + 1024, 2), @[n + 1024],
-                            false), 0, 1024, n + 1024)
+  let bSkew = slice(tensor(fillData(n + 16, 2), @[n + 16],
+                            false), 0, 16, n + 16)
   let pureReps = repsFor(15)
   for (name, arrays, f) in [
       ("add_8m", 3, proc (): Tensor[float32] = a + b),
       ("add_8m_skew", 3, proc (): Tensor[float32] = a + bSkew),
+      ("add_4m", 3, proc (): Tensor[float32] =
+        slice(a, 0, 0, 4_000_000) + slice(b, 0, 0, 4_000_000)),
+      ("add_2m", 3, proc (): Tensor[float32] =
+        slice(a, 0, 0, 2_000_000) + slice(b, 0, 0, 2_000_000)),
+      ("mul_8m", 3, proc (): Tensor[float32] = a * b),
+      ("sub_8m", 3, proc (): Tensor[float32] = a - b),
       ("relu_8m", 2, proc (): Tensor[float32] = relu(a20)),
       ("tanh_8m", 2, proc (): Tensor[float32] = tanh(a20)),
       ("silu_8m", 2, proc (): Tensor[float32] = silu(a20)),

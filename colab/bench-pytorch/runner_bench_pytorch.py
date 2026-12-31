@@ -76,6 +76,11 @@ def workload_meta():
         meta[f"matmul_fwdbwd_{n}"] = (f"matmul {n}x{n} fwd+bwd", 3 * fwd, "GFLOPS")
     meta["elementwise_8m"] = ("elementwise 8M a*b+a", 8_000_000 * 4 * 5, "GB/s")
     meta["add_8m"] = ("add puro 8M", 8_000_000 * 4 * 3, "GB/s")
+    meta["add_8m_skew"] = ("add puro 8M b deslocado", 8_000_000 * 4 * 3, "GB/s")
+    meta["add_4m"] = ("add puro 4M", 4_000_000 * 4 * 3, "GB/s")
+    meta["add_2m"] = ("add puro 2M", 2_000_000 * 4 * 3, "GB/s")
+    meta["mul_8m"] = ("mul puro 8M", 8_000_000 * 4 * 3, "GB/s")
+    meta["sub_8m"] = ("sub puro 8M", 8_000_000 * 4 * 3, "GB/s")
     meta["relu_8m"] = ("relu puro 8M", 8_000_000 * 4 * 2, "GB/s")
     meta["tanh_8m"] = ("tanh puro 8M", 8_000_000 * 4 * 2, "GB/s")
     meta["silu_8m"] = ("silu puro 8M", 8_000_000 * 4 * 2, "GB/s")
@@ -362,7 +367,14 @@ def torch_bench(threads, quick):
         record("elementwise_8m", n, reps, ts, n * 4 * 5, "GB/s", chk)
         # puros: mesmo protocolo do lado Nim (a20 fora do tempo)
         a20 = a * 20.0
+        b_skew = torch.empty(n + 16)[16:]
+        b_skew.copy_(b)
         pure = [("add_8m", 3, lambda: a + b),
+                ("add_8m_skew", 3, lambda: a + b_skew),
+                ("add_4m", 3, lambda: a[:4_000_000] + b[:4_000_000]),
+                ("add_2m", 3, lambda: a[:2_000_000] + b[:2_000_000]),
+                ("mul_8m", 3, lambda: a * b),
+                ("sub_8m", 3, lambda: a - b),
                 ("relu_8m", 2, lambda: torch.relu(a20)),
                 ("tanh_8m", 2, lambda: torch.tanh(a20)),
                 ("silu_8m", 2,
