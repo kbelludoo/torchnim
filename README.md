@@ -237,7 +237,9 @@ Depois, no seu código: `import torchnim`.
   vetorizados (reduções com 4 acumuladores) cortaram LN de
   13,3 → **9,3 ms (0,66×)** e RMSNorm de 9,9 → 9,0 ms
   (**4,43×** contra o RMSNorm do PyTorch naquela CPU);
-  CrossEntropy fwd+bwd 4096×1000 em 0,80–0,82×.
+  CrossEntropy/logSoftmax f32 vetorizados (max/soma/escala)
+  cortaram CE fwd+bwd 4096×1000 de 8,5 → **4,2 ms (1,58×
+  ganhando do PyTorch)**.
   **LayerNorm fundida + RMSNorm (2026-12-30):** LN CPU virou
   kernel de um passe por linha (fwd e bwd, mu/rstd salvos) em vez
   de ~8 passes de ops compostas + grafo; `RMSNorm` nova no mesmo

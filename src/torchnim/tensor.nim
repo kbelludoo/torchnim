@@ -2618,7 +2618,159 @@ TN_PAR_ROWS(double, tn_red_f64_max_last_val_par,
 /* Cross-entropy fundida CPU: por linha, softmax estavel + loss;
    guarda probs p/ o backward (grad = (probs - onehot) * g/N).
    A composicao logSoftmax+gather+mean custava ~42 cpu_ms num
-   4096x1024 fwd+bwd. Threads por linha acima de 2M elementos. */
+   4096x1024 fwd+bwd. Threads por linha acima de 2M elementos.
+   f32 AVX2: max/soma/escala vetorizados (CE 4096x1000 Kaggle
+   8,5 ms contra 7,0 do PyTorch com max/soma escalares). */
+#ifdef TN_AVX2
+static float tn_ce_row_max_sum(const float* __restrict__ lr,
+                               float* __restrict__ pr, int cols,
+                               float* mx_out) {
+  __m256 vmx = _mm256_set1_ps(lr[0]);
+  int j = 0;
+  for (; j + 8 <= cols; j += 8)
+    vmx = _mm256_max_ps(vmx, _mm256_loadu_ps(lr + j));
+  __m128 s = _mm_max_ps(_mm256_castps256_ps128(vmx),
+                        _mm256_extractf128_ps(vmx, 1));
+  s = _mm_max_ps(s, _mm_movehl_ps(s, s));
+  s = _mm_max_ss(s, _mm_shuffle_ps(s, s, 1));
+  float mx = _mm_cvtss_f32(s);
+  for (; j < cols; j++) if (lr[j] > mx) mx = lr[j];
+  *mx_out = mx;
+  tn_softmax_exp_f32(lr, pr, cols, mx);
+  __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+  __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+  j = 0;
+  for (; j + 32 <= cols; j += 32) {
+    a0 = _mm256_add_ps(a0, _mm256_loadu_ps(pr + j));
+    a1 = _mm256_add_ps(a1, _mm256_loadu_ps(pr + j + 8));
+    a2 = _mm256_add_ps(a2, _mm256_loadu_ps(pr + j + 16));
+    a3 = _mm256_add_ps(a3, _mm256_loadu_ps(pr + j + 24));
+  }
+  for (; j + 8 <= cols; j += 8)
+    a0 = _mm256_add_ps(a0, _mm256_loadu_ps(pr + j));
+  float total = tn_hsum_ps(_mm256_add_ps(_mm256_add_ps(a0, a1),
+                                         _mm256_add_ps(a2, a3)));
+  for (; j < cols; j++) total += pr[j];
+  return total;
+}
+static void tn_ce_f32_fwd_rows_vec(const float* logits,
+    const int* targets, float* probs, float* row_loss,
+    int r0, int r1, int cols) {
+  for (int r = r0; r < r1; r++) {
+    const float* lr = logits + (long)r * cols;
+    float* pr = probs + (long)r * cols;
+    float mx;
+    float total = tn_ce_row_max_sum(lr, pr, cols, &mx);
+    __m256 vinv = _mm256_set1_ps(1.0f / total);
+    int j = 0;
+    for (; j + 8 <= cols; j += 8)
+      _mm256_storeu_ps(pr + j, _mm256_mul_ps(
+        _mm256_loadu_ps(pr + j), vinv));
+    float inv = 1.0f / total;
+    for (; j < cols; j++) pr[j] *= inv;
+    row_loss[r] = (mx + logf(total)) - lr[targets[r]];
+  }
+}
+static void tn_ce_f32_bwd_rows_vec(const float* probs,
+    const int* targets, float* gx, float coef, int r0, int r1,
+    int cols) {
+  __m256 vcoef = _mm256_set1_ps(coef);
+  for (int r = r0; r < r1; r++) {
+    const float* pr = probs + (long)r * cols;
+    float* gr = gx + (long)r * cols;
+    int j = 0;
+    for (; j + 8 <= cols; j += 8)
+      _mm256_storeu_ps(gr + j, _mm256_fmadd_ps(
+        _mm256_loadu_ps(pr + j), vcoef, _mm256_loadu_ps(gr + j)));
+    for (; j < cols; j++) gr[j] += pr[j] * coef;
+    gr[targets[r]] -= coef;
+  }
+}
+static void tn_logsoftmax_f32_fwd_rows_vec(const float* x, float* y,
+    float* probs, int r0, int r1, int cols) {
+  for (int r = r0; r < r1; r++) {
+    const float* xr = x + (long)r * cols;
+    float* yr = y + (long)r * cols;
+    float* pr = probs + (long)r * cols;
+    float mx;
+    float total = tn_ce_row_max_sum(xr, pr, cols, &mx);
+    float lse = mx + logf(total);
+    __m256 vinv = _mm256_set1_ps(1.0f / total);
+    __m256 vlse = _mm256_set1_ps(lse);
+    int j = 0;
+    for (; j + 8 <= cols; j += 8) {
+      _mm256_storeu_ps(pr + j, _mm256_mul_ps(
+        _mm256_loadu_ps(pr + j), vinv));
+      _mm256_storeu_ps(yr + j, _mm256_sub_ps(
+        _mm256_loadu_ps(xr + j), vlse));
+    }
+    float inv = 1.0f / total;
+    for (; j < cols; j++) {
+      pr[j] *= inv;
+      yr[j] = xr[j] - lse;
+    }
+  }
+}
+static void tn_logsoftmax_f32_bwd_rows_vec(const float* probs,
+    const float* g, float* gx, int r0, int r1, int cols) {
+  for (int r = r0; r < r1; r++) {
+    const float* pr = probs + (long)r * cols;
+    const float* gr = g + (long)r * cols;
+    float* gxr = gx + (long)r * cols;
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+    int j = 0;
+    for (; j + 32 <= cols; j += 32) {
+      a0 = _mm256_add_ps(a0, _mm256_loadu_ps(gr + j));
+      a1 = _mm256_add_ps(a1, _mm256_loadu_ps(gr + j + 8));
+      a2 = _mm256_add_ps(a2, _mm256_loadu_ps(gr + j + 16));
+      a3 = _mm256_add_ps(a3, _mm256_loadu_ps(gr + j + 24));
+    }
+    for (; j + 8 <= cols; j += 8)
+      a0 = _mm256_add_ps(a0, _mm256_loadu_ps(gr + j));
+    float sg = tn_hsum_ps(_mm256_add_ps(_mm256_add_ps(a0, a1),
+                                        _mm256_add_ps(a2, a3)));
+    for (; j < cols; j++) sg += gr[j];
+    __m256 vsg = _mm256_set1_ps(sg);
+    j = 0;
+    for (; j + 8 <= cols; j += 8)
+      _mm256_storeu_ps(gxr + j, _mm256_add_ps(
+        _mm256_loadu_ps(gxr + j),
+        _mm256_fnmadd_ps(_mm256_loadu_ps(pr + j), vsg,
+                         _mm256_loadu_ps(gr + j))));
+    for (; j < cols; j++) gxr[j] += gr[j] - pr[j] * sg;
+  }
+}
+#define TN_CE_VEC_FWD(T) \
+  if (sizeof(T) == 4) { \
+    tn_ce_f32_fwd_rows_vec((const float*)logits, targets, \
+      (float*)probs, (float*)row_loss, r0, r1, cols); \
+    return; \
+  }
+#define TN_CE_VEC_BWD(T) \
+  if (sizeof(T) == 4) { \
+    tn_ce_f32_bwd_rows_vec((const float*)probs, targets, \
+      (float*)gx, (float)coef, r0, r1, cols); \
+    return; \
+  }
+#define TN_LS_VEC_FWD(T) \
+  if (sizeof(T) == 4) { \
+    tn_logsoftmax_f32_fwd_rows_vec((const float*)x, (float*)y, \
+      (float*)probs, r0, r1, cols); \
+    return; \
+  }
+#define TN_LS_VEC_BWD(T) \
+  if (sizeof(T) == 4) { \
+    tn_logsoftmax_f32_bwd_rows_vec((const float*)probs, \
+      (const float*)g, (float*)gx, r0, r1, cols); \
+    return; \
+  }
+#else
+#define TN_CE_VEC_FWD(T)
+#define TN_CE_VEC_BWD(T)
+#define TN_LS_VEC_FWD(T)
+#define TN_LS_VEC_BWD(T)
+#endif
 #define TN_CE(T, NAME, EXPROW, LOG) \
 typedef struct { \
   const T* logits; const int* targets; T* probs; \
@@ -2628,6 +2780,7 @@ typedef struct { \
 static void NAME##_fwd_rows(const T* logits, const int* targets, \
                             T* probs, T* row_loss, int r0, \
                             int r1, int cols) { \
+  TN_CE_VEC_FWD(T) \
   for (int r = r0; r < r1; r++) { \
     const T* lr = logits + (long)r * cols; \
     T* pr = probs + (long)r * cols; \
@@ -2644,6 +2797,7 @@ static void NAME##_fwd_rows(const T* logits, const int* targets, \
 static void NAME##_bwd_rows(const T* probs, const int* targets, \
                             T* gx, T coef, int r0, int r1, \
                             int cols) { \
+  TN_CE_VEC_BWD(T) \
   for (int r = r0; r < r1; r++) { \
     const T* pr = probs + (long)r * cols; \
     T* gr = gx + (long)r * cols; \
@@ -2720,6 +2874,7 @@ typedef struct { \
 } NAME##_ctx; \
 static void NAME##_fwd_rows(const T* x, T* y, T* probs, int r0, int r1, \
                             int cols) { \
+  TN_LS_VEC_FWD(T) \
   for (int r = r0; r < r1; r++) { \
     const T* xr = x + (long)r * cols; \
     T* yr = y + (long)r * cols; \
@@ -2739,6 +2894,7 @@ static void NAME##_fwd_rows(const T* x, T* y, T* probs, int r0, int r1, \
 } \
 static void NAME##_bwd_rows(const T* probs, const T* g, T* gx, \
                             int r0, int r1, int cols) { \
+  TN_LS_VEC_BWD(T) \
   for (int r = r0; r < r1; r++) { \
     const T* pr = probs + (long)r * cols; \
     const T* gr = g + (long)r * cols; \
