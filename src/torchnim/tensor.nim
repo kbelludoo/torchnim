@@ -1009,17 +1009,84 @@ static int tn_vec512_ok(void) {
 /* NT store (streaming) p/ saida grande mode 0: evita o
    read-for-ownership da linha de cache da saida (3 fluxos viram
    4 sem ele). So >= 1M elementos por faixa (saida >= 4 MiB f32,
-   fora do L2; o uso seguinte le da RAM/L3 de qualquer forma) e
-   desligavel com TORCHNIM_NO_NT=1 p/ A/B. */
+   fora do L2; o uso seguinte le da RAM/L3 de qualquer forma).
+   Padrao: so com AVX-512 (medido ganhando na maquina local);
+   na CPU AVX2 do Kaggle o NT ATRAPALHOU forte (add 8M 9,9 ms
+   com NT contra 6,4 sem, PyTorch 3,3-3,8), entao AVX2 usa
+   store normal. TORCHNIM_NT=1 forca, TORCHNIM_NO_NT=1 desliga. */
 static int tn_no_nt(void) {
   static int cached = -1;
-  if (cached < 0) cached = getenv("TORCHNIM_NO_NT") ? 1 : 0;
+  if (cached < 0) {
+    if (getenv("TORCHNIM_NO_NT")) cached = 1;
+    else if (getenv("TORCHNIM_NT")) cached = 0;
+    else cached = tn_vec512_ok() ? 0 : 1;
+  }
   return cached;
 }
 static void tn_bin_f32_nt(int op, int mode, const float* a,
                           const float* b, float* o, int n, int mod);
 static void tn_bin_f64_nt(int op, int mode, const double* a,
                           const double* b, double* o, int n, int mod);
+#ifdef TN_AVX2
+/* Binaria mesmo-shape AVX2 explicita (unroll x4): nao depender
+   do autovetorizador no laco escalar (add 8M no Kaggle AVX2:
+   6,4 ms contra 3,3 do PyTorch mesmo com threads). */
+#define TN_BIN_VEC_CASE(LOAD, STORE, STEP, OP) \
+  for (; i + 4 * STEP <= n; i += 4 * STEP) { \
+    STORE(o + i, OP(LOAD(a + i), LOAD(b + i))); \
+    STORE(o + i + STEP, \
+          OP(LOAD(a + i + STEP), LOAD(b + i + STEP))); \
+    STORE(o + i + 2 * STEP, \
+          OP(LOAD(a + i + 2 * STEP), LOAD(b + i + 2 * STEP))); \
+    STORE(o + i + 3 * STEP, \
+          OP(LOAD(a + i + 3 * STEP), LOAD(b + i + 3 * STEP))); \
+  } \
+  for (; i + STEP <= n; i += STEP) \
+    STORE(o + i, OP(LOAD(a + i), LOAD(b + i)));
+#define TN_BIN_VEC(T, NAME, LOAD, STORE, STEP, ADD, SUB, MUL, DIV) \
+static void NAME(int op, const T* __restrict__ a, \
+                 const T* __restrict__ b, T* __restrict__ o, \
+                 int n) { \
+  int i = 0; \
+  switch (op) { \
+    case 0: TN_BIN_VEC_CASE(LOAD, STORE, STEP, ADD); break; \
+    case 1: TN_BIN_VEC_CASE(LOAD, STORE, STEP, SUB); break; \
+    case 2: TN_BIN_VEC_CASE(LOAD, STORE, STEP, MUL); break; \
+    default: TN_BIN_VEC_CASE(LOAD, STORE, STEP, DIV); break; \
+  } \
+  for (; i < n; i++) { \
+    switch (op) { \
+      case 0: o[i] = a[i] + b[i]; break; \
+      case 1: o[i] = a[i] - b[i]; break; \
+      case 2: o[i] = a[i] * b[i]; break; \
+      default: o[i] = a[i] / b[i]; break; \
+    } \
+  } \
+}
+TN_BIN_VEC(float, tn_bin_f32_vec, _mm256_loadu_ps,
+           _mm256_storeu_ps, 8, _mm256_add_ps, _mm256_sub_ps,
+           _mm256_mul_ps, _mm256_div_ps)
+TN_BIN_VEC(double, tn_bin_f64_vec, _mm256_loadu_pd,
+           _mm256_storeu_pd, 4, _mm256_add_pd, _mm256_sub_pd,
+           _mm256_mul_pd, _mm256_div_pd)
+static int tn_bin_vec_ok(void) {
+  static int cached = -1;
+  if (cached < 0) cached = getenv("TORCHNIM_NO_BIN_VEC") ? 0 : 1;
+  return cached;
+}
+#define TN_BIN_VEC_CALL(T) \
+  if (mode == 0 && tn_bin_vec_ok()) { \
+    if (sizeof(T) == 4) \
+      tn_bin_f32_vec(op, (const float*)a, (const float*)b, \
+                     (float*)o, n); \
+    else \
+      tn_bin_f64_vec(op, (const double*)a, (const double*)b, \
+                     (double*)o, n); \
+    return; \
+  }
+#else
+#define TN_BIN_VEC_CALL(T)
+#endif
 #define TN_BIN(T, NAME) \
 static void NAME(int op, int mode, const T* __restrict__ a, \
                  const T* __restrict__ b, T* __restrict__ o, \
@@ -1034,6 +1101,7 @@ static void NAME(int op, int mode, const T* __restrict__ a, \
                     (double*)o, n, mod); \
     return; \
   } \
+  TN_BIN_VEC_CALL(T) \
   switch (op) { \
     case 0: TN_BIN_LOOP(T, TN_OP_ADD); break; \
     case 1: TN_BIN_LOOP(T, TN_OP_SUB); break; \
@@ -1259,6 +1327,46 @@ TN_NT_SCALAR_FN(double, tn_bin_f64_nt)
 #endif
 
 #ifdef TN_VEC_MATH
+/* exp f32 AVX2 proprio (reducao Cody-Waite + polinomio grau 7,
+   estilo Sleef/Cephes): a libmvec AVX2 e ~2,6x mais lenta que
+   isto em cpu-time (silu 8M Kaggle 10,7 ms contra 5,2 do
+   PyTorch/Sleef; tanh libmvec empata e fica). Erro relativo
+   maximo medido 1,17e-7 (~1 ulp) em [-80,80] contra exp double.
+   Overflow -> inf, underflow -> 0, NaN preservado.
+   TORCHNIM_NO_FAST_EXP=1 volta p/ libmvec (A/B). */
+static __m256 tn_exp_f32_256(__m256 x) {
+  static int use_fast = -1;
+  if (use_fast < 0) use_fast = getenv("TORCHNIM_NO_FAST_EXP") ? 0 : 1;
+  if (!use_fast) return tn_vexpf(x);
+  __m256 orig = x;
+  __m256 nanmask = _mm256_cmp_ps(x, x, _CMP_UNORD_Q);
+  __m256 big = _mm256_cmp_ps(x, _mm256_set1_ps(88.72284f),
+                             _CMP_GT_OQ);
+  __m256 small = _mm256_cmp_ps(x, _mm256_set1_ps(-104.0f),
+                               _CMP_LT_OQ);
+  x = _mm256_min_ps(_mm256_max_ps(x, _mm256_set1_ps(-87.0f)),
+                    _mm256_set1_ps(88.0f));
+  __m256 fx = _mm256_mul_ps(x, _mm256_set1_ps(1.4426950408889634f));
+  __m256i emm = _mm256_cvtps_epi32(fx);
+  __m256 k = _mm256_cvtepi32_ps(emm);
+  __m256 r = _mm256_fnmadd_ps(k, _mm256_set1_ps(0.693145751953125f), x);
+  r = _mm256_fnmadd_ps(k, _mm256_set1_ps(1.4286068203e-6f), r);
+  __m256 r2 = _mm256_mul_ps(r, r);
+  __m256 p = _mm256_set1_ps(1.9875691500e-4f);
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.3981999507e-3f));
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(8.3334519073e-3f));
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(4.1665795894e-2f));
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.6666665459e-1f));
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(5.0000001201e-1f));
+  __m256 y = _mm256_fmadd_ps(p, r2,
+               _mm256_add_ps(r, _mm256_set1_ps(1.0f)));
+  __m256i pow2 = _mm256_slli_epi32(
+    _mm256_add_epi32(emm, _mm256_set1_epi32(127)), 23);
+  y = _mm256_mul_ps(y, _mm256_castsi256_ps(pow2));
+  y = _mm256_blendv_ps(y, _mm256_set1_ps(INFINITY), big);
+  y = _mm256_blendv_ps(y, _mm256_setzero_ps(), small);
+  return _mm256_blendv_ps(y, orig, nanmask);
+}
 /* Transcendentais vetorizados f32 (8 vias) e f64 (4 vias). */
 static void tn_unary_f32_vec(int op, const float* __restrict__ a,
                              float* __restrict__ o, int n) {
@@ -1278,10 +1386,10 @@ static void tn_unary_f32_vec(int op, const float* __restrict__ a,
         break; }
       case 2: y = tn_vtanhf(x); break;
       case 3: y = _mm256_div_ps(one, _mm256_add_ps(one,
-                    tn_vexpf(_mm256_sub_ps(zero, x)))); break;
-      case 4: y = tn_vexpf(x); break;
+                    tn_exp_f32_256(_mm256_sub_ps(zero, x)))); break;
+      case 4: y = tn_exp_f32_256(x); break;
       case 12: y = _mm256_div_ps(x, _mm256_add_ps(one,
-                    tn_vexpf(_mm256_sub_ps(zero, x)))); break;
+                    tn_exp_f32_256(_mm256_sub_ps(zero, x)))); break;
       default: y = tn_vlogf(x); break; /* 5 log */
     }
     _mm256_storeu_ps(o + i, y);
@@ -1317,13 +1425,13 @@ static void tn_unary_f32_bwd_vec(int op, const float* __restrict__ a,
       case 2: { __m256 t = tn_vtanhf(x);
         d = _mm256_sub_ps(one, _mm256_mul_ps(t, t)); break; }
       case 3: { __m256 v = _mm256_div_ps(one, _mm256_add_ps(one,
-                    tn_vexpf(_mm256_sub_ps(zero, x))));
+                    tn_exp_f32_256(_mm256_sub_ps(zero, x))));
         d = _mm256_mul_ps(v, _mm256_sub_ps(one, v)); break; }
       case 12: { __m256 v = _mm256_div_ps(one, _mm256_add_ps(one,
-                    tn_vexpf(_mm256_sub_ps(zero, x))));
+                    tn_exp_f32_256(_mm256_sub_ps(zero, x))));
         d = _mm256_mul_ps(v, _mm256_add_ps(one,
               _mm256_mul_ps(x, _mm256_sub_ps(one, v)))); break; }
-      default: d = tn_vexpf(x); break; /* 4 exp */
+      default: d = tn_exp_f32_256(x); break; /* 4 exp */
     }
     _mm256_storeu_ps(ga + i, _mm256_add_ps(
       _mm256_loadu_ps(ga + i), _mm256_mul_ps(gv, d)));
@@ -1590,10 +1698,10 @@ static __m256 tn_trans_f32_256(int op, __m256 x) {
              _mm256_add_ps(one, tn_vtanhf(u))); }
     case 2: return tn_vtanhf(x);
     case 3: return _mm256_div_ps(one, _mm256_add_ps(one,
-                  tn_vexpf(_mm256_sub_ps(zero, x))));
-    case 4: return tn_vexpf(x);
+                  tn_exp_f32_256(_mm256_sub_ps(zero, x))));
+    case 4: return tn_exp_f32_256(x);
     case 12: return _mm256_div_ps(x, _mm256_add_ps(one,
-                  tn_vexpf(_mm256_sub_ps(zero, x))));
+                  tn_exp_f32_256(_mm256_sub_ps(zero, x))));
     default: return tn_vlogf(x);
   }
 }
@@ -1871,7 +1979,7 @@ static void tn_softmax_exp_f32(const float* __restrict__ a,
     __m256 vmx = _mm256_set1_ps(mx);
     int i = 0;
     for (; i + 8 <= n; i += 8)
-      _mm256_storeu_ps(o + i, tn_vexpf(
+      _mm256_storeu_ps(o + i, tn_exp_f32_256(
         _mm256_sub_ps(_mm256_loadu_ps(a + i), vmx)));
     for (; i < n; i++) o[i] = expf(a[i] - mx);
     return;
@@ -2194,7 +2302,13 @@ static void tn_par_range(tn_range_fn fn, void* ctx, int n, int align) {
     fn(ctx, 0, n);
     return;
   }
-  int want = threads * 2;
+  static int mult = -1;
+  if (mult < 0) {
+    const char* e = getenv("TORCHNIM_EW_MULT");
+    mult = e ? atoi(e) : 2;
+    if (mult < 1) mult = 1;
+  }
+  int want = threads * mult;
   int chunk = (n + want - 1) / want;
   if (align > 1) chunk = ((chunk + align - 1) / align) * align;
   if (chunk < align) chunk = align;
@@ -2202,9 +2316,12 @@ static void tn_par_range(tn_range_fn fn, void* ctx, int n, int align) {
   rc.fn = fn; rc.ctx = ctx; rc.n = n; rc.chunk = chunk;
   tn_parfor(tn_range_task, &rc, (n + chunk - 1) / chunk, n);
 }
-#define TN_PAR_BIN(T, NAME, IMPL) \
+/* NT por tamanho TOTAL (>= 4M): a faixa de thread de um add 8M
+   tem 1M elementos e nao passava do limiar serial de 1M/faixa
+   (Kaggle: add 10,3 ms contra 4,0 do PyTorch, NT desligado). */
+#define TN_PAR_BIN(T, NAME, IMPL, NTIMPL) \
 typedef struct { \
-  int op, mode, mod; const T* a; const T* b; T* o; \
+  int op, mode, mod, useNt; const T* a; const T* b; T* o; \
 } NAME##_ctx; \
 static void NAME##_range(void* vctx, int begin, int end) { \
   NAME##_ctx* x = (NAME##_ctx*)vctx; \
@@ -2214,17 +2331,22 @@ static void NAME##_range(void* vctx, int begin, int end) { \
   else if (x->mode == 2) { b += begin; } \
   else if (x->mode == 3) { a += begin; b += begin / x->mod; } \
   else { a += begin / x->mod; b += begin; } \
-  IMPL(x->op, x->mode, a, b, x->o + begin, end - begin, x->mod); \
+  if (x->useNt) \
+    NTIMPL(x->op, x->mode, a, b, x->o + begin, end - begin, x->mod); \
+  else \
+    IMPL(x->op, x->mode, a, b, x->o + begin, end - begin, x->mod); \
 } \
 static void NAME(int op, int mode, const T* a, const T* b, T* o, \
                  int n, int mod) { \
   NAME##_ctx ctx; \
   ctx.op = op; ctx.mode = mode; ctx.mod = mod; \
+  ctx.useNt = n >= 4194304 && !tn_no_nt() && \
+    (mode == 0 || mod % (sizeof(T) == 4 ? 8 : 4) == 0); \
   ctx.a = a; ctx.b = b; ctx.o = o; \
   tn_par_range(NAME##_range, &ctx, n, mode == 0 ? 8 : mod); \
 }
-TN_PAR_BIN(float, tn_bin_f32_par, tn_bin_f32)
-TN_PAR_BIN(double, tn_bin_f64_par, tn_bin_f64)
+TN_PAR_BIN(float, tn_bin_f32_par, tn_bin_f32, tn_bin_f32_nt)
+TN_PAR_BIN(double, tn_bin_f64_par, tn_bin_f64, tn_bin_f64_nt)
 /* Backward binario: so mode 0 paraleliza (nos modos broadcast o
    gradiente do lado curto acumula entre fatias: corrida). */
 #define TN_PAR_BIN_BWD(T, NAME, IMPL) \
@@ -2253,19 +2375,28 @@ static void NAME(int op, int mode, const T* a, const T* b, \
 }
 TN_PAR_BIN_BWD(float, tn_bin_bwd_f32_par, tn_bin_bwd_f32)
 TN_PAR_BIN_BWD(double, tn_bin_bwd_f64_par, tn_bin_bwd_f64)
-#define TN_PAR_UNARY(T, NAME, IMPL) \
-typedef struct { int op; const T* a; T* o; T s; } NAME##_ctx; \
+#define TN_PAR_UNARY(T, NAME, IMPL, NTIMPL) \
+typedef struct { int op, useNt; const T* a; T* o; T s; } NAME##_ctx; \
 static void NAME##_range(void* vctx, int begin, int end) { \
   NAME##_ctx* x = (NAME##_ctx*)vctx; \
-  IMPL(x->op, x->a + begin, x->o + begin, end - begin, x->s); \
+  if (x->useNt) \
+    NTIMPL(x->op, x->a + begin, x->o + begin, end - begin, x->s); \
+  else \
+    IMPL(x->op, x->a + begin, x->o + begin, end - begin, x->s); \
 } \
 static void NAME(int op, const T* a, T* o, int n, T s) { \
   NAME##_ctx ctx; \
   ctx.op = op; ctx.a = a; ctx.o = o; ctx.s = s; \
+  ctx.useNt = n >= 4194304 && !tn_no_nt(); \
   tn_par_range(NAME##_range, &ctx, n, 8); \
 }
-TN_PAR_UNARY(float, tn_unary_f32_par, tn_unary_f32)
-TN_PAR_UNARY(double, tn_unary_f64_par, tn_unary_f64)
+#ifdef TN_AVX2
+TN_PAR_UNARY(float, tn_unary_f32_par, tn_unary_f32, tn_unary_f32_nt)
+TN_PAR_UNARY(double, tn_unary_f64_par, tn_unary_f64, tn_unary_f64_nt)
+#else
+TN_PAR_UNARY(float, tn_unary_f32_par, tn_unary_f32, tn_unary_f32)
+TN_PAR_UNARY(double, tn_unary_f64_par, tn_unary_f64, tn_unary_f64)
+#endif
 #define TN_PAR_UNARY_BWD(T, NAME, IMPL) \
 typedef struct { \
   int op; const T* a; const T* g; T* ga; T s; \

@@ -191,7 +191,24 @@ Depois, no seu código: `import torchnim`.
   12,4 → **11,3**, add_bias ~11,4 → **~11,3** (primeira versão
   do broadcast pagava `i%mod` por chunk e piorou +9%; fase
   incremental corrigiu), add controle inalterado, checksum
-  idêntico.
+  idêntico. **exp AVX2 próprio + NT só com AVX-512 (2026-12-31):**
+  lote Kaggle CPU (Xeon 2,20 GHz, 4 threads, sem AVX-512,
+  PyTorch 2.11.0+cpu) mostrou tanh/relu empatados e silu
+  perdendo 0,48× — a libmvec AVX2 de exp é lenta contra o Sleef.
+  exp f32 AVX2 próprio (redução Cody-Waite + polinômio grau 7,
+  erro relativo máximo 1,17e-7 ≈ 1 ulp em [-80,80],
+  overflow→inf/underflow→0/NaN preservado;
+  `TORCHNIM_NO_FAST_EXP=1` volta p/ libmvec) cortou silu 8M de
+  10,7 → **5,2–6,2 ms** (0,85× do PyTorch). NT store virou
+  padrão só com AVX-512 (`TORCHNIM_NT=1` força): na CPU do
+  Kaggle ele não ajudou o add. Binária mesmo-shape ganhou loop
+  AVX2 explícito unroll ×4 (neutro medido, determinístico).
+  Placar Kaggle da fatia (melhor ms torchnim × PyTorch, mesma
+  sessão): tanh 8,6×8,5, relu 2,5×2,5, silu 5,2×4,4, MLP step
+  1,75×1,79, cadeia a·b+a 19,3×18,2, matmul 0,79–0,86× e
+  **add puro 9,7×3,6 (0,37×, ainda perdemos)** — skew de
+  endereço, chunk menor, prefetch e NT ligado/desligado não
+  fecharam o add naquela CPU; causa segue aberta.
   **LayerNorm fundida + RMSNorm (2026-12-30):** LN CPU virou
   kernel de um passe por linha (fwd e bwd, mu/rstd salvos) em vez
   de ~8 passes de ops compostas + grafo; `RMSNorm` nova no mesmo

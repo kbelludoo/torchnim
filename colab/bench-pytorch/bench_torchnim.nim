@@ -1,0 +1,206 @@
+## bench_torchnim — lado Nim do benchmark torchnim x PyTorch (CPU, f32).
+##
+## Protocolo idêntico ao lado PyTorch em runner_bench_pytorch.py:
+## mesmas entradas determinísticas (mesma fórmula de preenchimento),
+## mesmos tamanhos/reps/warmup, melhor de N (mediana também reportada),
+## checksum da saída acumulado em float64 fora da região cronometrada.
+##
+## Workloads:
+##   matmul_fwd_<n>       forward sem grad (torch: no_grad)
+##   matmul_fwdgrad_512   forward com grad, sem backward (ponte com o
+##                        bench_matmul.nim existente, que mede assim)
+##   matmul_fwdbwd_<n>    sum(matmul).backward(); zeroGrad fora do tempo
+##   elementwise_8m       y = a*b + a, sem grad
+##   mlp_step             256x784 -> 128 -> 10, ReLU, MSE, Adam:
+##                        zeroGrad+forward+backward+step dentro do tempo
+##
+## Saída: uma linha RESULT por workload (parseada pelo runner) +
+## linha humana. GFLOPS: fwd 2n^3/t; fwd+bwd ~6n^3/t (aprox.);
+## elementwise GB/s com tráfego de 5 arrays f32 (mesma conta do
+## benchmarks/bench_matmul.nim); MLP ~3x flops do forward/t (aprox.,
+## ignora bias/ReLU/Adam).
+##
+## Uso standalone (na raiz do repo):
+##   nim c -r -d:release --mm:orc --path:src \
+##     colab/bench-pytorch/bench_torchnim.nim
+## BENCH_QUICK=1 reduz reps/warmup (o runner passa o mesmo p/ torch).
+
+import std/[algorithm, os, strformat, times]
+import torchnim/tensor
+import torchnim/optim
+
+let quick = getEnv("BENCH_QUICK") == "1"
+let warmup = if quick: 1 else: 3
+
+proc repsFor(full: int): int = (if quick: max(2, full div 5) else: full)
+
+proc fillData(n, salt: int): seq[float32] =
+  ## Mesma fórmula do lado PyTorch: valores em [-0.1, 0.1].
+  result = newSeq[float32](n)
+  for i in 0 ..< n:
+    result[i] = float32(((i * 37 + salt * 17) mod 101) - 50) / 500.0'f32
+
+proc checksum(t: Tensor[float32]): float64 =
+  for i in 0 ..< t.numel:
+    result += float64(t.getFlat(i))
+
+proc report(workload: string, size, reps: int, timesMs: seq[float64],
+            flops: float64, unit: string, chk: float64) =
+  var sorted = timesMs
+  sorted.sort()
+  let best = sorted[0]
+  let median = sorted[sorted.len div 2]
+  let rate = flops / (best / 1000.0) / 1e9
+  echo &"RESULT side=torchnim workload={workload} size={size} reps={reps} " &
+       &"best_ms={best:.4f} median_ms={median:.4f} rate={rate:.3f} " &
+       &"unit={unit} checksum={chk:.6f}"
+  echo &"  torchnim {workload}: melhor {best:.3f} ms (mediana " &
+       &"{median:.3f} ms), {rate:.2f} {unit}, checksum {chk:.4f}"
+
+proc benchMatmul(n, reps: int) =
+  let flopsFwd = 2.0 * float64(n) * float64(n) * float64(n)
+  # forward sem grad
+  block:
+    let a = tensor(fillData(n * n, 1), @[n, n], false)
+    let b = tensor(fillData(n * n, 2), @[n, n], false)
+    var chk = 0.0
+    for _ in 1 .. warmup:
+      chk = checksum(matmul(a, b))
+    var ts: seq[float64]
+    for _ in 1 .. reps:
+      let t0 = epochTime()
+      let y = matmul(a, b)
+      ts.add (epochTime() - t0) * 1000.0
+      chk = checksum(y)
+    report(&"matmul_fwd_{n}", n, reps, ts, flopsFwd, "GFLOPS", chk)
+  # forward com grad, sem backward (só 512: ponte com bench existente)
+  if n == 512:
+    let a = tensor(fillData(n * n, 1), @[n, n], true)
+    let b = tensor(fillData(n * n, 2), @[n, n], true)
+    var chk = 0.0
+    for _ in 1 .. warmup:
+      let y = matmul(a, b)
+      chk = checksum(y)
+      freeGraph(y)
+    var ts: seq[float64]
+    for _ in 1 .. reps:
+      let t0 = epochTime()
+      let y = matmul(a, b)
+      ts.add (epochTime() - t0) * 1000.0
+      chk = checksum(y)
+      freeGraph(y)
+    report(&"matmul_fwdgrad_{n}", n, reps, ts, flopsFwd, "GFLOPS", chk)
+  # forward + backward de sum(matmul)
+  block:
+    let a = tensor(fillData(n * n, 1), @[n, n], true)
+    let b = tensor(fillData(n * n, 2), @[n, n], true)
+    var chk = 0.0
+    for _ in 1 .. warmup:
+      zeroGrad([a, b])
+      let loss = sum(matmul(a, b))
+      loss.backward()
+      chk = float64(loss.item())
+      freeGraph(loss)
+    var ts: seq[float64]
+    for _ in 1 .. reps:
+      zeroGrad([a, b])
+      let t0 = epochTime()
+      let loss = sum(matmul(a, b))
+      loss.backward()
+      ts.add (epochTime() - t0) * 1000.0
+      chk = float64(loss.item())
+      freeGraph(loss)
+    report(&"matmul_fwdbwd_{n}", n, reps, ts, 3.0 * flopsFwd,
+           "GFLOPS", chk)
+
+proc benchElementwise(n, reps: int) =
+  let a = tensor(fillData(n, 1), @[n], false)
+  let b = tensor(fillData(n, 2), @[n], false)
+  var chk = 0.0
+  for _ in 1 .. warmup:
+    chk = checksum(a * b + a)
+  var ts: seq[float64]
+  for _ in 1 .. reps:
+    let t0 = epochTime()
+    let y = a * b + a
+    ts.add (epochTime() - t0) * 1000.0
+    chk = checksum(y)
+  # tráfego: 5 arrays f32 (mesma conta de benchmarks/bench_matmul.nim)
+  report("elementwise_8m", n, reps, ts, float64(n * 4 * 5), "GB/s", chk)
+  # Puros (onde perdíamos pro PyTorch): add/relu/tanh/silu 8M.
+  # tanh/silu sobre a*20 (valores em [-2,2], fora do trecho quase
+  # linear); mesmo a20 do lado PyTorch, fora do tempo.
+  let a20 = a * 20.0
+  # diagnóstico de conflito de cache set: b deslocado 1024 floats
+  let bSkew = slice(tensor(fillData(n + 1024, 2), @[n + 1024],
+                            false), 0, 1024, n + 1024)
+  let pureReps = repsFor(15)
+  for (name, arrays, f) in [
+      ("add_8m", 3, proc (): Tensor[float32] = a + b),
+      ("add_8m_skew", 3, proc (): Tensor[float32] = a + bSkew),
+      ("relu_8m", 2, proc (): Tensor[float32] = relu(a20)),
+      ("tanh_8m", 2, proc (): Tensor[float32] = tanh(a20)),
+      ("silu_8m", 2, proc (): Tensor[float32] = silu(a20))]:
+    var pchk = 0.0
+    for _ in 1 .. warmup:
+      pchk = checksum(f())
+    var pts: seq[float64]
+    for _ in 1 .. pureReps:
+      let t0 = epochTime()
+      let y = f()
+      pts.add (epochTime() - t0) * 1000.0
+      pchk = checksum(y)
+    report(name, n, pureReps, pts, float64(n * 4 * arrays),
+           "GB/s", pchk)
+
+proc benchMlp(reps: int) =
+  const batch = 256
+  const inF = 784
+  const hid = 128
+  const outF = 10
+  let x = tensor(fillData(batch * inF, 1), @[batch, inF], false)
+  let target = tensor(fillData(batch * outF, 2), @[batch, outF], false)
+  let fc1 = Linear[float32](
+    weight: tensor(fillData(inF * hid, 3), @[inF, hid], true),
+    bias: zeros[float32](@[hid], true))
+  let fc2 = Linear[float32](
+    weight: tensor(fillData(hid * outF, 4), @[hid, outF], true),
+    bias: zeros[float32](@[outF], true))
+  let params = fc1.parameters & fc2.parameters
+  var opt = initAdam[float32](params, lr = 1e-3)
+
+  proc forwardLoss(): Tensor[float32] =
+    mseLoss(fc2.forward(relu(fc1.forward(x))), target)
+
+  # checksum = loss inicial (pesos determinísticos, antes de qualquer
+  # step): tem que bater com o lado PyTorch a menos de erro de float.
+  let loss0 = forwardLoss()
+  let chk = float64(loss0.item())
+  freeGraph(loss0)
+
+  for _ in 1 .. warmup:
+    zeroGrad(params)
+    let loss = forwardLoss()
+    loss.backward()
+    opt.step()
+    freeGraph(loss)
+  var ts: seq[float64]
+  for _ in 1 .. reps:
+    let t0 = epochTime()
+    zeroGrad(params)
+    let loss = forwardLoss()
+    loss.backward()
+    opt.step()
+    ts.add (epochTime() - t0) * 1000.0
+    freeGraph(loss)
+  let flopsFwd = 2.0 * float64(batch) *
+                 float64(inF * hid + hid * outF)
+  report("mlp_step", batch, reps, ts, 3.0 * flopsFwd, "GFLOPS", chk)
+
+when isMainModule:
+  echo &"torchnim bench CPU f32 (quick={quick}, warmup={warmup}, " &
+       &"OMP_NUM_THREADS={getEnv(\"OMP_NUM_THREADS\", \"(padrao)\")})"
+  benchMatmul(512, repsFor(15))
+  benchMatmul(1024, repsFor(7))
+  benchElementwise(8_000_000, repsFor(7))
+  benchMlp(repsFor(15))

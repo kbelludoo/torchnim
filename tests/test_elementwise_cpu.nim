@@ -78,6 +78,14 @@ suite "elementwise/redução CPU":
       let x = float64(pos.getFlat(i))
       check abs(float64(lg.getFlat(i)) - ln(x)) < 2e-6
       check abs(float64(sq.getFlat(i)) - sqrt(x)) < 1e-6
+    # extremos do exp vetorizado: overflow inf, underflow 0, NaN
+    let ext = exp(tensor(@[100.0'f32, -200, 0, 1, NaN, 88, -80, 2]))
+    check ext.getFlat(0) == Inf
+    check ext.getFlat(1) == 0.0'f32
+    check abs(float64(ext.getFlat(2)) - 1.0) < 1e-7
+    check abs(float64(ext.getFlat(3)) - exp(1.0)) < 1e-6
+    check ext.getFlat(4).isNaN
+    check abs(float64(ext.getFlat(6)) / exp(-80.0) - 1.0) < 1e-5
     # backward de tanh/sigmoid contra derivada analítica
     let g = randn[float32](@[n], rng, 0.5, true)
     zeroGrad([g])
