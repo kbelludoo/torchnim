@@ -455,6 +455,27 @@ proc benchReduce(reps: int) =
     report(name, 4096, reps, ts, float64(4096 * 1024 * 4),
            "GB/s", chk)
 
+proc benchCat(reps: int) =
+  let a = tensor(fillData(4096 * 512, 1), @[4096, 512], true)
+  let b = tensor(fillData(4096 * 512, 2), @[4096, 512], true)
+  for (name, dim) in [("cat_dim0", 0), ("cat_dim1", 1)]:
+    var ts: seq[float64]
+    var chk = 0.0
+    for _ in 1 .. warmup:
+      zeroGrad(@[a, b])
+      let loss = sum(cat(@[a, b], dim = dim))
+      loss.backward()
+      freeGraph(loss)
+    for _ in 1 .. reps:
+      zeroGrad(@[a, b])
+      let t0 = epochTime()
+      let loss = sum(cat(@[a, b], dim = dim))
+      loss.backward()
+      ts.add (epochTime() - t0) * 1000.0
+      freeGraph(loss)
+    report(name, 4096, reps, ts, float64(4096 * 1024 * 4 * 2),
+           "GB/s", chk)
+
 when isMainModule:
   echo &"torchnim bench CPU f32 (quick={quick}, warmup={warmup}, " &
        &"OMP_NUM_THREADS={getEnv(\"OMP_NUM_THREADS\", \"(padrao)\")})"
@@ -469,3 +490,4 @@ when isMainModule:
   benchMisc(repsFor(15))
   benchDropout(repsFor(15))
   benchReduce(repsFor(15))
+  benchCat(repsFor(15))

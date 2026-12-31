@@ -3996,22 +3996,129 @@ proc softmax*[T](a: Tensor[T], dim = -1): Tensor[T] =
         a.grad[f] += outT.getFlat(f) * (outT.grad[f] - dot)
 
 {.emit: """
-/* cat CPU: copia de blocos contiguos (copyMem no Nim) e
-   backward axpy por bloco. O mapa de indices em Nim custava
-   ~280 cpu_ms num cat 2x4096x1024 fwd+bwd. */
+/* cat CPU: copia de blocos contiguos e backward axpy, paralelos
+   por faixa (antes serial: cat 2x4096x512 Kaggle 10,5-11,8 ms
+   contra 2,6-2,7 do PyTorch). */
+#include <string.h>
+typedef void (*tn_task_fn)(void* ctx, int task);
+void tn_parfor(tn_task_fn fn, void* ctx, int ntasks, long long work);
+int tn_gemm_threads(void);
 #define TN_AXPY(T, NAME) \
+typedef struct { T* dst; const T* src; long n, chunk; } \
+  NAME##_ctx; \
+static void NAME##_task(void* vctx, int task) { \
+  NAME##_ctx* c = (NAME##_ctx*)vctx; \
+  long begin = (long)task * c->chunk; \
+  long end = begin + c->chunk < c->n ? begin + c->chunk : c->n; \
+  for (long i = begin; i < end; i++) c->dst[i] += c->src[i]; \
+} \
 static void NAME(T* __restrict__ dst, const T* __restrict__ src, \
                  long n) { \
-  for (long i = 0; i < n; i++) dst[i] += src[i]; \
+  NAME##_ctx c; \
+  c.dst = dst; c.src = src; c.n = n; \
+  int want = tn_gemm_threads() * 2; \
+  c.chunk = (n + want - 1) / want; \
+  if (c.chunk < 1) c.chunk = 1; \
+  tn_parfor(NAME##_task, &c, (int)((n + c.chunk - 1) / c.chunk), \
+            n * 4); \
+} \
+typedef struct { \
+  const T* src; T* dst; int outer, total, offset, block_len; \
+  int inner, chunk; \
+} NAME##_cat_ctx; \
+static void NAME##_cat_task(void* vctx, int task) { \
+  NAME##_cat_ctx* c = (NAME##_cat_ctx*)vctx; \
+  if (c->outer == 1) { \
+    long begin = (long)task * c->chunk; \
+    long end = begin + c->chunk < c->block_len \
+      ? begin + c->chunk : c->block_len; \
+    if (begin < end) \
+      memcpy(c->dst + (long)c->offset * c->inner + begin, \
+             c->src + begin, sizeof(T) * (end - begin)); \
+    return; \
+  } \
+  int begin = task * c->chunk; \
+  int end = begin + c->chunk < c->outer ? begin + c->chunk \
+                                        : c->outer; \
+  for (int o = begin; o < end; o++) \
+    memcpy(c->dst + ((long)o * c->total + c->offset) * c->inner, \
+           c->src + (long)o * c->block_len, \
+           sizeof(T) * c->block_len); \
+} \
+static void NAME##_cat_copy(const T* src, T* dst, int outer, \
+                            int total, int offset, int block_len, \
+                            int inner) { \
+  NAME##_cat_ctx c; \
+  c.src = src; c.dst = dst; c.outer = outer; c.total = total; \
+  c.offset = offset; c.block_len = block_len; c.inner = inner; \
+  int want = tn_gemm_threads() * 2; \
+  int units = outer == 1 ? block_len : outer; \
+  c.chunk = (units + want - 1) / want; \
+  if (c.chunk < 1) c.chunk = 1; \
+  tn_parfor(NAME##_cat_task, &c, \
+            (units + c.chunk - 1) / c.chunk, \
+            (long long)outer * block_len * 4); \
 }
 TN_AXPY(float, tn_axpy_f32)
 TN_AXPY(double, tn_axpy_f64)
+#define TN_CAT_AXPY(T, NAME) \
+typedef struct { \
+  T* dst; const T* src; int outer, total, offset, block_len; \
+  int inner, chunk; \
+} NAME##_ctx; \
+static void NAME##_task(void* vctx, int task) { \
+  NAME##_ctx* c = (NAME##_ctx*)vctx; \
+  if (c->outer == 1) { \
+    long begin = (long)task * c->chunk; \
+    long end = begin + c->chunk < c->block_len \
+      ? begin + c->chunk : c->block_len; \
+    const T* src = c->src + (long)c->offset * c->inner; \
+    for (long i = begin; i < end; i++) c->dst[i] += src[i]; \
+    return; \
+  } \
+  int begin = task * c->chunk; \
+  int end = begin + c->chunk < c->outer ? begin + c->chunk \
+                                        : c->outer; \
+  for (int o = begin; o < end; o++) { \
+    T* dst = c->dst + (long)o * c->block_len; \
+    const T* src = c->src + \
+      ((long)o * c->total + c->offset) * c->inner; \
+    for (int i = 0; i < c->block_len; i++) dst[i] += src[i]; \
+  } \
+} \
+static void NAME(T* dst, const T* src, int outer, int total, \
+                 int offset, int block_len, int inner) { \
+  NAME##_ctx c; \
+  c.dst = dst; c.src = src; c.outer = outer; c.total = total; \
+  c.offset = offset; c.block_len = block_len; c.inner = inner; \
+  int want = tn_gemm_threads() * 2; \
+  int units = outer == 1 ? block_len : outer; \
+  c.chunk = (units + want - 1) / want; \
+  if (c.chunk < 1) c.chunk = 1; \
+  tn_parfor(NAME##_task, &c, (units + c.chunk - 1) / c.chunk, \
+            (long long)outer * block_len * 4); \
+}
+TN_CAT_AXPY(float, tn_cat_axpy_f32)
+TN_CAT_AXPY(double, tn_cat_axpy_f64)
 """.}
+
+proc tnCatAxpyF32(dst, src: ptr UncheckedArray[float32],
+                  outer, total, offset, blockLen, inner: cint)
+  {.importc: "tn_cat_axpy_f32", nodecl.}
+proc tnCatAxpyF64(dst, src: ptr UncheckedArray[float64],
+                  outer, total, offset, blockLen, inner: cint)
+  {.importc: "tn_cat_axpy_f64", nodecl.}
 
 proc tnAxpyF32(dst, src: ptr UncheckedArray[float32], n: clong)
   {.importc: "tn_axpy_f32", nodecl.}
 proc tnAxpyF64(dst, src: ptr UncheckedArray[float64], n: clong)
   {.importc: "tn_axpy_f64", nodecl.}
+proc tnCatCopyF32(src, dst: ptr UncheckedArray[float32],
+                  outer, total, offset, blockLen, inner: cint)
+  {.importc: "tn_axpy_f32_cat_copy", nodecl.}
+proc tnCatCopyF64(src, dst: ptr UncheckedArray[float64],
+                  outer, total, offset, blockLen, inner: cint)
+  {.importc: "tn_axpy_f64_cat_copy", nodecl.}
 
 proc cat*[T](tensors: openArray[Tensor[T]], dim = 0): Tensor[T] =
   doAssert tensors[0].device == devCpu, "cat é CPU na v1"
@@ -4040,10 +4147,15 @@ proc cat*[T](tensors: openArray[Tensor[T]], dim = 0): Tensor[T] =
   for t in parents:
     offsets.add offsetAlong
     let blockLen = t.shape[nd] * inner
-    for o in 0 ..< outer:
-      copyMem(addr data[(o * total + offsetAlong) * inner],
-              addr t.storage.data[t.offset + o * blockLen],
-              blockLen * sizeof(T))
+    let srcPtr = cast[ptr UncheckedArray[T]](
+      addr t.storage.data[t.offset])
+    let dstPtr = cast[ptr UncheckedArray[T]](addr data[0])
+    when T is float32:
+      tnCatCopyF32(srcPtr, dstPtr, outer.cint, total.cint,
+                   offsetAlong.cint, blockLen.cint, inner.cint)
+    else:
+      tnCatCopyF64(srcPtr, dstPtr, outer.cint, total.cint,
+                   offsetAlong.cint, blockLen.cint, inner.cint)
     offsetAlong += t.shape[nd]
   var anyGrad = false
   for t in parents:
@@ -4053,15 +4165,14 @@ proc cat*[T](tensors: openArray[Tensor[T]], dim = 0): Tensor[T] =
     for ti, t in parents:
       if t.requiresGrad:
         let blockLen = t.shape[nd] * inner
-        for o in 0 ..< outer:
-          let dst = cast[ptr UncheckedArray[T]](
-            addr t.grad[o * blockLen])
-          let src = cast[ptr UncheckedArray[T]](
-            addr outT.grad[(o * total + offsets[ti]) * inner])
-          when T is float32:
-            tnAxpyF32(dst, src, blockLen.clong)
-          else:
-            tnAxpyF64(dst, src, blockLen.clong)
+        let dst = cast[ptr UncheckedArray[T]](addr t.grad[0])
+        let src = cast[ptr UncheckedArray[T]](addr outT.grad[0])
+        when T is float32:
+          tnCatAxpyF32(dst, src, outer.cint, total.cint,
+                       offsets[ti].cint, blockLen.cint, inner.cint)
+        else:
+          tnCatAxpyF64(dst, src, outer.cint, total.cint,
+                       offsets[ti].cint, blockLen.cint, inner.cint)
 
 proc stack*[T](tensors: openArray[Tensor[T]], dim = 0): Tensor[T] =
   var expanded: seq[Tensor[T]]

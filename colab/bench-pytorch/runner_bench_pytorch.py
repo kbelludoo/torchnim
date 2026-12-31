@@ -124,6 +124,10 @@ def workload_meta():
                      ("max_last", "max dim=-1 4096x1024"),
                      ("mean_first", "mean dim=0 4096x1024")):
         meta[nm] = (desc, 4096 * 1024 * 4, "GB/s")
+    meta["cat_dim0"] = ("cat dim=0 2x4096x512 fwd+bwd",
+                        4096 * 1024 * 4 * 2, "GB/s")
+    meta["cat_dim1"] = ("cat dim=1 2x4096x512 fwd+bwd",
+                        4096 * 1024 * 4 * 2, "GB/s")
     return meta
 
 
@@ -673,6 +677,21 @@ def torch_bench(threads, quick):
                 record(name, 4096, reps, ts, 4096 * 1024 * 4,
                        "GB/s", chk)
 
+    def bench_cat(reps):
+        a = fill(4096 * 512, 1).reshape(4096, 512).requires_grad_(True)
+        b = fill(4096 * 512, 2).reshape(4096, 512).requires_grad_(True)
+        for name, dim in (("cat_dim0", 0), ("cat_dim1", 1)):
+            ts = []
+            for it in range(warmup + reps):
+                a.grad = b.grad = None
+                t0 = time.perf_counter()
+                loss = torch.cat([a, b], dim=dim).sum()
+                loss.backward()
+                if it >= warmup:
+                    ts.append((time.perf_counter() - t0) * 1000.0)
+            record(name, 4096, reps, ts, 4096 * 1024 * 4 * 2,
+                   "GB/s", 0.0)
+
     bench_mlp(reps_for(15))
     bench_bit(reps_for(15))
     bench_norm(reps_for(15))
@@ -681,6 +700,7 @@ def torch_bench(threads, quick):
     bench_misc(reps_for(15))
     bench_dropout(reps_for(15))
     bench_reduce(reps_for(15))
+    bench_cat(reps_for(15))
     return results
 
 
