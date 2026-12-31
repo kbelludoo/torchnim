@@ -36,16 +36,29 @@ static float tn_hsum256(__m256 v) {
   return _mm_cvtss_f32(s);
 }
 #endif
+typedef void (*tn_nn_task_fn)(void* ctx, int task);
+void tn_parfor(tn_nn_task_fn fn, void* ctx, int ntasks,
+               long long work);
+int tn_gemm_threads(void);
 /* out[mi*rows + r] = scale[r] * sum_c q[r,c]*x[mi,c] + bias[r],
    q do pacote de 2 bits (indice i=r*cols+c, byte i/4, shift
    2*(i%4), codigo q+1). Exige cols % 4 == 0 (linha alinhada em
-   byte) e m <= 4. */
-static void tn_packed_ternary_f32(const unsigned char* __restrict__ pk,
-    const float* __restrict__ x, const float* __restrict__ scales,
-    const float* __restrict__ bias, float* __restrict__ out,
-    int m, int rows, int cols) {
+   byte) e m <= 4. Paralelo por faixas de linhas (antes serial:
+   packed m=1 4096x4096 Kaggle 4,85 ms contra 2,65 do Linear
+   float do PyTorch, que le 16x mais bytes de peso). */
+typedef struct {
+  const unsigned char* pk; const float* x; const float* scales;
+  const float* bias; float* out; int m, rows, cols, chunk;
+} tn_packed_ctx;
+static void tn_packed_rows(const tn_packed_ctx* ctx, int r0, int r1) {
+  const unsigned char* pk = ctx->pk;
+  const float* x = ctx->x;
+  const float* scales = ctx->scales;
+  const float* bias = ctx->bias;
+  float* out = ctx->out;
+  int m = ctx->m, rows = ctx->rows, cols = ctx->cols;
   int rowBytes = cols / 4;
-  for (int r = 0; r < rows; r++) {
+  for (int r = r0; r < r1; r++) {
     const unsigned char* prow = pk + (long)r * rowBytes;
     float acc[4] = {0, 0, 0, 0};
     int c = 0;
@@ -71,12 +84,40 @@ static void tn_packed_ternary_f32(const unsigned char* __restrict__ pk,
       out[(long)mi * rows + r] = acc[mi] * scales[r] + bias[r];
   }
 }
+static void tn_packed_task(void* vctx, int task) {
+  tn_packed_ctx* ctx = (tn_packed_ctx*)vctx;
+  int r0 = task * ctx->chunk;
+  int r1 = r0 + ctx->chunk < ctx->rows ? r0 + ctx->chunk
+                                       : ctx->rows;
+  if (r0 < r1) tn_packed_rows(ctx, r0, r1);
+}
+static void tn_packed_ternary_f32(const unsigned char* pk,
+    const float* x, const float* scales, const float* bias,
+    float* out, int m, int rows, int cols) {
+  tn_packed_ctx ctx;
+  ctx.pk = pk; ctx.x = x; ctx.scales = scales; ctx.bias = bias;
+  ctx.out = out; ctx.m = m; ctx.rows = rows; ctx.cols = cols;
+  int want = tn_gemm_threads() * 4;
+  if (want < 1) want = 1;
+  ctx.chunk = (rows + want - 1) / want;
+  if (ctx.chunk < 1) ctx.chunk = 1;
+  tn_parfor(tn_packed_task, &ctx,
+            (rows + ctx.chunk - 1) / ctx.chunk,
+            (long long)rows * cols * m);
+}
 /* Decodifica a matriz inteira p/ float ja multiplicada pela escala
-   da linha (caminho m grande: decode vetorizado + GEMM). */
-static void tn_unpack_ternary_f32(const unsigned char* __restrict__ pk,
-    const float* __restrict__ scales, float* __restrict__ out,
-    int rows, int cols) {
-  for (int r = 0; r < rows; r++) {
+   da linha (caminho m grande: decode vetorizado + GEMM).
+   Paralelo por faixas de linhas igual ao packed. */
+typedef struct {
+  const unsigned char* pk; const float* scales; float* out;
+  int rows, cols, chunk;
+} tn_unpack_ctx;
+static void tn_unpack_rows(const tn_unpack_ctx* ctx, int r0, int r1) {
+  const unsigned char* pk = ctx->pk;
+  const float* scales = ctx->scales;
+  float* out = ctx->out;
+  int cols = ctx->cols;
+  for (int r = r0; r < r1; r++) {
     float sc = scales[r];
     const unsigned char* prow = pk + (long)r * (cols / 4);
     float* orow = out + (long)r * cols;
@@ -92,6 +133,28 @@ static void tn_unpack_ternary_f32(const unsigned char* __restrict__ pk,
       orow[c] = (float)(code - 1) * sc;
     }
   }
+}
+static void tn_unpack_task(void* vctx, int task) {
+  tn_unpack_ctx* ctx = (tn_unpack_ctx*)vctx;
+  int r0 = task * ctx->chunk;
+  int r1 = r0 + ctx->chunk < ctx->rows ? r0 + ctx->chunk
+                                       : ctx->rows;
+  if (r0 < r1) tn_unpack_rows(ctx, r0, r1);
+}
+static void tn_unpack_ternary_f32(const unsigned char* pk,
+    const float* scales, float* out, int rows, int cols) {
+  tn_unpack_ctx ctx;
+  ctx.pk = pk; ctx.scales = scales; ctx.out = out;
+  ctx.rows = rows; ctx.cols = cols;
+  int want = tn_gemm_threads() * 4;
+  if (want < 1) want = 1;
+  ctx.chunk = (rows + want - 1) / want;
+  if (ctx.chunk < 1) ctx.chunk = 1;
+  /* work x4: decode+store float custa mais que 1 elemento de
+     GEMM; sem isso 1024x1024 ficava serial no limiar do pool */
+  tn_parfor(tn_unpack_task, &ctx,
+            (rows + ctx.chunk - 1) / ctx.chunk,
+            (long long)rows * cols * 4);
 }
 """.}
 
@@ -2042,6 +2105,18 @@ proc forwardPacked*[T](p: PackedBitLinear[T], x: Tensor[T]): Tensor[T] =
                            result.dataPtr, m.cint,
                            p.outFeatures.cint, p.inFeatures.cint)
         return result
+      if p.outFeatures * p.inFeatures <= 4_194_304:
+        # Peso ate 4M: decode inteiro paralelo + GEMM com B
+        # transposto (mmTb), sem transposta materializada nem
+        # GEMMs pequenos por bloco (packed m=256 1024x1024
+        # Kaggle: 9,2-11,1 ms contra 4,1-4,7 do Linear float).
+        var w = empty[float32](@[p.outFeatures, p.inFeatures])
+        tnUnpackTernaryF32(pk, scales, w.dataPtr,
+                           p.outFeatures.cint, p.inFeatures.cint)
+        result = zeros[float32](@[m, p.outFeatures])
+        mmTbKernel(x.dataPtr, w.dataPtr, result.dataPtr,
+                   m, p.outFeatures, p.inFeatures)
+        return result + tensor(p.bias)
       # Decode em blocos de linhas + GEMM por bloco: nao
       # materializa o peso inteiro nem a transposta inteira
       # (m=32 4096x4096: 85 -> ~68 cpu_ms, host disputado).

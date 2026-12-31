@@ -219,6 +219,16 @@ Depois, no seu código: `import torchnim`.
   0,86×, **gelu 1,40× ganhando**, tanh 0,89–1,00×, relu
   0,94–0,99×, MLP step 1,05–1,09×. Restam add puro (0,38×),
   exp puro (0,62×) e matmul (0,78–0,87×) atrás naquela CPU.
+  **Packed ternário paralelo (2026-12-31):** bench ternário novo
+  contra Linear float do PyTorch (não há BitLinear lá; checksum
+  difere de propósito) achou o kernel empacotado serial:
+  paralelizar decode+FMA e unpack por faixas de linhas cortou
+  packed m=1 4096×4096 de 4,85 → **1,90 ms (1,32–1,49× contra
+  o Linear float, lendo 16× menos bytes de peso)**; m=256
+  1024×1024 com decode inteiro + GEMM B-transposto (sem
+  transposta materializada) foi de 9,2–11,1 → **5,61 ms
+  (0,80×)**. BitLinear step de treino 256×1024 segue 0,67× do
+  Linear float (19,0 × 12,6 ms) — próximo alvo ternário.
   **LayerNorm fundida + RMSNorm (2026-12-30):** LN CPU virou
   kernel de um passe por linha (fwd e bwd, mu/rstd salvos) em vez
   de ~8 passes de ops compostas + grafo; `RMSNorm` nova no mesmo

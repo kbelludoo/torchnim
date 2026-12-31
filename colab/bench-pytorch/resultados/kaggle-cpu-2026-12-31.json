@@ -13,401 +13,461 @@
       "desc": "matmul 512x512 fwd sem grad",
       "unit": "GFLOPS",
       "torchnim": {
-        "best_ms": 2.5818,
-        "median_ms": 2.6858,
-        "rate": 103.9722116352932,
+        "best_ms": 2.5508,
+        "median_ms": 2.6157,
+        "rate": 105.23579112435313,
         "reps": 15,
         "checksum": -0.842713
       },
       "pytorch": {
-        "best_ms": 2.086615999985497,
-        "median_ms": 2.120567000019946,
-        "rate": 128.64631345770653,
+        "best_ms": 2.01574499999424,
+        "median_ms": 2.0263010000007853,
+        "rate": 133.16935227460172,
         "reps": 15,
         "checksum": -0.8439570279733744
       },
-      "speedup_torchnim_vs_pytorch": 0.8082020295861404,
+      "speedup_torchnim_vs_pytorch": 0.7902403167611102,
       "checksum_rel_diff": 0.0012440279733743065
     },
     "matmul_fwdgrad_512": {
       "desc": "matmul 512x512 fwd com grad",
       "unit": "GFLOPS",
       "torchnim": {
-        "best_ms": 2.5759,
-        "median_ms": 2.6431,
-        "rate": 104.21035599208045,
+        "best_ms": 2.5282,
+        "median_ms": 2.6073,
+        "rate": 106.17651135195001,
         "reps": 15,
         "checksum": -0.842713
       },
       "pytorch": {
-        "best_ms": 2.076942999963194,
-        "median_ms": 2.1155549999889445,
-        "rate": 129.24546124027333,
+        "best_ms": 2.0118859999911365,
+        "median_ms": 2.037396999980956,
+        "rate": 133.42478450627053,
         "reps": 15,
         "checksum": -0.8439570279733744
       },
-      "speedup_torchnim_vs_pytorch": 0.8062979929202198,
+      "speedup_torchnim_vs_pytorch": 0.7957780238870091,
       "checksum_rel_diff": 0.0012440279733743065
     },
     "matmul_fwdbwd_512": {
       "desc": "matmul 512x512 fwd+bwd",
       "unit": "GFLOPS",
       "torchnim": {
-        "best_ms": 7.8185,
-        "median_ms": 8.008,
-        "rate": 103.0001110187376,
+        "best_ms": 7.776,
+        "median_ms": 7.9067,
+        "rate": 103.56306172839507,
         "reps": 15,
         "checksum": -0.842691
       },
       "pytorch": {
-        "best_ms": 6.906667999999172,
-        "median_ms": 7.134543000006488,
-        "rate": 116.59838984588465,
+        "best_ms": 6.710067999961211,
+        "median_ms": 6.898934999981066,
+        "rate": 120.01463591794528,
         "reps": 15,
         "checksum": -0.8439475893974304
       },
-      "speedup_torchnim_vs_pytorch": 0.8833750719446405,
+      "speedup_torchnim_vs_pytorch": 0.8629202674847237,
       "checksum_rel_diff": 0.001256589397430452
     },
     "matmul_fwd_1024": {
       "desc": "matmul 1024x1024 fwd sem grad",
       "unit": "GFLOPS",
       "torchnim": {
-        "best_ms": 20.4797,
-        "median_ms": 20.5951,
-        "rate": 104.85913602250034,
+        "best_ms": 19.8197,
+        "median_ms": 21.6396,
+        "rate": 108.35096636175118,
         "reps": 7,
         "checksum": -0.276697
       },
       "pytorch": {
-        "best_ms": 16.38958400002366,
-        "median_ms": 16.645273999984056,
-        "rate": 131.0273432197486,
+        "best_ms": 16.19585299999926,
+        "median_ms": 16.30365599999095,
+        "rate": 132.59466160875243,
         "reps": 7,
         "checksum": -0.2988505611428991
       },
-      "speedup_torchnim_vs_pytorch": 0.8002843791668657,
+      "speedup_torchnim_vs_pytorch": 0.8171593414632542,
       "checksum_rel_diff": 0.02215356114289907
     },
     "matmul_fwdbwd_1024": {
       "desc": "matmul 1024x1024 fwd+bwd",
       "unit": "GFLOPS",
       "torchnim": {
-        "best_ms": 62.767,
-        "median_ms": 63.0398,
-        "rate": 102.64073388882692,
+        "best_ms": 61.4328,
+        "median_ms": 62.3517,
+        "rate": 104.86988944016876,
         "reps": 7,
         "checksum": -0.276478
       },
       "pytorch": {
-        "best_ms": 51.203964000023916,
-        "median_ms": 53.357771000037246,
-        "rate": 125.81937882772105,
+        "best_ms": 50.50999299999148,
+        "median_ms": 54.367647000049146,
+        "rate": 127.54804666080801,
         "reps": 7,
         "checksum": -0.2987752854824066
       },
-      "speedup_torchnim_vs_pytorch": 0.8157784185961399,
+      "speedup_torchnim_vs_pytorch": 0.8221991021081814,
       "checksum_rel_diff": 0.022297285482406615
     },
     "elementwise_8m": {
       "desc": "elementwise 8M a*b+a",
       "unit": "GB/s",
       "torchnim": {
-        "best_ms": 21.2972,
-        "median_ms": 21.4183,
-        "rate": 7.512724677422384,
+        "best_ms": 21.0595,
+        "median_ms": 21.6434,
+        "rate": 7.597521308673046,
         "reps": 7,
         "checksum": 4351.955419
       },
       "pytorch": {
-        "best_ms": 22.41623099996559,
-        "median_ms": 22.999564000031114,
-        "rate": 7.137685188926078,
+        "best_ms": 22.653461000004427,
+        "median_ms": 23.238193999986834,
+        "rate": 7.062938418106122,
         "reps": 7,
         "checksum": 4351.955418664962
       },
-      "speedup_torchnim_vs_pytorch": 1.0525435738015134,
+      "speedup_torchnim_vs_pytorch": 1.0756884541420464,
       "checksum_rel_diff": 7.698558625227977e-11
     },
     "add_8m": {
       "desc": "add puro 8M",
       "unit": "GB/s",
       "torchnim": {
-        "best_ms": 10.3886,
-        "median_ms": 10.6943,
-        "rate": 9.240898677396377,
+        "best_ms": 10.4725,
+        "median_ms": 10.6909,
+        "rate": 9.166865600381952,
         "reps": 15,
         "checksum": -0.15
       },
       "pytorch": {
-        "best_ms": 4.065281000009691,
-        "median_ms": 4.157544999998208,
-        "rate": 23.61460376288162,
+        "best_ms": 4.124744000023384,
+        "median_ms": 4.240790999915589,
+        "rate": 23.27417168179547,
         "reps": 15,
         "checksum": -0.14999998547136784
       },
-      "speedup_torchnim_vs_pytorch": 0.39132135225243925,
+      "speedup_torchnim_vs_pytorch": 0.3938643112937105,
       "checksum_rel_diff": 1.452863215845035e-08
     },
     "add_8m_skew": {
       "desc": "add puro 8M b deslocado",
       "unit": "GB/s",
       "torchnim": {
-        "best_ms": 10.6339,
-        "median_ms": 10.8788,
-        "rate": 9.027732064435439,
+        "best_ms": 10.6623,
+        "median_ms": 10.8247,
+        "rate": 9.003685883908727,
         "reps": 15,
         "checksum": 0.074
       },
       "pytorch": {
-        "best_ms": 4.055270000037581,
-        "median_ms": 4.160665999961566,
-        "rate": 23.67289970806145,
+        "best_ms": 4.111969000064164,
+        "median_ms": 4.219194000029347,
+        "rate": 23.34647950860087,
         "reps": 15,
         "checksum": -0.14999998547136784
       },
-      "speedup_torchnim_vs_pytorch": 0.3813530313466913,
+      "speedup_torchnim_vs_pytorch": 0.38565497125987486,
       "checksum_rel_diff": 0.22399998547136785
     },
     "add_4m": {
       "desc": "add puro 4M",
       "unit": "GB/s",
       "torchnim": {
-        "best_ms": 5.4297,
-        "median_ms": 5.6071,
-        "rate": 8.840267418089395,
+        "best_ms": 5.408,
+        "median_ms": 5.5976,
+        "rate": 8.875739644970412,
         "reps": 15,
         "checksum": -0.148
       },
       "pytorch": {
-        "best_ms": 2.026270999976987,
-        "median_ms": 2.0910630000230412,
-        "rate": 23.688835304135115,
+        "best_ms": 1.926224999920123,
+        "median_ms": 2.045285999997759,
+        "rate": 24.91920725875247,
         "reps": 15,
         "checksum": -0.147999981418252
       },
-      "speedup_torchnim_vs_pytorch": 0.3731828646107495,
+      "speedup_torchnim_vs_pytorch": 0.3561806582692535,
       "checksum_rel_diff": 1.8581748001400555e-08
     },
     "add_2m": {
       "desc": "add puro 2M",
       "unit": "GB/s",
       "torchnim": {
-        "best_ms": 3.7611,
-        "median_ms": 3.8395,
-        "rate": 6.3811119087501,
+        "best_ms": 3.6261,
+        "median_ms": 3.9051,
+        "rate": 6.618681227765368,
         "reps": 15,
         "checksum": -0.168
       },
       "pytorch": {
-        "best_ms": 0.9371310000005906,
-        "median_ms": 0.969692000012401,
-        "rate": 25.61008012752206,
+        "best_ms": 0.8429550000528252,
+        "median_ms": 0.8748959999138606,
+        "rate": 28.471270706616604,
         "reps": 15,
         "checksum": -0.16799999214708805
       },
-      "speedup_torchnim_vs_pytorch": 0.24916407434011076,
+      "speedup_torchnim_vs_pytorch": 0.2324687681125245,
       "checksum_rel_diff": 7.852911959593811e-09
     },
     "mul_8m": {
       "desc": "mul puro 8M",
       "unit": "GB/s",
       "torchnim": {
-        "best_ms": 10.7231,
-        "median_ms": 10.8531,
-        "rate": 8.952634965634937,
+        "best_ms": 10.5431,
+        "median_ms": 10.9437,
+        "rate": 9.105481310051122,
         "reps": 15,
         "checksum": 4351.995788
       },
       "pytorch": {
-        "best_ms": 4.0103110000018205,
-        "median_ms": 4.08156600002485,
-        "rate": 23.938293065040696,
+        "best_ms": 4.068869999969138,
+        "median_ms": 4.168390000018007,
+        "rate": 23.59377419301382,
         "reps": 15,
         "checksum": 4351.995787502514
       },
-      "speedup_torchnim_vs_pytorch": 0.37398802585090324,
+      "speedup_torchnim_vs_pytorch": 0.38592728893486145,
       "checksum_rel_diff": 1.1431222597705472e-10
     },
     "sub_8m": {
       "desc": "sub puro 8M",
       "unit": "GB/s",
       "torchnim": {
-        "best_ms": 10.6854,
-        "median_ms": 10.9847,
-        "rate": 8.984221461059015,
+        "best_ms": 10.6249,
+        "median_ms": 10.807,
+        "rate": 9.035379156509709,
         "reps": 15,
         "checksum": 0.07177
       },
       "pytorch": {
-        "best_ms": 4.0620089999947595,
-        "median_ms": 4.181968000011693,
-        "rate": 23.63362562715244,
+        "best_ms": 4.003191000037987,
+        "median_ms": 4.232165999951576,
+        "rate": 23.980869261319047,
         "reps": 15,
         "checksum": 0.07177044823765755
       },
-      "speedup_torchnim_vs_pytorch": 0.38014571284133114,
+      "speedup_torchnim_vs_pytorch": 0.37677446376323415,
       "checksum_rel_diff": 4.482376575465352e-07
     },
     "relu_8m": {
       "desc": "relu puro 8M",
       "unit": "GB/s",
       "torchnim": {
-        "best_ms": 2.9852,
-        "median_ms": 3.094,
-        "rate": 21.439099557818572,
+        "best_ms": 2.9328,
+        "median_ms": 3.082,
+        "rate": 21.822149481723955,
         "reps": 15,
         "checksum": 4039603.561475
       },
       "pytorch": {
-        "best_ms": 2.7982720000068184,
-        "median_ms": 2.9265349999718637,
-        "rate": 22.871257690404672,
+        "best_ms": 2.8397800000448115,
+        "median_ms": 2.9145749999770487,
+        "rate": 22.536957087869514,
         "reps": 15,
         "checksum": 4039603.5614753067
       },
-      "speedup_torchnim_vs_pytorch": 0.9373817499687855,
+      "speedup_torchnim_vs_pytorch": 0.9682828696279363,
       "checksum_rel_diff": 7.596557030059842e-14
     },
     "tanh_8m": {
       "desc": "tanh puro 8M",
       "unit": "GB/s",
       "torchnim": {
-        "best_ms": 9.3918,
-        "median_ms": 9.6679,
-        "rate": 6.814455163014545,
+        "best_ms": 10.0436,
+        "median_ms": 10.1237,
+        "rate": 6.372217133298817,
         "reps": 15,
         "checksum": -0.38668
       },
       "pytorch": {
-        "best_ms": 10.053021999965495,
-        "median_ms": 10.144953000008172,
-        "rate": 6.366244896332632,
+        "best_ms": 10.022831000014776,
+        "median_ms": 10.177247999990868,
+        "rate": 6.385421444291104,
         "reps": 15,
         "checksum": -0.3866799920797348
       },
-      "speedup_torchnim_vs_pytorch": 1.0704041823681822,
+      "speedup_torchnim_vs_pytorch": 0.997932115975823,
       "checksum_rel_diff": 7.920265221450506e-09
     },
     "silu_8m": {
       "desc": "silu puro 8M",
       "unit": "GB/s",
       "torchnim": {
-        "best_ms": 5.7297,
-        "median_ms": 5.8899,
-        "rate": 11.169869277623611,
+        "best_ms": 5.687,
+        "median_ms": 5.8651,
+        "rate": 11.253736592227888,
         "reps": 15,
         "checksum": 2287968.485986
       },
       "pytorch": {
-        "best_ms": 5.063737999989826,
-        "median_ms": 5.240976999971281,
-        "rate": 12.638884555268973,
+        "best_ms": 5.148980000058145,
+        "median_ms": 5.296315000009599,
+        "rate": 12.429646259895605,
         "reps": 15,
         "checksum": 2287968.4901173413
       },
-      "speedup_torchnim_vs_pytorch": 0.8837701799378371,
+      "speedup_torchnim_vs_pytorch": 0.9053947599891234,
       "checksum_rel_diff": 1.8056810532591444e-09
     },
     "gelu_8m": {
       "desc": "gelu puro 8M",
       "unit": "GB/s",
       "torchnim": {
-        "best_ms": 11.6696,
-        "median_ms": 12.4564,
-        "rate": 5.484335367107699,
+        "best_ms": 12.4083,
+        "median_ms": 12.5427,
+        "rate": 5.157837898825786,
         "reps": 15,
         "checksum": 3124149.982045
       },
       "pytorch": {
-        "best_ms": 17.25101099998483,
-        "median_ms": 17.94193300003144,
-        "rate": 3.709927493528135,
+        "best_ms": 17.151264999938576,
+        "median_ms": 17.373917999975674,
+        "rate": 3.731503186513019,
         "reps": 15,
         "checksum": 3124149.995618634
       },
-      "speedup_torchnim_vs_pytorch": 1.4782864022746989,
+      "speedup_torchnim_vs_pytorch": 1.382241322335741,
       "checksum_rel_diff": 4.344744647853437e-09
     },
     "sigmoid_8m": {
       "desc": "sigmoid puro 8M",
       "unit": "GB/s",
       "torchnim": {
-        "best_ms": 5.568,
-        "median_ms": 5.6844,
-        "rate": 11.49425287356322,
+        "best_ms": 5.5485,
+        "median_ms": 5.703,
+        "rate": 11.53464900423538,
         "reps": 15,
         "checksum": 3999999.845839
       },
       "pytorch": {
-        "best_ms": 4.703349000010348,
-        "median_ms": 4.828399000018635,
-        "rate": 13.607325333471785,
+        "best_ms": 4.75011399998948,
+        "median_ms": 4.825614999958816,
+        "rate": 13.473360849895757,
         "reps": 15,
         "checksum": 3999999.860002503
       },
-      "speedup_torchnim_vs_pytorch": 0.8447106681053069,
+      "speedup_torchnim_vs_pytorch": 0.8561077768747374,
       "checksum_rel_diff": 3.5408758633464097e-09
     },
     "exp_8m": {
       "desc": "exp puro 8M",
       "unit": "GB/s",
       "torchnim": {
-        "best_ms": 5.2478,
-        "median_ms": 5.3513,
-        "rate": 12.195586722054959,
+        "best_ms": 5.1186,
+        "median_ms": 5.1982,
+        "rate": 12.503418903606455,
         "reps": 15,
         "checksum": 14663713.19853
       },
       "pytorch": {
-        "best_ms": 2.9147750000220185,
-        "median_ms": 3.035340999986147,
-        "rate": 21.95709788903656,
+        "best_ms": 2.9547279999633247,
+        "median_ms": 3.054341999927601,
+        "rate": 21.66020019466915,
         "reps": 15,
         "checksum": 14663713.073419258
       },
-      "speedup_torchnim_vs_pytorch": 0.5554279888757229,
+      "speedup_torchnim_vs_pytorch": 0.5772531551524489,
       "checksum_rel_diff": 8.531996028447198e-09
     },
     "softmax_8m": {
       "desc": "softmax 8000x1000",
       "unit": "GB/s",
       "torchnim": {
-        "best_ms": 6.583,
-        "median_ms": 7.009,
-        "rate": 9.722011241075498,
+        "best_ms": 6.5608,
+        "median_ms": 6.7596,
+        "rate": 9.754907938056334,
         "reps": 15,
         "checksum": 7999.999605
       },
       "pytorch": {
-        "best_ms": 5.96511300000202,
-        "median_ms": 6.101973999989241,
-        "rate": 10.729050732145112,
+        "best_ms": 5.957164999927045,
+        "median_ms": 6.0882720000563495,
+        "rate": 10.74336534253857,
         "reps": 15,
         "checksum": 7999.999474347773
       },
-      "speedup_torchnim_vs_pytorch": 0.9061389943797691,
+      "speedup_torchnim_vs_pytorch": 0.9079936897828077,
       "checksum_rel_diff": 1.6331529472948068e-08
     },
     "mlp_step": {
       "desc": "MLP step 256x784-128-10 Adam",
       "unit": "GFLOPS",
       "torchnim": {
-        "best_ms": 2.2933,
-        "median_ms": 2.4798,
-        "rate": 68.07079405223914,
+        "best_ms": 2.1732,
+        "median_ms": 2.3518,
+        "rate": 71.8326670347874,
         "reps": 15,
         "checksum": 0.00572
       },
       "pytorch": {
-        "best_ms": 2.23910900001556,
-        "median_ms": 2.4056199999904493,
-        "rate": 69.71824596253028,
+        "best_ms": 2.1341049999819006,
+        "median_ms": 2.180199999997967,
+        "rate": 73.14858078741389,
         "reps": 15,
         "checksum": 0.005719899199903011
       },
-      "speedup_torchnim_vs_pytorch": 0.9763698600338203,
+      "speedup_torchnim_vs_pytorch": 0.9820103994026783,
       "checksum_rel_diff": 1.0080009698893583e-07
+    },
+    "bitlinear_step": {
+      "desc": "BitLinear ternario step 256x1024 Adam (torch: Linear float)",
+      "unit": "GFLOPS",
+      "torchnim": {
+        "best_ms": 18.9822,
+        "median_ms": 19.7408,
+        "rate": 84.84858109175966,
+        "reps": 15,
+        "checksum": 1.692288
+      },
+      "pytorch": {
+        "best_ms": 12.64243900004658,
+        "median_ms": 12.968985000043176,
+        "rate": 127.39731123037778,
+        "reps": 15,
+        "checksum": 2.4307405948638916
+      },
+      "speedup_torchnim_vs_pytorch": 0.6660154776604703,
+      "checksum_rel_diff": 0.30379736793972495
+    },
+    "packed_fwd_m1": {
+      "desc": "PackedBitLinear fwd m=1 4096x4096 (torch: Linear float)",
+      "unit": "GFLOPS",
+      "torchnim": {
+        "best_ms": 1.9,
+        "median_ms": 1.9429,
+        "rate": 17.66022736842105,
+        "reps": 15,
+        "checksum": 3.93101
+      },
+      "pytorch": {
+        "best_ms": 2.505052999936197,
+        "median_ms": 2.60532700008298,
+        "rate": 13.394699433846158,
+        "reps": 15,
+        "checksum": 14.183692827820778
+      },
+      "speedup_torchnim_vs_pytorch": 1.3184489473348406,
+      "checksum_rel_diff": 0.7228500329413879
+    },
+    "packed_fwd_m256": {
+      "desc": "PackedBitLinear fwd m=256 1024x1024 (torch: Linear float)",
+      "unit": "GFLOPS",
+      "torchnim": {
+        "best_ms": 5.6109,
+        "median_ms": 5.928,
+        "rate": 95.68356449054518,
+        "reps": 15,
+        "checksum": -1.079879
+      },
+      "pytorch": {
+        "best_ms": 4.4816200000923345,
+        "median_ms": 4.58324300007007,
+        "rate": 119.79393879644834,
+        "reps": 15,
+        "checksum": -4.21541484259069
+      },
+      "speedup_torchnim_vs_pytorch": 0.7987346058729142,
+      "checksum_rel_diff": 0.7438261617600764
     }
   }
 }

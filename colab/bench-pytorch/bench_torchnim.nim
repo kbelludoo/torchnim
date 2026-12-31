@@ -27,6 +27,7 @@
 
 import std/[algorithm, os, strformat, times]
 import torchnim/tensor
+import torchnim/nn
 import torchnim/optim
 
 let quick = getEnv("BENCH_QUICK") == "1"
@@ -208,6 +209,63 @@ proc benchMlp(reps: int) =
                  float64(inF * hid + hid * outF)
   report("mlp_step", batch, reps, ts, 3.0 * flopsFwd, "GFLOPS", chk)
 
+proc benchBit(reps: int) =
+  ## Ternário (especialidade): treino BitLinear 256x1024->1024
+  ## fwd+bwd+Adam e inferência empacotada m=1 4096x4096 /
+  ## m=256 1024x1024. Lado PyTorch: Linear float equivalente
+  ## (não há BitLinear no PyTorch; checksum difere de propósito).
+  const batch = 256
+  const dim = 1024
+  let x = tensor(fillData(batch * dim, 1), @[batch, dim], false)
+  let target = tensor(fillData(batch * dim, 2), @[batch, dim], false)
+  let bl = BitLinear[float32](
+    weight: tensor(fillData(dim * dim, 3), @[dim, dim], true),
+    bias: zeros[float32](@[dim], true))
+  let params = bl.parameters
+  var opt = initAdam[float32](params, lr = 1e-3)
+  proc forwardLoss(): Tensor[float32] =
+    mseLoss(bl.forward(x), target)
+  let loss0 = forwardLoss()
+  let chk = float64(loss0.item())
+  freeGraph(loss0)
+  for _ in 1 .. warmup:
+    zeroGrad(params)
+    let loss = forwardLoss()
+    loss.backward()
+    opt.step()
+    freeGraph(loss)
+  var ts: seq[float64]
+  for _ in 1 .. reps:
+    let t0 = epochTime()
+    zeroGrad(params)
+    let loss = forwardLoss()
+    loss.backward()
+    opt.step()
+    ts.add (epochTime() - t0) * 1000.0
+    freeGraph(loss)
+  report("bitlinear_step", batch, reps, ts,
+         3.0 * 2.0 * float64(batch * dim * dim), "GFLOPS", chk)
+  # inferência empacotada
+  for (name, m, d) in [("packed_fwd_m1", 1, 4096),
+                       ("packed_fwd_m256", 256, 1024)]:
+    let bl2 = BitLinear[float32](
+      weight: tensor(fillData(d * d, 3), @[d, d], false),
+      bias: zeros[float32](@[d], false))
+    let pk = packWeights(bl2)
+    let xm = tensor(fillData(m * d, 1), @[m, d], false)
+    var pchk = 0.0
+    for _ in 1 .. warmup:
+      pchk = checksum(forwardPacked(pk, xm))
+    var pts: seq[float64]
+    let preps = repsFor(15)
+    for _ in 1 .. preps:
+      let t0 = epochTime()
+      let y = forwardPacked(pk, xm)
+      pts.add (epochTime() - t0) * 1000.0
+      pchk = checksum(y)
+    report(name, m, preps, pts, 2.0 * float64(m * d * d),
+           "GFLOPS", pchk)
+
 when isMainModule:
   echo &"torchnim bench CPU f32 (quick={quick}, warmup={warmup}, " &
        &"OMP_NUM_THREADS={getEnv(\"OMP_NUM_THREADS\", \"(padrao)\")})"
@@ -215,3 +273,4 @@ when isMainModule:
   benchMatmul(1024, repsFor(7))
   benchElementwise(8_000_000, repsFor(7))
   benchMlp(repsFor(15))
+  benchBit(repsFor(15))

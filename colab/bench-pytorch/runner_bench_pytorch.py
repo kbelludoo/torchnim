@@ -90,6 +90,15 @@ def workload_meta():
     meta["softmax_8m"] = ("softmax 8000x1000", 8_000_000 * 4 * 2, "GB/s")
     meta["mlp_step"] = ("MLP step 256x784-128-10 Adam",
                         3 * 2.0 * 256 * (784 * 128 + 128 * 10), "GFLOPS")
+    meta["bitlinear_step"] = (
+        "BitLinear ternario step 256x1024 Adam (torch: Linear float)",
+        3 * 2.0 * 256 * 1024 * 1024, "GFLOPS")
+    meta["packed_fwd_m1"] = (
+        "PackedBitLinear fwd m=1 4096x4096 (torch: Linear float)",
+        2.0 * 4096 * 4096, "GFLOPS")
+    meta["packed_fwd_m256"] = (
+        "PackedBitLinear fwd m=256 1024x1024 (torch: Linear float)",
+        2.0 * 256 * 1024 * 1024, "GFLOPS")
     return meta
 
 
@@ -435,10 +444,60 @@ def torch_bench(threads, quick):
         flops = 3 * 2.0 * batch * (in_f * hid + hid * out_f)
         record("mlp_step", batch, reps, ts, flops, "GFLOPS", chk)
 
+    def bench_bit(reps):
+        batch, dim = 256, 1024
+        x = fill(batch * dim, 1).reshape(batch, dim)
+        target = fill(batch * dim, 2).reshape(batch, dim)
+        fc = torch.nn.Linear(dim, dim)
+        with torch.no_grad():
+            fc.weight.copy_(fill(dim * dim, 3).reshape(dim, dim))
+            fc.bias.zero_()
+        params = list(fc.parameters())
+        opt = torch.optim.Adam(params, lr=1e-3)
+
+        def forward_loss():
+            return torch.nn.functional.mse_loss(fc(x), target)
+
+        chk = float(forward_loss().detach())
+        for _ in range(warmup):
+            opt.zero_grad()
+            loss = forward_loss()
+            loss.backward()
+            opt.step()
+        ts = []
+        for _ in range(reps):
+            t0 = time.perf_counter()
+            opt.zero_grad()
+            loss = forward_loss()
+            loss.backward()
+            opt.step()
+            ts.append((time.perf_counter() - t0) * 1000.0)
+        record("bitlinear_step", batch, reps, ts,
+               3 * 2.0 * batch * dim * dim, "GFLOPS", chk)
+        for name, m, d in (("packed_fwd_m1", 1, 4096),
+                           ("packed_fwd_m256", 256, 1024)):
+            fc2 = torch.nn.Linear(d, d)
+            with torch.no_grad():
+                fc2.weight.copy_(fill(d * d, 3).reshape(d, d))
+                fc2.bias.zero_()
+            xm = fill(m * d, 1).reshape(m, d)
+            with torch.no_grad():
+                for _ in range(warmup):
+                    chk = float(fc2(xm).double().sum())
+                ts = []
+                for _ in range(reps_for(15)):
+                    t0 = time.perf_counter()
+                    y = fc2(xm)
+                    ts.append((time.perf_counter() - t0) * 1000.0)
+                    chk = float(y.double().sum())
+            record(name, m, reps_for(15), ts, 2.0 * m * d * d,
+                   "GFLOPS", chk)
+
     bench_matmul(512, reps_for(15))
     bench_matmul(1024, reps_for(7))
     bench_elementwise(8_000_000, reps_for(7))
     bench_mlp(reps_for(15))
+    bench_bit(reps_for(15))
     return results
 
 
