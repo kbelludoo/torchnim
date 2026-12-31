@@ -322,32 +322,40 @@ proc forward*[T](c: Conv2d[T], x: Tensor[T]): Tensor[T] =
     let bias = c.bias
     let stride = c.stride
     let padding = c.padding
-    return node(@[n, cout, hout, wout], outT.data,
+    return node(@[n, cout, hout, wout], takeData(outT),
                 [x, weight, bias],
-      proc (grad: seq[T]) =
-        # grad [n, cout, hout, wout] -> [rows, cout]
-        let g4 = tensor(grad, @[n, cout, hout, wout])
-        let g = contiguous(
-          permute(g4, @[0, 2, 3, 1])).reshape(@[rows, cout])
+      proc (grad: openArray[T]) =
+        # grad [n, cout, hout, wout] -> g [rows, cout] num passe só,
+        # direto do openArray (antes: tensor(grad) copiava o grad
+        # inteiro e o permute copiava de novo)
+        var g = newSeqUninit[T](rows * cout)
+        let hw = hout * wout
+        for ni in 0 ..< n:
+          for pos in 0 ..< hw:
+            let dst = (ni * hw + pos) * cout
+            let srcBase = ni * cout * hw + pos
+            for co in 0 ..< cout:
+              g[dst + co] = grad[srcBase + co * hw]
+        let gp0 = cast[ptr UncheckedArray[T]](addr g[0])
         if bias.requiresGrad:
-          let db = sum(g, dim = 0)
           let gp = bias.gradPtr
-          let dp = db.dataPtr
-          for i in 0 ..< cout: gp[i] += dp[i]
+          for r in 0 ..< rows:
+            let base = r * cout
+            for i in 0 ..< cout: gp[i] += g[base + i]
         if weight.requiresGrad:
-          let dw = matmul(contiguous(g.t), col)  # [cout, kdim]
-          let gp = weight.gradPtr
-          let dp = dw.dataPtr
-          for i in 0 ..< dw.numel: gp[i] += dp[i]
+          mmTaKernel(gp0, col.dataPtr, weight.gradPtr,
+                     rows, cout, kdim)  # dw [cout, kdim]
         if x.requiresGrad:
-          let dcol = matmul(g, wmat)
+          var dcol = newSeq[T](rows * kdim)  # kernel acumula
+          let dp = cast[ptr UncheckedArray[T]](addr dcol[0])
+          mmKernel(gp0, wmat.dataPtr, dp, rows, cout, kdim)
           when T is float32:
-            tnCol2imF32(dcol.dataPtr, x.gradPtr, n.cint,
+            tnCol2imF32(dp, x.gradPtr, n.cint,
                         cin.cint, h.cint, w.cint, hout.cint,
                         wout.cint, kh.cint, kw.cint,
                         stride.cint, padding.cint)
           else:
-            tnCol2imF64(dcol.dataPtr, x.gradPtr, n.cint,
+            tnCol2imF64(dp, x.gradPtr, n.cint,
                         cin.cint, h.cint, w.cint, hout.cint,
                         wout.cint, kh.cint, kw.cint,
                         stride.cint, padding.cint))
@@ -566,7 +574,7 @@ proc pool2d[T](x: Tensor[T], kernel, stride: int,
                  cast[ptr UncheckedArray[cint]](addr argmaxIdx[0]),
                  slices.cint, h.cint, w.cint, hout.cint,
                  wout.cint, kernel.cint, stride.cint, isMax.cint)
-  node(@[n, ch, hout, wout], data, [x], proc (grad: seq[T]) =
+  node(@[n, ch, hout, wout], data, [x], proc (grad: openArray[T]) =
     if x.requiresGrad:
       when T is float32:
         tnPoolBwdF32(
@@ -1013,7 +1021,7 @@ proc forward*[T](ln: LayerNorm[T], x: Tensor[T]): Tensor[T] =
     let gamma = ln.weight
     let beta = ln.bias
     return node(x.shape, data, [x, gamma, beta],
-      proc (grad: seq[T]) =
+      proc (grad: openArray[T]) =
         if rows == 0: return
         var dummy = newSeq[T](1)
         let dummyPtr = cast[ptr UncheckedArray[T]](addr dummy[0])
@@ -1082,7 +1090,7 @@ proc forward*[T](rn: RMSNorm[T], x: Tensor[T]): Tensor[T] =
                     rows.cint, cols.cint, rn.eps)
     let gamma = rn.weight
     return node(x.shape, data, [x, gamma],
-      proc (grad: seq[T]) =
+      proc (grad: openArray[T]) =
         if rows == 0: return
         var dummy = newSeq[T](1)
         let dummyPtr = cast[ptr UncheckedArray[T]](addr dummy[0])
@@ -1908,29 +1916,33 @@ proc bitLinearNode[T](wMaster, bias, x: Tensor[T],
   var outShape = x.shape
   outShape[^1] = outF
   let weight = wMaster
-  node(outShape, y2.data, [x, weight, bias],
-    proc (grad: seq[T]) =
-      let g = tensor(grad, @[rows, outF])
+  node(outShape, takeData(y2), [x, weight, bias],
+    proc (grad: openArray[T]) =
+      # direto no ponteiro do grad: `tensor(grad, shape)` copiava
+      # o grad inteiro e `contiguous(g.t)` copiava de novo
+      if grad.len == 0: return
+      let gp0 = cast[ptr UncheckedArray[T]](unsafeAddr grad[0])
       if x.requiresGrad:
         # dx = g @ wq direto do layout [in, out], sem
         # materializar a transposta do peso
-        mmTbKernel(g.dataPtr, wqT.dataPtr, x.gradPtr,
-                   rows, inF, outF)
+        mmTbKernel(gp0, wqT.dataPtr, x.gradPtr, rows, inF, outF)
       if weight.requiresGrad:
-        let dw = matmul(contiguous(g.t), x2)   # [out, in]
         let gp = weight.gradPtr
-        let dp = dw.dataPtr
         if transposeGrad:
+          var dw = newSeq[T](outF * inF)  # [out, in], kernel acumula
+          mmTaKernel(gp0, x2.dataPtr,
+                     cast[ptr UncheckedArray[T]](addr dw[0]),
+                     rows, outF, inF)
           for o in 0 ..< outF:
             for i in 0 ..< inF:
-              gp[i * outF + o] += dp[o * inF + i]
+              gp[i * outF + o] += dw[o * inF + i]
         else:
-          for i in 0 ..< dw.numel: gp[i] += dp[i]
+          mmTaKernel(gp0, x2.dataPtr, gp, rows, outF, inF)
       if bias.requiresGrad:
-        let db = sum(g, dim = 0)
         let gp = bias.gradPtr
-        let dp = db.dataPtr
-        for i in 0 ..< outF: gp[i] += dp[i])
+        for r in 0 ..< rows:
+          let base = r * outF
+          for i in 0 ..< outF: gp[i] += grad[base + i])
 
 proc forward*[T](l: BitLinear[T], x: Tensor[T]): Tensor[T] =
   ## x: [..., inFeatures] -> [..., outFeatures], STE no peso.
@@ -2059,3 +2071,4 @@ proc forwardPacked*[T](p: PackedBitLinear[T], x: Tensor[T]): Tensor[T] =
     w = w.cuda()
     b = b.cuda()
   matmul(x, contiguous(w.t)) + b
+

@@ -57,7 +57,7 @@ Depois, no seu código: `import torchnim`.
   determinístico e salvar/carregar pesos (`saveStateDict`/`loadStateDict`;
   **safetensors** ler/escrever com `saveSafetensors`/`loadSafetensors`,
   F32/F64, metadata, erro claro em dtype errado — fase 5)
-- **74 testes CPU** (17 tensor + 13 nn + 6 transformer + 6 safetensors + 11 ONNX + 12 elementwise/redução + 3 GEMM + 6 mini IA) (+ testes GPU em `tests/test_cuda.nim`, `tests/test_gpt_cuda.nim` e `tests/test_mega_cuda.nim`, com skip limpo sem GPU), incluindo gradcheck (analítico vs numérico, erro < 1e-6) de
+- **75 testes CPU** (17 tensor + 14 nn + 6 transformer + 6 safetensors + 11 ONNX + 12 elementwise/redução + 3 GEMM + 6 mini IA) (+ testes GPU em `tests/test_cuda.nim`, `tests/test_gpt_cuda.nim` e `tests/test_mega_cuda.nim`, com skip limpo sem GPU), incluindo gradcheck (analítico vs numérico, erro < 1e-6) de
   views/broadcast/elementwise/reduções/softmax/cat/matmul em lote, Conv2d,
   pooling, Embedding, LayerNorm, CrossEntropy e indexSelect
 - **MNIST de verdade** (`examples/mnist.nim`, baixa o dataset na 1ª vez):
@@ -150,6 +150,22 @@ Depois, no seu código: `import torchnim`.
   add/mul+add/mul fwd+bwd dentro do ruído do host. Casos novos
   `silu`/`mul_add_eager` no `bench_elementwise_cpu` (índices
   13/14).
+  **Cópia escondida no backward de nó customizado (2026-12-31):**
+  a hipótese era `backwardFn(outT.grad)` copiar o grad por nó —
+  **refutada**: parâmetro `seq` imutável no Nim não copia (mesmo
+  endereço, conferido); a assinatura virou `openArray[T]` mesmo
+  assim, pra vista ficar explícita (LN fwd+bwd 4096×1024 mediana
+  33,0 → 31,4 ms cpu, RMSNorm 24,8 → 24,7, mul fwd+bwd controle
+  44,3 → 44,0; host disputado). As cópias reais estavam dentro
+  dos nós: conv/BitLinear faziam `tensor(grad, shape)` +
+  `contiguous(g.t)` no backward e `node(..., t.data, ...)`
+  copiando a saída do forward. Agora: `takeData` rouba o buffer
+  do intermediário, backward acumula direto no ponteiro do grad
+  (`mmKernel`/`mmTaKernel` exportados) e o permute do conv é um
+  passe só do `openArray`. A/B intercalado, mediana cpu_ms,
+  checksum idêntico: conv fwd+bwd 64×3×28×28→32 251,9 →
+  **142,7** (−43%), 32×32×14×14→64 101,5 → **69,1** (−32%),
+  BitLinear fwd+bwd 64×1024 25,4 → **24,0** (−6%).
   **LayerNorm fundida + RMSNorm (2026-12-30):** LN CPU virou
   kernel de um passe por linha (fwd e bwd, mu/rstd salvos) em vez
   de ~8 passes de ops compostas + grafo; `RMSNorm` nova no mesmo

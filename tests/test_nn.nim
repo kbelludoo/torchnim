@@ -228,3 +228,25 @@ suite "torchnim fase 2: DataLoader e pesos":
     let y32 = rn32.forward(x32)
     check y32.shape == @[2, 3, 7]
     check y32.grad.len == 0
+
+  test "node customizado: grad openArray e takeData sem cópia":
+    # backwardFn recebe vista do grad (openArray); takeData rouba
+    # o buffer do intermediário em vez de copiar a saída
+    let x = tensor(@[1.0'f64, 2.0, 3.0], @[3], true)
+    let tmp = x * x
+    let y = node(@[3], takeData(tmp), [x],
+      proc (grad: openArray[float64]) =
+        check grad.len == 3
+        for i in 0 ..< 3: x.grad[i] += grad[i] * 2 * x.getFlat(i))
+    check tmp.numel == 3  # shape fica, buffer foi roubado
+    sum(y).backward()
+    check x.grad == @[2.0'f64, 4.0, 6.0]
+    # BitLinear/forwardBit: backward direto no ponteiro do grad
+    var rng = initRand(99)
+    let bl = initBitLinear[float64](5, 4, rng)
+    let xb = randn[float64](@[3, 5], rng, 1.0, true)
+    gradcheck([xb, bl.bias], proc (): Tensor[float64] =
+      sum(tanh(bl.forward(xb))), tol = 1e-5)
+    let lin = initLinear[float64](5, 4, rng)
+    gradcheck([xb, lin.bias], proc (): Tensor[float64] =
+      sum(tanh(forwardBit(lin, xb))), tol = 1e-5)

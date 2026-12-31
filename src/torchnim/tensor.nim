@@ -3710,7 +3710,9 @@ proc tnMmTaF32(a, g, o: ptr UncheckedArray[float32], m, k, n: cint)
 proc tnMmTaF64(a, g, o: ptr UncheckedArray[float64], m, k, n: cint)
   {.importc: "tn_f64_mmta", nodecl.}
 
-proc mmKernel[T](a, b, o: ptr UncheckedArray[T], m, k, n: int) =
+proc mmKernel*[T](a, b, o: ptr UncheckedArray[T], m, k, n: int) =
+  ## o += a @ b (a [m,k], b [k,n] contíguos). Exportado para nós
+  ## fundidos acumularem direto no grad, sem tensor intermediário.
   when T is float32: tnMmF32(a, b, o, m.cint, k.cint, n.cint)
   else: tnMmF64(a, b, o, m.cint, k.cint, n.cint)
 
@@ -3721,7 +3723,8 @@ proc mmTbKernel*[T](g, b, o: ptr UncheckedArray[T], m, k, n: int) =
   when T is float32: tnMmTbF32(g, b, o, m.cint, k.cint, n.cint)
   else: tnMmTbF64(g, b, o, m.cint, k.cint, n.cint)
 
-proc mmTaKernel[T](a, g, o: ptr UncheckedArray[T], m, k, n: int) =
+proc mmTaKernel*[T](a, g, o: ptr UncheckedArray[T], m, k, n: int) =
+  ## o += a^T @ g (a [m,k], g [m,n] contíguos). Exportado idem.
   when T is float32: tnMmTaF32(a, g, o, m.cint, k.cint, n.cint)
   else: tnMmTaF64(a, g, o, m.cint, k.cint, n.cint)
 
@@ -4392,12 +4395,25 @@ proc logSoftmax*[T](a: Tensor[T], dim = -1): Tensor[T] =
 
 # ------------------------------------------- suporte a ops customizadas
 
+proc takeData*[T](t: Tensor[T]): seq[T] =
+  ## Rouba o buffer de um tensor CPU contíguo descartável, sem
+  ## copiar (o tensor fica vazio). Para montar nó customizado a
+  ## partir de um intermediário: `node(shape, t.data, ...)` copiava
+  ## a saída inteira do forward (conv/BitLinear).
+  doAssert t.device == devCpu and t.isContiguous and t.offset == 0
+  result = move(t.storage.data)
+  t.storage.n = 0
+
 proc node*[T](shape: openArray[int], data: sink seq[T],
               parents: openArray[Tensor[T]],
-              backwardFn: proc (grad: seq[T]) {.closure.}): Tensor[T] =
+              backwardFn: proc (grad: openArray[T]) {.closure.}): Tensor[T] =
   ## Cria um nó do grafo para uma op customizada (nn, losses...).
   ## O `backwardFn` recebe o grad acumulado da saída e deve somar a
-  ## contribuição em `parent.grad` de cada pai.
+  ## contribuição em `parent.grad` de cada pai. O grad vai como
+  ## `openArray` (vista explícita, sem cópia; parâmetro `seq`
+  ## imutável também não copiava no Nim — conferido por endereço
+  ## em 2026-12-31 — mas a vista deixa o contrato claro e impede
+  ## guardar/copiar o grad sem querer dentro do nó).
   var anyGrad = false
   for p in parents:
     doAssert p.device == devCpu, "node customizado é CPU na v1"
@@ -4434,7 +4450,7 @@ proc crossEntropyLossCpu*[T](logits: Tensor[T],
   var total = T(0)
   for v in rowLoss: total += v
   node(newSeq[int](), @[total / T(rows)], [logits],
-    proc (grad: seq[T]) =
+    proc (grad: openArray[T]) =
       if logits.requiresGrad:
         let coef = grad[0] / T(rows)
         when T is float32:
@@ -4618,7 +4634,7 @@ proc linearCrossEntropyLoss*[T](x, weight: Tensor[T],
   var total = T(0)
   for i in 0 ..< rows: total += rowAux[i]
   node(newSeq[int](), @[total / T(rows)], [x, weight],
-    proc (grad: seq[T]) =
+    proc (grad: openArray[T]) =
       if x.requiresGrad or weight.requiresGrad:
         # bp recalculado de buf: a closure precisa segurar o seq,
         # não só o ponteiro cru (senão o buffer morre no retorno)
