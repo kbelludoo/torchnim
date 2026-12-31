@@ -105,6 +105,9 @@ def workload_meta():
                               4096 * 1024 * 4 * 4, "GB/s")
     meta["crossentropy_fwdbwd"] = ("CrossEntropy fwd+bwd 4096x1000",
                                    4096 * 1000 * 4 * 3, "GB/s")
+    meta["conv2d_fwdbwd"] = ("Conv2d fwd+bwd 8x32x32x32->64 k3",
+                             3 * 2.0 * 8 * 32 * 32 * 64 * 32 * 9,
+                             "GFLOPS")
     return meta
 
 
@@ -539,9 +542,32 @@ def torch_bench(threads, quick):
         record("crossentropy_fwdbwd", rows, reps, ts,
                rows * 1000 * 4 * 3, "GB/s", chk)
 
+    def bench_conv(reps):
+        x = fill(8 * 32 * 32 * 32, 1).reshape(8, 32, 32, 32)
+        x.requires_grad_(True)
+        conv = torch.nn.Conv2d(32, 64, 3, padding=1)
+        with torch.no_grad():
+            conv.weight.copy_(
+                fill(64 * 32 * 3 * 3, 3).reshape(64, 32, 3, 3))
+            conv.bias.zero_()
+            chk = float(conv(x).double().sum())
+        params = [x] + list(conv.parameters())
+        ts = []
+        for it in range(warmup + reps):
+            for p in params:
+                p.grad = None
+            t0 = time.perf_counter()
+            loss = conv(x).sum()
+            loss.backward()
+            if it >= warmup:
+                ts.append((time.perf_counter() - t0) * 1000.0)
+        record("conv2d_fwdbwd", 8, reps, ts,
+               3 * 2.0 * 8 * 32 * 32 * 64 * 32 * 9, "GFLOPS", chk)
+
     bench_mlp(reps_for(15))
     bench_bit(reps_for(15))
     bench_norm(reps_for(15))
+    bench_conv(reps_for(7))
     return results
 
 

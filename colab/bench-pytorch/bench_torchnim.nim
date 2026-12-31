@@ -316,6 +316,36 @@ proc benchNorm(reps: int) =
   report("crossentropy_fwdbwd", rows, reps, ts,
          float64(rows * 1000 * 4 * 3), "GB/s", chkCe)
 
+proc benchConv(reps: int) =
+  ## Conv2d fwd+bwd 8x32x32x32 -> 64, k=3 pad=1.
+  let x = tensor(fillData(8 * 32 * 32 * 32, 1), @[8, 32, 32, 32],
+                 true)
+  let conv = Conv2d[float32](
+    weight: tensor(fillData(64 * 32 * 3 * 3, 3), @[64, 32, 3, 3],
+                   true),
+    bias: zeros[float32](@[64], true),
+    stride: 1, padding: 1)
+  let y0 = conv.forward(x)
+  let chk = checksum(y0)
+  freeGraph(y0)
+  let params = @[x, conv.weight, conv.bias]
+  var ts: seq[float64]
+  for _ in 1 .. warmup:
+    zeroGrad(params)
+    let loss = sum(conv.forward(x))
+    loss.backward()
+    freeGraph(loss)
+  for _ in 1 .. reps:
+    zeroGrad(params)
+    let t0 = epochTime()
+    let loss = sum(conv.forward(x))
+    loss.backward()
+    ts.add (epochTime() - t0) * 1000.0
+    freeGraph(loss)
+  report("conv2d_fwdbwd", 8, reps, ts,
+         3.0 * 2.0 * float64(8 * 32 * 32 * 64 * 32 * 9),
+         "GFLOPS", chk)
+
 when isMainModule:
   echo &"torchnim bench CPU f32 (quick={quick}, warmup={warmup}, " &
        &"OMP_NUM_THREADS={getEnv(\"OMP_NUM_THREADS\", \"(padrao)\")})"
@@ -325,3 +355,4 @@ when isMainModule:
   benchMlp(repsFor(15))
   benchBit(repsFor(15))
   benchNorm(repsFor(15))
+  benchConv(repsFor(7))

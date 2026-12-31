@@ -333,7 +333,62 @@ static void NAME##_col2im(const T* dcol, T* gx, int n, int cin, \
 }
 TN_CONV(float, tn_conv_f32)
 TN_CONV(double, tn_conv_f64)
+/* grad [n,cout,hw] -> g [n*hw,cout] transposta em blocos +
+   dbias = soma das linhas de g. Antes: lacos Nim escalares no
+   backward da conv (conv 8x32x32x32 Kaggle 52,8 ms contra 9,3
+   do PyTorch; permute NHWC->NCHW ja cortou p/ 30,5). */
+#define TN_CONV_GRADT(T, NAME) \
+typedef struct { const T* grad; T* g; int n, cout, hw, chunk; } \
+  NAME##_ctx; \
+static void NAME##_task(void* vctx, int task) { \
+  NAME##_ctx* c = (NAME##_ctx*)vctx; \
+  int begin = task * c->chunk; \
+  int end = begin + c->chunk < c->n ? begin + c->chunk : c->n; \
+  for (int ni = begin; ni < end; ni++) { \
+    const T* src = c->grad + (long)ni * c->cout * c->hw; \
+    T* dst = c->g + (long)ni * c->hw * c->cout; \
+    for (int i0 = 0; i0 < c->hw; i0 += 32) { \
+      int imax = i0 + 32 < c->hw ? i0 + 32 : c->hw; \
+      for (int j0 = 0; j0 < c->cout; j0 += 32) { \
+        int jmax = j0 + 32 < c->cout ? j0 + 32 : c->cout; \
+        for (int i = i0; i < imax; i++) \
+          for (int j = j0; j < jmax; j++) \
+            dst[(long)i * c->cout + j] = src[(long)j * c->hw + i]; \
+      } \
+    } \
+  } \
+} \
+static void NAME(const T* grad, T* g, int n, int cout, int hw) { \
+  NAME##_ctx c; \
+  c.grad = grad; c.g = g; c.n = n; c.cout = cout; c.hw = hw; \
+  int want = tn_gemm_threads() * 2; \
+  c.chunk = (n + want - 1) / want; \
+  if (c.chunk < 1) c.chunk = 1; \
+  tn_parfor(NAME##_task, &c, (n + c.chunk - 1) / c.chunk, \
+            (long long)n * cout * hw); \
+} \
+static void NAME##_bias(const T* g, T* dbias, int rows, int cout) { \
+  for (int r = 0; r < rows; r++) { \
+    const T* gr = g + (long)r * cout; \
+    for (int j = 0; j < cout; j++) dbias[j] += gr[j]; \
+  } \
+}
+TN_CONV_GRADT(float, tn_conv_grad_t_f32)
+TN_CONV_GRADT(double, tn_conv_grad_t_f64)
 """.}
+
+proc tnConvGradTF32(grad, g: ptr UncheckedArray[float32],
+                    n, cout, hw: cint)
+  {.importc: "tn_conv_grad_t_f32", nodecl.}
+proc tnConvGradTF64(grad, g: ptr UncheckedArray[float64],
+                    n, cout, hw: cint)
+  {.importc: "tn_conv_grad_t_f64", nodecl.}
+proc tnConvBiasF32(g, dbias: ptr UncheckedArray[float32],
+                   rows, cout: cint)
+  {.importc: "tn_conv_grad_t_f32_bias", nodecl.}
+proc tnConvBiasF64(g, dbias: ptr UncheckedArray[float64],
+                   rows, cout: cint)
+  {.importc: "tn_conv_grad_t_f64_bias", nodecl.}
 
 proc tnIm2colF32(x, col: ptr UncheckedArray[float32],
                  n, cin, h, w, hout, wout, kh, kw, stride,
@@ -393,18 +448,18 @@ proc forward*[T](c: Conv2d[T], x: Tensor[T]): Tensor[T] =
         # inteiro e o permute copiava de novo)
         var g = newSeqUninit[T](rows * cout)
         let hw = hout * wout
-        for ni in 0 ..< n:
-          for pos in 0 ..< hw:
-            let dst = (ni * hw + pos) * cout
-            let srcBase = ni * cout * hw + pos
-            for co in 0 ..< cout:
-              g[dst + co] = grad[srcBase + co * hw]
         let gp0 = cast[ptr UncheckedArray[T]](addr g[0])
+        let gradPtr = cast[ptr UncheckedArray[T]](
+          unsafeAddr grad[0])
+        when T is float32:
+          tnConvGradTF32(gradPtr, gp0, n.cint, cout.cint, hw.cint)
+        else:
+          tnConvGradTF64(gradPtr, gp0, n.cint, cout.cint, hw.cint)
         if bias.requiresGrad:
-          let gp = bias.gradPtr
-          for r in 0 ..< rows:
-            let base = r * cout
-            for i in 0 ..< cout: gp[i] += g[base + i]
+          when T is float32:
+            tnConvBiasF32(gp0, bias.gradPtr, rows.cint, cout.cint)
+          else:
+            tnConvBiasF64(gp0, bias.gradPtr, rows.cint, cout.cint)
         if weight.requiresGrad:
           mmTaKernel(gp0, col.dataPtr, weight.gradPtr,
                      rows, cout, kdim)  # dw [cout, kdim]

@@ -3034,8 +3034,26 @@ static void tn_transpose_f32_avx2(const float* src, float* dst,
         shape[2], shape[1], 0, shape[2], 0, shape[1]); \
     return; \
   }
+#define TN_COPY4_HOOK(T) \
+  if (ndim == 4 && strides[1] == 1 && \
+      strides[3] == shape[1] && \
+      strides[2] == shape[1] * shape[3] && \
+      strides[0] == shape[1] * shape[2] * shape[3] && \
+      sizeof(T) == 4) { \
+    /* NHWC -> NCHW: por imagem, transposta [H*W, C] -> [C, H*W] \
+       (generico com div/mod por elemento custava 3,6 ms num \
+       8x64x32x32 local) */ \
+    long hw = (long)shape[2] * shape[3]; \
+    for (int r = r0; r < r1; r++) \
+      tn_transpose_f32_avx2( \
+        (const float*)(src + (long)r * strides[0]), \
+        (float*)(dst + (long)r * shape[1] * hw), \
+        (int)hw, shape[1], 0, (int)hw, 0, shape[1]); \
+    return; \
+  }
 #else
 #define TN_COPY3_HOOK(T)
+#define TN_COPY4_HOOK(T)
 #endif
 /* Copia strided (contiguous/data): transposta 2D em blocos 32x32
    (o caminho Nim recursivo custava ~4,8 cpu_ms numa transposta
@@ -3065,6 +3083,7 @@ static void NAME##_rows(const T* src, T* dst, const int* shape, \
     return; \
   } \
   TN_COPY3_HOOK(T) \
+  TN_COPY4_HOOK(T) \
   /* generico: achata dims externas, ultima dim com stride */ \
   long inner = 1; \
   for (int d = 1; d < ndim; d++) inner *= shape[d]; \

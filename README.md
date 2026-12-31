@@ -239,7 +239,14 @@ Depois, no seu código: `import torchnim`.
   (**4,43×** contra o RMSNorm do PyTorch naquela CPU);
   CrossEntropy/logSoftmax f32 vetorizados (max/soma/escala)
   cortaram CE fwd+bwd 4096×1000 de 8,5 → **4,2 ms (1,58×
-  ganhando do PyTorch)**.
+  ganhando do PyTorch)**. **Conv2d (2026-12-31):** bench novo
+  8×32×32×32→64 k3 fwd+bwd achou 0,18× (52,8 ms contra 9,3 do
+  PyTorch): permute NHWC→NCHW ganhou hook de transposta AVX2
+  por imagem (cópia genérica com div/mod por elemento custava
+  3,6 ms local num tensor de 2 MB → 0,39) e o backward ganhou
+  transposta do grad em blocos + dbias em kernel C, cortando
+  para **24,1 ms (0,31×)** — resto é im2col/col2im + GEMMs de
+  N pequeno, próximo alvo.
   **LayerNorm fundida + RMSNorm (2026-12-30):** LN CPU virou
   kernel de um passe por linha (fwd e bwd, mu/rstd salvos) em vez
   de ~8 passes de ops compostas + grafo; `RMSNorm` nova no mesmo
