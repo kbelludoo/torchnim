@@ -55,8 +55,59 @@ static void NAME(T* __restrict__ data, const T* __restrict__ grad, \
   else if (mode == 2) { TN_ADAM_LOOP(T, 2) } \
   else { TN_ADAM_LOOP(T, 0) } \
 }
-TN_ADAM(float, tn_adam_f32)
 TN_ADAM(double, tn_adam_f64)
+/* Adam f32 AVX2 em float32 (como o PyTorch; a formula float64
+   por elemento custava ~2,4 ms/1M params local mesmo paralela).
+   Diferenca contra a versao float64 ~1e-7 relativo. */
+#if defined(__AVX2__) && !defined(_MSC_VER)
+#include <immintrin.h>
+static void tn_adam_f32(float* __restrict__ data,
+    const float* __restrict__ grad, float* __restrict__ m,
+    float* __restrict__ v, int n, double lr, double b1, double b2,
+    double eps, double wd, float decay, double bc1, double bc2,
+    int mode) {
+  __m256 vb1 = _mm256_set1_ps((float)b1);
+  __m256 v1mb1 = _mm256_set1_ps((float)(1.0 - b1));
+  __m256 vb2 = _mm256_set1_ps((float)b2);
+  __m256 v1mb2 = _mm256_set1_ps((float)(1.0 - b2));
+  __m256 vlr = _mm256_set1_ps((float)lr);
+  __m256 veps = _mm256_set1_ps((float)eps);
+  __m256 vibc1 = _mm256_set1_ps((float)(1.0 / bc1));
+  __m256 vibc2 = _mm256_set1_ps((float)(1.0 / bc2));
+  __m256 vwd = _mm256_set1_ps((float)wd);
+  __m256 vdecay = _mm256_set1_ps(decay);
+  int i = 0;
+  for (; i + 8 <= n; i += 8) {
+    __m256 d = _mm256_loadu_ps(data + i);
+    if (mode == 1) d = _mm256_fnmadd_ps(vdecay, d, d);
+    __m256 g = _mm256_loadu_ps(grad + i);
+    if (mode == 2) g = _mm256_fmadd_ps(vwd, d, g);
+    __m256 mm = _mm256_fmadd_ps(v1mb1, g,
+                 _mm256_mul_ps(vb1, _mm256_loadu_ps(m + i)));
+    __m256 vv = _mm256_fmadd_ps(v1mb2, _mm256_mul_ps(g, g),
+                 _mm256_mul_ps(vb2, _mm256_loadu_ps(v + i)));
+    _mm256_storeu_ps(m + i, mm);
+    _mm256_storeu_ps(v + i, vv);
+    __m256 mHat = _mm256_mul_ps(mm, vibc1);
+    __m256 vHat = _mm256_mul_ps(vv, vibc2);
+    __m256 upd = _mm256_div_ps(_mm256_mul_ps(vlr, mHat),
+                   _mm256_add_ps(_mm256_sqrt_ps(vHat), veps));
+    _mm256_storeu_ps(data + i, _mm256_sub_ps(d, upd));
+  }
+  for (; i < n; i++) {
+    if (mode == 1) data[i] -= decay * data[i];
+    float g = grad[i];
+    if (mode == 2) g += (float)wd * data[i];
+    m[i] = (float)b1 * m[i] + (float)(1.0 - b1) * g;
+    v[i] = (float)b2 * v[i] + (float)(1.0 - b2) * g * g;
+    float mHat = m[i] / (float)bc1;
+    float vHat = v[i] / (float)bc2;
+    data[i] -= (float)lr * mHat / (sqrtf(vHat) + (float)eps);
+  }
+}
+#else
+TN_ADAM(float, tn_adam_f32)
+#endif
 /* Paralelo por faixas (antes serial: Adam 1M params dominava o
    step BitLinear 256x1024 Kaggle, 19,0 ms contra 12,6 do Linear
    float+Adam do PyTorch). Formula identica por elemento. */
