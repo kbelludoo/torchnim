@@ -227,8 +227,10 @@ Depois, no seu código: `import torchnim`.
   o Linear float, lendo 16× menos bytes de peso)**; m=256
   1024×1024 com decode inteiro + GEMM B-transposto (sem
   transposta materializada) foi de 9,2–11,1 → **5,61 ms
-  (0,80×)**. BitLinear step de treino 256×1024 segue 0,67× do
-  Linear float (19,0 × 12,6 ms) — próximo alvo ternário.
+  (0,79×)**. Adam/SGD CPU paralelizados por faixas (antes
+  seriais) cortaram o BitLinear step de treino 256×1024 de
+  19,0 → **15,6 ms (0,74× do Linear float+Adam, 11,5 ms)** —
+  resto é GEMM (0,79–0,87×) + preparo ternário.
   **LayerNorm fundida + RMSNorm (2026-12-30):** LN CPU virou
   kernel de um passe por linha (fwd e bwd, mu/rstd salvos) em vez
   de ~8 passes de ops compostas + grafo; `RMSNorm` nova no mesmo

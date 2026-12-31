@@ -57,19 +57,109 @@ static void NAME(T* __restrict__ data, const T* __restrict__ grad, \
 }
 TN_ADAM(float, tn_adam_f32)
 TN_ADAM(double, tn_adam_f64)
+/* Paralelo por faixas (antes serial: Adam 1M params dominava o
+   step BitLinear 256x1024 Kaggle, 19,0 ms contra 12,6 do Linear
+   float+Adam do PyTorch). Formula identica por elemento. */
+typedef void (*tn_opt_task_fn)(void* ctx, int task);
+void tn_parfor(tn_opt_task_fn fn, void* ctx, int ntasks,
+               long long work);
+int tn_gemm_threads(void);
+typedef struct {
+  float* data; const float* grad; float* m; float* v;
+  int n, chunk, mode; double lr, b1, b2, eps, wd, bc1, bc2;
+  float decay;
+} tn_adam_f32_ctx;
+static void tn_adam_f32_task(void* vctx, int task) {
+  tn_adam_f32_ctx* c = (tn_adam_f32_ctx*)vctx;
+  int begin = task * c->chunk;
+  int end = begin + c->chunk < c->n ? begin + c->chunk : c->n;
+  if (begin < end)
+    tn_adam_f32(c->data + begin, c->grad + begin, c->m + begin,
+                c->v + begin, end - begin, c->lr, c->b1, c->b2,
+                c->eps, c->wd, c->decay, c->bc1, c->bc2, c->mode);
+}
+static void tn_adam_f32_par(float* data, const float* grad, float* m,
+    float* v, int n, double lr, double b1, double b2, double eps,
+    double wd, float decay, double bc1, double bc2, int mode) {
+  tn_adam_f32_ctx ctx;
+  ctx.data = data; ctx.grad = grad; ctx.m = m; ctx.v = v;
+  ctx.n = n; ctx.mode = mode; ctx.lr = lr; ctx.b1 = b1;
+  ctx.b2 = b2; ctx.eps = eps; ctx.wd = wd; ctx.bc1 = bc1;
+  ctx.bc2 = bc2; ctx.decay = decay;
+  int want = tn_gemm_threads() * 4;
+  if (want < 1) want = 1;
+  ctx.chunk = (n + want - 1) / want;
+  if (ctx.chunk < 1) ctx.chunk = 1;
+  tn_parfor(tn_adam_f32_task, &ctx, (n + ctx.chunk - 1) / ctx.chunk,
+            (long long)n * 4);
+}
+typedef struct {
+  double* data; const double* grad; double* m; double* v;
+  int n, chunk, mode; double lr, b1, b2, eps, wd, bc1, bc2, decay;
+} tn_adam_f64_ctx;
+static void tn_adam_f64_task(void* vctx, int task) {
+  tn_adam_f64_ctx* c = (tn_adam_f64_ctx*)vctx;
+  int begin = task * c->chunk;
+  int end = begin + c->chunk < c->n ? begin + c->chunk : c->n;
+  if (begin < end)
+    tn_adam_f64(c->data + begin, c->grad + begin, c->m + begin,
+                c->v + begin, end - begin, c->lr, c->b1, c->b2,
+                c->eps, c->wd, c->decay, c->bc1, c->bc2, c->mode);
+}
+static void tn_adam_f64_par(double* data, const double* grad,
+    double* m, double* v, int n, double lr, double b1, double b2,
+    double eps, double wd, double decay, double bc1, double bc2,
+    int mode) {
+  tn_adam_f64_ctx ctx;
+  ctx.data = data; ctx.grad = grad; ctx.m = m; ctx.v = v;
+  ctx.n = n; ctx.mode = mode; ctx.lr = lr; ctx.b1 = b1;
+  ctx.b2 = b2; ctx.eps = eps; ctx.wd = wd; ctx.bc1 = bc1;
+  ctx.bc2 = bc2; ctx.decay = decay;
+  int want = tn_gemm_threads() * 4;
+  if (want < 1) want = 1;
+  ctx.chunk = (n + want - 1) / want;
+  if (ctx.chunk < 1) ctx.chunk = 1;
+  tn_parfor(tn_adam_f64_task, &ctx, (n + ctx.chunk - 1) / ctx.chunk,
+            (long long)n * 4);
+}
+#define TN_SGD_PAR(T, NAME, IMPL) \
+typedef struct { T* data; const T* grad; T* vel; int n, chunk; \
+                 T lr, mom, wd; } NAME##_ctx; \
+static void NAME##_task(void* vctx, int task) { \
+  NAME##_ctx* c = (NAME##_ctx*)vctx; \
+  int begin = task * c->chunk; \
+  int end = begin + c->chunk < c->n ? begin + c->chunk : c->n; \
+  if (begin < end) \
+    IMPL(c->data + begin, c->grad + begin, c->vel + begin, \
+         end - begin, c->lr, c->mom, c->wd); \
+} \
+static void NAME(T* data, const T* grad, T* vel, int n, T lr, \
+                 T mom, T wd) { \
+  NAME##_ctx ctx; \
+  ctx.data = data; ctx.grad = grad; ctx.vel = vel; ctx.n = n; \
+  ctx.lr = lr; ctx.mom = mom; ctx.wd = wd; \
+  int want = tn_gemm_threads() * 4; \
+  if (want < 1) want = 1; \
+  ctx.chunk = (n + want - 1) / want; \
+  if (ctx.chunk < 1) ctx.chunk = 1; \
+  tn_parfor(NAME##_task, &ctx, (n + ctx.chunk - 1) / ctx.chunk, \
+            (long long)n * 4); \
+}
+TN_SGD_PAR(float, tn_sgd_f32_par, tn_sgd_f32)
+TN_SGD_PAR(double, tn_sgd_f64_par, tn_sgd_f64)
 """.}
 
 proc tnSgdF32(data, grad, vel: ptr UncheckedArray[float32], n: cint,
-              lr, mom, wd: float32) {.importc: "tn_sgd_f32", nodecl.}
+              lr, mom, wd: float32) {.importc: "tn_sgd_f32_par", nodecl.}
 proc tnSgdF64(data, grad, vel: ptr UncheckedArray[float64], n: cint,
-              lr, mom, wd: float64) {.importc: "tn_sgd_f64", nodecl.}
+              lr, mom, wd: float64) {.importc: "tn_sgd_f64_par", nodecl.}
 proc tnAdamF32(data, grad, m, v: ptr UncheckedArray[float32], n: cint,
                lr, b1, b2, eps, wd: float64, decay: float32,
                bc1, bc2: float64, mode: cint)
-  {.importc: "tn_adam_f32", nodecl.}
+  {.importc: "tn_adam_f32_par", nodecl.}
 proc tnAdamF64(data, grad, m, v: ptr UncheckedArray[float64], n: cint,
                lr, b1, b2, eps, wd, decay, bc1, bc2: float64,
-               mode: cint) {.importc: "tn_adam_f64", nodecl.}
+               mode: cint) {.importc: "tn_adam_f64_par", nodecl.}
 
 type
   SGD*[T: float32 | float64] = object
