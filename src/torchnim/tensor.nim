@@ -2214,9 +2214,32 @@ static double tn_sum_range_f64(const double* __restrict__ a, int n) {
   return total;
 }
 #endif
+static int tn_ew_threads_ok(void);
 #define TN_REDUCE(T, NAME, SUMRANGE) \
+typedef struct { \
+  const T* a; T* partials; int n, chunk; \
+} NAME##_sum_ctx; \
+static void NAME##_sum_task(void* vctx, int task) { \
+  NAME##_sum_ctx* c = (NAME##_sum_ctx*)vctx; \
+  int begin = task * c->chunk; \
+  int end = begin + c->chunk < c->n ? begin + c->chunk : c->n; \
+  c->partials[task] = begin < end \
+    ? SUMRANGE(c->a + begin, end - begin) : (T)0; \
+} \
 static T NAME##_sum_all(const T* __restrict__ a, int n, T scale) { \
-  return SUMRANGE(a, n) * scale; \
+  int threads = tn_gemm_threads(); \
+  if (n < 2097152 || threads <= 1 || !tn_ew_threads_ok()) \
+    return SUMRANGE(a, n) * scale; \
+  int want = threads * 2; \
+  int chunk = (n + want - 1) / want; \
+  int ntasks = (n + chunk - 1) / chunk; \
+  T partials[128]; \
+  NAME##_sum_ctx c; \
+  c.a = a; c.partials = partials; c.n = n; c.chunk = chunk; \
+  tn_parfor(NAME##_sum_task, &c, ntasks, n); \
+  T total = 0; \
+  for (int t = 0; t < ntasks; t++) total += partials[t]; \
+  return total * scale; \
 } \
 static void NAME##_sum_last(const T* __restrict__ a, \
                             T* __restrict__ o, int rows, int last, \

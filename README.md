@@ -246,7 +246,16 @@ Depois, no seu código: `import torchnim`.
   3,6 ms local num tensor de 2 MB → 0,39) e o backward ganhou
   transposta do grad em blocos + dbias em kernel C, cortando
   para **24,1 ms (0,31×)** — resto é im2col/col2im + GEMMs de
-  N pequeno, próximo alvo.
+  N pequeno, próximo alvo. Pool k2/s2 AVX2: MaxPool Kaggle
+  4,3 → **1,8 ms (2,2–2,8×)** e AvgPool 7,3 → **1,5 ms
+  (4,1–5,6×)**; embedding paralelo 6,6 → 3,5–3,7 ms (0,63×);
+  transposta 4096² **2,53×**; soma total paralela 2,19 →
+  **0,78 ms (0,95×)**. Placar final do dia no Kaggle CPU
+  (torchnim × PyTorch, mesma sessão): ganhamos gelu, CE,
+  RMSNorm, pool, transposta, MLP step e packed m=1; empatamos
+  tanh/relu/soma; atrás add/mul/sub puros (~0,38×, causa
+  aberta), exp (0,59×), conv (0,36×), embedding (0,65×),
+  LayerNorm (0,72×) e matmul (0,82–0,89×). Suíte CPU 76/76.
   **LayerNorm fundida + RMSNorm (2026-12-30):** LN CPU virou
   kernel de um passe por linha (fwd e bwd, mu/rstd salvos) em vez
   de ~8 passes de ops compostas + grafo; `RMSNorm` nova no mesmo

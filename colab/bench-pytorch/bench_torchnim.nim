@@ -393,6 +393,30 @@ proc benchPoolEmb(reps: int) =
   report("embedding_fwdbwd", 8192, reps, ts,
          float64(8192 * 256 * 4 * 2), "GB/s", chk)
 
+proc benchMisc(reps: int) =
+  ## Transposta 4096x4096, soma 8M, dropout 8M fwd+bwd.
+  let a = tensor(fillData(4096 * 4096, 1), @[4096, 4096], false)
+  var ts: seq[float64]
+  var chk = 0.0
+  for _ in 1 .. warmup: chk = checksum(contiguous(a.t))
+  for _ in 1 .. reps:
+    let t0 = epochTime()
+    let y = contiguous(a.t)
+    ts.add (epochTime() - t0) * 1000.0
+    chk = checksum(y)
+  report("transpose_4096", 4096, reps, ts,
+         float64(4096 * 4096 * 4 * 2), "GB/s", chk)
+  let v = tensor(fillData(8_000_000, 1), @[8_000_000], false)
+  ts = @[]
+  for _ in 1 .. warmup: chk = float64(sum(v).item())
+  for _ in 1 .. reps:
+    let t0 = epochTime()
+    let y = sum(v)
+    ts.add (epochTime() - t0) * 1000.0
+    chk = float64(y.item())
+  report("sum_8m", 8_000_000, reps, ts, float64(8_000_000 * 4),
+         "GB/s", chk)
+
 when isMainModule:
   echo &"torchnim bench CPU f32 (quick={quick}, warmup={warmup}, " &
        &"OMP_NUM_THREADS={getEnv(\"OMP_NUM_THREADS\", \"(padrao)\")})"
@@ -404,3 +428,4 @@ when isMainModule:
   benchNorm(repsFor(15))
   benchConv(repsFor(7))
   benchPoolEmb(repsFor(15))
+  benchMisc(repsFor(15))

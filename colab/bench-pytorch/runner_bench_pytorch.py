@@ -114,6 +114,9 @@ def workload_meta():
                               64 * 32 * 28 * 28 * 4 * 2, "GB/s")
     meta["embedding_fwdbwd"] = ("Embedding fwd+bwd 8192x256/10000",
                                 8192 * 256 * 4 * 2, "GB/s")
+    meta["transpose_4096"] = ("Transposta 4096x4096 contigua",
+                              4096 * 4096 * 4 * 2, "GB/s")
+    meta["sum_8m"] = ("Soma total 8M", 8_000_000 * 4, "GB/s")
     return meta
 
 
@@ -606,11 +609,37 @@ def torch_bench(threads, quick):
         record("embedding_fwdbwd", 8192, reps, ts,
                8192 * 256 * 4 * 2, "GB/s", chk)
 
+    def bench_misc(reps):
+        a = fill(4096 * 4096, 1).reshape(4096, 4096)
+        with torch.no_grad():
+            chk = float(a.t().contiguous().double().sum())
+            ts = []
+            for it in range(warmup + reps):
+                t0 = time.perf_counter()
+                y = a.t().contiguous()
+                if it >= warmup:
+                    ts.append((time.perf_counter() - t0) * 1000.0)
+                chk = float(y.double().sum())
+            record("transpose_4096", 4096, reps, ts,
+                   4096 * 4096 * 4 * 2, "GB/s", chk)
+            v = fill(8_000_000, 1)
+            chk = float(v.double().sum())
+            ts = []
+            for it in range(warmup + reps):
+                t0 = time.perf_counter()
+                y = v.sum()
+                if it >= warmup:
+                    ts.append((time.perf_counter() - t0) * 1000.0)
+                chk = float(y)
+            record("sum_8m", 8_000_000, reps, ts, 8_000_000 * 4,
+                   "GB/s", chk)
+
     bench_mlp(reps_for(15))
     bench_bit(reps_for(15))
     bench_norm(reps_for(15))
     bench_conv(reps_for(7))
     bench_pool_emb(reps_for(15))
+    bench_misc(reps_for(15))
     return results
 
 
