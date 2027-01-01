@@ -4300,6 +4300,87 @@ static void NAME(T* dst, const T* src, int outer, int total, \
 }
 TN_CAT_AXPY(float, tn_cat_axpy_f32)
 TN_CAT_AXPY(double, tn_cat_axpy_f64)
+/* cat multi: TODOS os tensores num despacho so (fwd e bwd).
+   Antes: um parfor por tensor (2 fwd + 2 bwd no bench 2x4096x512),
+   cada um com barreira do pool. mode 0 fwd: srcs[i] -> dsts[0];
+   mode 1 bwd: srcs[0] -> dsts[i], accs[i] 0 sobrescreve
+   (gradZero), 1 acumula, -1 pula (sem grad). */
+#define TN_CAT_MULTI(T, NAME) \
+typedef struct { \
+  const T** srcs; T** dsts; const int* offsets; \
+  const int* block_lens; const int* accs; \
+  int nt, outer, total, inner, chunk, mode; \
+} NAME##_ctx; \
+static void NAME##_seg(T* dst, const T* src, long n, int acc) { \
+  if (acc == 1) { for (long i = 0; i < n; i++) dst[i] += src[i]; } \
+  else memcpy(dst, src, sizeof(T) * n); \
+} \
+static void NAME##_task(void* vctx, int task) { \
+  NAME##_ctx* c = (NAME##_ctx*)vctx; \
+  if (c->outer > 1) { \
+    int begin = task * c->chunk; \
+    int end = begin + c->chunk < c->outer ? begin + c->chunk \
+                                          : c->outer; \
+    for (int o = begin; o < end; o++) \
+      for (int i = 0; i < c->nt; i++) { \
+        if (c->mode == 1 && c->accs[i] < 0) continue; \
+        T* dst = c->mode == 0 \
+          ? c->dsts[0] + ((long)o * c->total + c->offsets[i]) \
+              * c->inner \
+          : c->dsts[i] + (long)o * c->block_lens[i]; \
+        const T* src = c->mode == 0 \
+          ? c->srcs[i] + (long)o * c->block_lens[i] \
+          : c->srcs[0] + ((long)o * c->total + c->offsets[i]) \
+              * c->inner; \
+        NAME##_seg(dst, src, c->block_lens[i], \
+                   c->mode == 1 ? c->accs[i] : 0); \
+      } \
+    return; \
+  } \
+  long flat = (long)c->total * c->inner; \
+  long pos = (long)task * c->chunk; \
+  long end = pos + c->chunk < flat ? pos + c->chunk : flat; \
+  while (pos < end) { \
+    int i = 0; \
+    while (i + 1 < c->nt && \
+           pos >= (long)(c->offsets[i] + \
+             c->block_lens[i] / c->inner) * c->inner) i++; \
+    long seg_end = (long)(c->offsets[i] + \
+      c->block_lens[i] / c->inner) * c->inner; \
+    long take = (seg_end < end ? seg_end : end) - pos; \
+    long within = pos - (long)c->offsets[i] * c->inner; \
+    if (!(c->mode == 1 && c->accs[i] < 0)) { \
+      T* dst = c->mode == 0 ? c->dsts[0] + pos \
+                            : c->dsts[i] + within; \
+      const T* src = c->mode == 0 ? c->srcs[i] + within \
+                                  : c->srcs[0] + pos; \
+      NAME##_seg(dst, src, take, \
+                 c->mode == 1 ? c->accs[i] : 0); \
+    } \
+    pos += take; \
+  } \
+} \
+static void NAME(const T** srcs, T** dsts, const int* offsets, \
+                 const int* block_lens, const int* accs, \
+                 int nt, int outer, int total, int inner, \
+                 int mode) { \
+  NAME##_ctx c; \
+  c.srcs = srcs; c.dsts = dsts; c.offsets = offsets; \
+  c.block_lens = block_lens; c.accs = accs; c.nt = nt; \
+  c.outer = outer; c.total = total; c.inner = inner; \
+  c.mode = mode; \
+  long units = outer > 1 ? outer : (long)total * inner; \
+  int want = tn_gemm_threads() * 4; \
+  c.chunk = (int)((units + want - 1) / want); \
+  if (c.chunk < 1) c.chunk = 1; \
+  long work = 0; \
+  for (int i = 0; i < nt; i++) work += block_lens[i]; \
+  tn_parfor(NAME##_task, &c, \
+            (int)((units + c.chunk - 1) / c.chunk), \
+            (long long)outer * work * 4); \
+}
+TN_CAT_MULTI(float, tn_cat_multi_f32)
+TN_CAT_MULTI(double, tn_cat_multi_f64)
 """.}
 
 proc tnCatAxpyF32(dst, src: ptr UncheckedArray[float32],
@@ -4319,6 +4400,16 @@ proc tnCatCopyF32(src, dst: ptr UncheckedArray[float32],
 proc tnCatCopyF64(src, dst: ptr UncheckedArray[float64],
                   outer, total, offset, blockLen, inner: cint)
   {.importc: "tn_axpy_f64_cat_copy", nodecl.}
+proc tnCatMultiF32(srcs: ptr ptr UncheckedArray[float32],
+                   dsts: ptr ptr UncheckedArray[float32],
+                   offsets, blockLens, accs: ptr cint,
+                   nt, outer, total, inner, mode: cint)
+  {.importc: "tn_cat_multi_f32", nodecl.}
+proc tnCatMultiF64(srcs: ptr ptr UncheckedArray[float64],
+                   dsts: ptr ptr UncheckedArray[float64],
+                   offsets, blockLens, accs: ptr cint,
+                   nt, outer, total, inner, mode: cint)
+  {.importc: "tn_cat_multi_f64", nodecl.}
 
 proc cat*[T](tensors: openArray[Tensor[T]], dim = 0): Tensor[T] =
   doAssert tensors[0].device == devCpu, "cat é CPU na v1"
@@ -4342,39 +4433,53 @@ proc cat*[T](tensors: openArray[Tensor[T]], dim = 0): Tensor[T] =
     for t in tensors:
       ps.add(if t.isContiguous: t else: contiguous(t))
     ps
-  var offsets: seq[int]
+  var offsets = newSeq[cint](parents.len)
+  var blockLens = newSeq[cint](parents.len)
+  var srcPtrs = newSeq[ptr UncheckedArray[T]](parents.len)
   var offsetAlong = 0
-  for t in parents:
-    offsets.add offsetAlong
-    let blockLen = t.shape[nd] * inner
-    let srcPtr = cast[ptr UncheckedArray[T]](
+  for i, t in parents:
+    offsets[i] = offsetAlong.cint
+    blockLens[i] = (t.shape[nd] * inner).cint
+    srcPtrs[i] = cast[ptr UncheckedArray[T]](
       addr t.storage.data[t.offset])
-    let dstPtr = cast[ptr UncheckedArray[T]](addr data[0])
-    when T is float32:
-      tnCatCopyF32(srcPtr, dstPtr, outer.cint, total.cint,
-                   offsetAlong.cint, blockLen.cint, inner.cint)
-    else:
-      tnCatCopyF64(srcPtr, dstPtr, outer.cint, total.cint,
-                   offsetAlong.cint, blockLen.cint, inner.cint)
     offsetAlong += t.shape[nd]
+  var dstPtrs = @[cast[ptr UncheckedArray[T]](addr data[0])]
+  var accs0 = newSeq[cint](parents.len)
+  when T is float32:
+    tnCatMultiF32(addr srcPtrs[0], addr dstPtrs[0],
+                  addr offsets[0], addr blockLens[0],
+                  addr accs0[0], parents.len.cint, outer.cint,
+                  total.cint, inner.cint, 0)
+  else:
+    tnCatMultiF64(addr srcPtrs[0], addr dstPtrs[0],
+                  addr offsets[0], addr blockLens[0],
+                  addr accs0[0], parents.len.cint, outer.cint,
+                  total.cint, inner.cint, 0)
   var anyGrad = false
   for t in parents:
     if t.requiresGrad: anyGrad = true
   result = fromData(outShape, data, anyGrad)
   attachGraph(result, parents):
-    for ti, t in parents:
+    var gradPtrs = newSeq[ptr UncheckedArray[T]](parents.len)
+    var accs = newSeq[cint](parents.len)
+    for i, t in parents:
       if t.requiresGrad:
-        let blockLen = t.shape[nd] * inner
-        let dst = cast[ptr UncheckedArray[T]](addr t.grad[0])
-        let src = cast[ptr UncheckedArray[T]](addr outT.grad[0])
-        when T is float32:
-          tnCatAxpyF32(dst, src, outer.cint, total.cint,
-                       offsets[ti].cint, blockLen.cint, inner.cint,
-                       (if t.gradIsZero: 0 else: 1).cint)
-        else:
-          tnCatAxpyF64(dst, src, outer.cint, total.cint,
-                       offsets[ti].cint, blockLen.cint, inner.cint,
-                       (if t.gradIsZero: 0 else: 1).cint)
+        gradPtrs[i] = cast[ptr UncheckedArray[T]](addr t.grad[0])
+        accs[i] = (if t.gradIsZero: 0 else: 1).cint
+      else:
+        accs[i] = -1
+    var outGrad = @[cast[ptr UncheckedArray[T]](
+      addr outT.grad[0])]
+    when T is float32:
+      tnCatMultiF32(addr outGrad[0], addr gradPtrs[0],
+                    addr offsets[0], addr blockLens[0],
+                    addr accs[0], parents.len.cint, outer.cint,
+                    total.cint, inner.cint, 1)
+    else:
+      tnCatMultiF64(addr outGrad[0], addr gradPtrs[0],
+                    addr offsets[0], addr blockLens[0],
+                    addr accs[0], parents.len.cint, outer.cint,
+                    total.cint, inner.cint, 1)
 
 proc stack*[T](tensors: openArray[Tensor[T]], dim = 0): Tensor[T] =
   var expanded: seq[Tensor[T]]

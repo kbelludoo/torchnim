@@ -328,6 +328,16 @@ Depois, no seu código: `import torchnim`.
   usava fase/linha velhas nos elementos da linha seguinte
   (forward broadcast errado com mod não múltiplo do passo);
   pego pelo teste elementwise, índice por elemento nesse chunk.
+  **Cat multi (2027-01-01):** forward e backward do `cat` agora
+  copiam TODOS os tensores num despacho só do pool (antes um
+  parfor por tensor: 2 fwd + 2 bwd no bench 2×4096×512, cada um
+  com barreira), tarefas ×4 threads. Teste novo: 3 tensores
+  desiguais grandes, dim 0 e 1, valor+grad+acúmulo. Kaggle CPU
+  mesma sessão: cat dim0 **5,98 ms** contra 2,31 do PyTorch
+  (0,39×), dim1 **5,96** contra 2,46 (0,41×) — antes 0,34×;
+  ressalva: host Kaggle varia entre sessões (add fez 6,33 nesta
+  contra ~10,3 nas anteriores), ratio vale dentro da sessão.
+  Resultado bruto `kaggle-cpu-2027-01-01-catmulti.json`.
   **LayerNorm fundida + RMSNorm (2026-12-30):** LN CPU virou
   kernel de um passe por linha (fwd e bwd, mu/rstd salvos) em vez
   de ~8 passes de ops compostas + grafo; `RMSNorm` nova no mesmo

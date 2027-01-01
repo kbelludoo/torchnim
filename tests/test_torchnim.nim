@@ -166,6 +166,31 @@ suite "torchnim fase 1: reduções, softmax, cat":
       check a.grad == @[2.0'f32, 2.0, 2.0, 2.0]
       check b.grad == @[2.0'f32, 2.0, 2.0, 2.0]
 
+  test "cat multi grande: 3 tensores desiguais, dim 0 e 1":
+    for dim in [0, 1]:
+      let shp = if dim == 0: @[@[300, 7], @[200, 7], @[100, 7]]
+                else: @[@[50, 300], @[50, 200], @[50, 100]]
+      var ts: seq[Tensor[float32]]
+      for si, s in shp:
+        var d = newSeq[float32](s[0] * s[1])
+        for i in 0 ..< d.len: d[i] = float32(si + 1)
+        ts.add tensor(d, s, true)
+      zeroGrad(ts)
+      let c = cat(ts, dim = dim)
+      check c.shape == (if dim == 0: @[600, 7] else: @[50, 600])
+      # valor em cada faixa e grad 1 em tudo, depois acumula p/ 2
+      sum(c).backward()
+      for si, t in ts:
+        for g in t.grad: check g == 1.0'f32
+      let cd = c.data
+      if dim == 0:
+        check cd[0] == 1 and cd[300 * 7] == 2 and cd[500 * 7] == 3
+      else:
+        check cd[0] == 1 and cd[300] == 2 and cd[500] == 3
+      sum(cat(ts, dim = dim)).backward()
+      for t in ts:
+        for g in t.grad: check g == 2.0'f32
+
   test "softmax soma 1 e é estável com valores grandes":
     let a = tensor(@[@[1000.0, 1001.0, 999.0]])
     let s = softmax(a, dim = 1)
