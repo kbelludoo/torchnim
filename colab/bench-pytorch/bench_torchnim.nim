@@ -172,22 +172,94 @@ proc benchBinaryAB(n, reps: int) =
   ## padrao x sem vec explicito x NT forcado x serial.
   let a = tensor(fillData(n, 1), @[n], false)
   let b = tensor(fillData(n, 2), @[n], false)
-  for (name, env, val) in [
-      ("add_ab_default", "", ""),
-      ("add_ab_novec", "TORCHNIM_NO_BIN_VEC", "1"),
-      ("add_ab_nt", "TORCHNIM_NT", "1"),
-      ("add_ab_serial", "TORCHNIM_EW_THREADS", "0")]:
+  for (name, env, val, kind) in [
+      ("add_ab_default", "", "", 0),
+      ("add_ab_novec", "TORCHNIM_NO_BIN_VEC", "1", 0),
+      ("add_ab_nt", "TORCHNIM_NT", "1", 0),
+      ("add_ab_serial", "TORCHNIM_EW_THREADS", "0", 0),
+      ("add_ab_pf", "TORCHNIM_BIN_PREFETCH", "1", 0),
+      ("add_ab_u8", "TORCHNIM_BIN_UNROLL8", "1", 0),
+      ("add_ab_mult1", "TORCHNIM_EW_MULT", "1", 0),
+      ("add_ab_mult4", "TORCHNIM_EW_MULT", "4", 0),
+      ("add_ab_mult8", "TORCHNIM_EW_MULT", "8", 0),
+      ("relu_ab_serial", "TORCHNIM_EW_THREADS", "0", 1),
+      ("alloc_empty_8m", "", "", 2)]:
     if env.len > 0: putEnv(env, val)
+    let k = kind
+    proc run(): Tensor[float32] =
+      case k
+      of 1: relu(a)
+      of 2: empty[float32](@[n])
+      else: a + b
     var ts: seq[float64]
     var chk = 0.0
-    for _ in 1 .. warmup: chk = checksum(a + b)
+    for _ in 1 .. warmup: chk = checksum(run())
     for _ in 1 .. reps:
       let t0 = epochTime()
-      let y = a + b
+      let y = run()
       ts.add (epochTime() - t0) * 1000.0
       chk = checksum(y)
     if env.len > 0: delEnv(env)
     report(name, n, reps, ts, float64(n * 4 * 3), "GB/s", chk)
+  # Diagnostico 2: saida viva em anel (alocador nao reusa o bloco),
+  # tamanhos que cabem em cache, bias broadcast (2 fluxos) e f64.
+  var ring: seq[Tensor[float32]]
+  for (name, kind) in [("add_ring8_8m", 0), ("relu_ring8_8m", 1)]:
+    ring.setLen(0)
+    var ts: seq[float64]
+    var chk = 0.0
+    for r in 1 .. warmup + reps:
+      let t0 = epochTime()
+      let y = if kind == 0: a + b else: relu(a)
+      if r > warmup: ts.add (epochTime() - t0) * 1000.0
+      ring.add y
+      if ring.len > 8: ring.delete(0)
+      chk += float64(y.getFlat(999))
+    report(name, n, reps, ts, float64(n * 4 * 3), "GB/s", chk)
+  for (name, m) in [("add_256k", 262144), ("add_512k", 524288),
+                    ("add_1m", 1048576)]:
+    let am = slice(a, 0, 0, m)
+    let bm = slice(b, 0, 0, m)
+    var ts: seq[float64]
+    var chk = 0.0
+    for _ in 1 .. warmup: chk = checksum(am + bm)
+    for _ in 1 .. reps:
+      let t0 = epochTime()
+      let y = am + bm
+      ts.add (epochTime() - t0) * 1000.0
+      chk = checksum(y)
+    report(name, m, reps, ts, float64(m * 4 * 3), "GB/s", chk)
+  block:
+    let a2 = reshape(a, @[8000, 1000])
+    let bias = tensor(fillData(1000, 2), @[1000], false)
+    var ts: seq[float64]
+    var chk = 0.0
+    for _ in 1 .. warmup: chk = checksum(a2 + bias)
+    for _ in 1 .. reps:
+      let t0 = epochTime()
+      let y = a2 + bias
+      ts.add (epochTime() - t0) * 1000.0
+      chk = checksum(y)
+    report("add_bias_8m", n, reps, ts, float64(n * 4 * 2),
+           "GB/s", chk)
+  # Deslocamento grande (2 MiB) entre fluxos: conflito de canal/
+  # banco DRAM ou cache set com enderecos multiplos de 32 MiB.
+  block:
+    let bBig = tensor(fillData(n + 524288, 2), @[n + 524288], false)
+    let bSkew2m = slice(bBig, 0, 524288, n + 524288)
+    let aBig = tensor(fillData(n + 262144, 1), @[n + 262144], false)
+    let aSkew = slice(aBig, 0, 262144, n + 262144)
+    for (name, x, y) in [("add_skew2m_8m", a, bSkew2m),
+                         ("add_skewab_8m", aSkew, bSkew2m)]:
+      var ts: seq[float64]
+      var chk = 0.0
+      for _ in 1 .. warmup: chk = checksum(x + y)
+      for _ in 1 .. reps:
+        let t0 = epochTime()
+        let z = x + y
+        ts.add (epochTime() - t0) * 1000.0
+        chk = checksum(z)
+      report(name, n, reps, ts, float64(n * 4 * 3), "GB/s", chk)
 
 proc benchMlp(reps: int) =
   const batch = 256

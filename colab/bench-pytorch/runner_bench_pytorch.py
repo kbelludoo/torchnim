@@ -79,8 +79,25 @@ def workload_meta():
     meta["add_8m_skew"] = ("add puro 8M b deslocado", 8_000_000 * 4 * 3, "GB/s")
     meta["add_self_8m"] = ("add a+a 8M (2 fluxos)", 8_000_000 * 4 * 2, "GB/s")
     meta["add_scalar0_8m"] = ("add escalar 0 8M (unary)", 8_000_000 * 4 * 2, "GB/s")
-    for _ab in ("default", "novec", "nt", "serial"):
+    for _ab in ("default", "novec", "nt", "serial", "pf", "u8",
+                "mult1", "mult4", "mult8"):
         meta[f"add_ab_{_ab}"] = (f"add A/B {_ab} 8M", 8_000_000 * 4 * 3, "GB/s")
+    meta["relu_ab_serial"] = ("relu A/B serial 8M", 8_000_000 * 4 * 2, "GB/s")
+    meta["alloc_empty_8m"] = ("alloc empty 8M (sem kernel)",
+                              8_000_000 * 4, "GB/s")
+    meta["add_ring8_8m"] = ("add 8M saida viva anel8",
+                            8_000_000 * 4 * 3, "GB/s")
+    meta["relu_ring8_8m"] = ("relu 8M saida viva anel8",
+                             8_000_000 * 4 * 2, "GB/s")
+    for _nm, _m in (("add_256k", 262144), ("add_512k", 524288),
+                    ("add_1m", 1048576)):
+        meta[_nm] = (f"add puro {_m}", _m * 4 * 3, "GB/s")
+    meta["add_bias_8m"] = ("add bias broadcast 8M",
+                           8_000_000 * 4 * 2, "GB/s")
+    meta["add_skew2m_8m"] = ("add 8M b deslocado 2MiB",
+                             8_000_000 * 4 * 3, "GB/s")
+    meta["add_skewab_8m"] = ("add 8M a/b deslocados",
+                             8_000_000 * 4 * 3, "GB/s")
     meta["add_4m"] = ("add puro 4M", 4_000_000 * 4 * 3, "GB/s")
     meta["add_2m"] = ("add puro 2M", 2_000_000 * 4 * 3, "GB/s")
     meta["mul_8m"] = ("mul puro 8M", 8_000_000 * 4 * 3, "GB/s")
