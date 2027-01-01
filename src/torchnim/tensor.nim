@@ -4392,7 +4392,7 @@ TN_CAT_AXPY(double, tn_cat_axpy_f64)
    (gradZero), 1 acumula, -1 pula (sem grad). */
 #define TN_CAT_MULTI(T, NAME) \
 typedef struct { \
-  const T** srcs; T** dsts; const int* offsets; \
+  T* const* srcs; T** dsts; const int* offsets; \
   const int* block_lens; const int* accs; \
   int nt, outer, total, inner, chunk, mode; \
 } NAME##_ctx; \
@@ -4445,7 +4445,7 @@ static void NAME##_task(void* vctx, int task) { \
     pos += take; \
   } \
 } \
-static void NAME(const T** srcs, T** dsts, const int* offsets, \
+static void NAME(T* const* srcs, T** dsts, const int* offsets, \
                  const int* block_lens, const int* accs, \
                  int nt, int outer, int total, int inner, \
                  int mode) { \
