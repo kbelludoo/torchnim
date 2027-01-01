@@ -1047,7 +1047,11 @@ static int tn_no_nt(void) {
      permite A/B no mesmo processo via putEnv no bench */
   if (getenv("TORCHNIM_NO_NT")) return 1;
   if (getenv("TORCHNIM_NT")) return 0;
+#ifdef TN_VEC_MATH
   return tn_vec512_ok() ? 0 : 1;
+#else
+  return 1;
+#endif
 }
 static void tn_bin_f32_nt(int op, int mode, const float* a,
                           const float* b, float* o, int n, int mod);
@@ -2745,7 +2749,7 @@ static void tn_ce_f32_fwd_rows_vec(const float* logits,
         _mm256_loadu_ps(pr + j), vinv));
     float inv = 1.0f / total;
     for (; j < cols; j++) pr[j] *= inv;
-    row_loss[r] = (mx + logf(total)) - lr[targets[r]];
+    row_loss[r] = (mx - lr[targets[r]]) + logf(total);
   }
 }
 static void tn_ce_f32_bwd_rows_vec(const float* probs,
@@ -2771,20 +2775,21 @@ static void tn_logsoftmax_f32_fwd_rows_vec(const float* x, float* y,
     float* pr = probs + (long)r * cols;
     float mx;
     float total = tn_ce_row_max_sum(xr, pr, cols, &mx);
-    float lse = mx + logf(total);
+    float logtotal = logf(total);
     __m256 vinv = _mm256_set1_ps(1.0f / total);
-    __m256 vlse = _mm256_set1_ps(lse);
+    __m256 vmx = _mm256_set1_ps(mx);
+    __m256 vlogtotal = _mm256_set1_ps(logtotal);
     int j = 0;
     for (; j + 8 <= cols; j += 8) {
       _mm256_storeu_ps(pr + j, _mm256_mul_ps(
         _mm256_loadu_ps(pr + j), vinv));
       _mm256_storeu_ps(yr + j, _mm256_sub_ps(
-        _mm256_loadu_ps(xr + j), vlse));
+        _mm256_sub_ps(_mm256_loadu_ps(xr + j), vmx), vlogtotal));
     }
     float inv = 1.0f / total;
     for (; j < cols; j++) {
       pr[j] *= inv;
-      yr[j] = xr[j] - lse;
+      yr[j] = (xr[j] - mx) - logtotal;
     }
   }
 }
@@ -2868,7 +2873,7 @@ static void NAME##_fwd_rows(const T* logits, const int* targets, \
     for (int j = 0; j < cols; j++) total += pr[j]; \
     T inv = (T)1 / total; \
     for (int j = 0; j < cols; j++) pr[j] *= inv; \
-    row_loss[r] = (mx + LOG(total)) - lr[targets[r]]; \
+    row_loss[r] = (mx - lr[targets[r]]) + LOG(total); \
   } \
 } \
 static void NAME##_bwd_rows(const T* probs, const int* targets, \
@@ -2961,11 +2966,11 @@ static void NAME##_fwd_rows(const T* x, T* y, T* probs, int r0, int r1, \
     EXPROW(xr, pr, cols, mx); \
     T total = 0; \
     for (int j = 0; j < cols; j++) total += pr[j]; \
-    T lse = mx + LOG(total); \
+    T logtotal = LOG(total); \
     T inv = (T)1 / total; \
     for (int j = 0; j < cols; j++) { \
       pr[j] *= inv; \
-      yr[j] = xr[j] - lse; \
+      yr[j] = (xr[j] - mx) - logtotal; \
     } \
   } \
 } \
@@ -5797,7 +5802,7 @@ static void NAME##_fwd_rows(T* buf, const int* targets, \
     /* sem escalar as probs: guarda 1/total por linha e o \
        backward aplica (um passe a menos sobre o buffer) */ \
     row_aux[rows + r] = (T)1 / total; \
-    row_aux[r] = (mx + LOG(total)) - lt; \
+    row_aux[r] = (mx - lt) + LOG(total); \
   } \
 } \
 static void NAME##_bwd_rows(T* buf, const int* targets, \
