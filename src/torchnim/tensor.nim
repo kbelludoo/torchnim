@@ -25,6 +25,8 @@
 
 import std/[math, random, sequtils, sets, strformat, strutils]
 import ./cuda as cudabackend
+when defined(torchnimMiniIa):
+  import ./matmul_observer
 
 # Fase 4 (performance CPU): kernels em C emitido com threads no matmul
 # (elementwise com threads foi medido e piorou: é limitado por memória)
@@ -1093,24 +1095,183 @@ static void NAME(int op, const T* __restrict__ a, \
     } \
   } \
 }
-TN_BIN_VEC(float, tn_bin_f32_vec, _mm256_loadu_ps,
+TN_BIN_VEC(float, tn_bin_f32_vec_base, _mm256_loadu_ps,
            _mm256_storeu_ps, 8, _mm256_add_ps, _mm256_sub_ps,
            _mm256_mul_ps, _mm256_div_ps)
+/* Variantes diagnosticas do add 8M (Kaggle 0,38x, escala paralela
+   so 1,37x): prefetch 2 KiB a frente e unroll x8, ligaveis por
+   env p/ A/B no mesmo processo. Padrao segue o base. */
+#define TN_BIN_VEC_CASE_PF(OP) \
+  for (; i + 32 <= n; i += 32) { \
+    if (i + 544 <= n) { \
+      _mm_prefetch((const char*)(a + i + 512), _MM_HINT_T0); \
+      _mm_prefetch((const char*)(b + i + 512), _MM_HINT_T0); \
+      _mm_prefetch((const char*)(o + i + 512), _MM_HINT_T0); \
+    } \
+    _mm256_storeu_ps(o + i, OP(_mm256_loadu_ps(a + i), \
+                               _mm256_loadu_ps(b + i))); \
+    _mm256_storeu_ps(o + i + 8, OP(_mm256_loadu_ps(a + i + 8), \
+                                   _mm256_loadu_ps(b + i + 8))); \
+    _mm256_storeu_ps(o + i + 16, OP(_mm256_loadu_ps(a + i + 16), \
+                                    _mm256_loadu_ps(b + i + 16))); \
+    _mm256_storeu_ps(o + i + 24, OP(_mm256_loadu_ps(a + i + 24), \
+                                    _mm256_loadu_ps(b + i + 24))); \
+  }
+static void tn_bin_f32_vec_pf(int op, const float* __restrict__ a,
+                              const float* __restrict__ b,
+                              float* __restrict__ o, int n) {
+  int i = 0;
+  switch (op) {
+    case 0: TN_BIN_VEC_CASE_PF(_mm256_add_ps); break;
+    case 1: TN_BIN_VEC_CASE_PF(_mm256_sub_ps); break;
+    case 2: TN_BIN_VEC_CASE_PF(_mm256_mul_ps); break;
+    default: TN_BIN_VEC_CASE_PF(_mm256_div_ps); break;
+  }
+  for (; i < n; i++) {
+    switch (op) {
+      case 0: o[i] = a[i] + b[i]; break;
+      case 1: o[i] = a[i] - b[i]; break;
+      case 2: o[i] = a[i] * b[i]; break;
+      default: o[i] = a[i] / b[i]; break;
+    }
+  }
+}
+#define TN_BIN_VEC_CASE8(OP) \
+  for (; i + 64 <= n; i += 64) { \
+    _mm256_storeu_ps(o + i, OP(_mm256_loadu_ps(a + i), \
+                               _mm256_loadu_ps(b + i))); \
+    _mm256_storeu_ps(o + i + 8, OP(_mm256_loadu_ps(a + i + 8), \
+                                   _mm256_loadu_ps(b + i + 8))); \
+    _mm256_storeu_ps(o + i + 16, OP(_mm256_loadu_ps(a + i + 16), \
+                                    _mm256_loadu_ps(b + i + 16))); \
+    _mm256_storeu_ps(o + i + 24, OP(_mm256_loadu_ps(a + i + 24), \
+                                    _mm256_loadu_ps(b + i + 24))); \
+    _mm256_storeu_ps(o + i + 32, OP(_mm256_loadu_ps(a + i + 32), \
+                                    _mm256_loadu_ps(b + i + 32))); \
+    _mm256_storeu_ps(o + i + 40, OP(_mm256_loadu_ps(a + i + 40), \
+                                    _mm256_loadu_ps(b + i + 40))); \
+    _mm256_storeu_ps(o + i + 48, OP(_mm256_loadu_ps(a + i + 48), \
+                                    _mm256_loadu_ps(b + i + 48))); \
+    _mm256_storeu_ps(o + i + 56, OP(_mm256_loadu_ps(a + i + 56), \
+                                    _mm256_loadu_ps(b + i + 56))); \
+  }
+static void tn_bin_f32_vec8(int op, const float* __restrict__ a,
+                            const float* __restrict__ b,
+                            float* __restrict__ o, int n) {
+  int i = 0;
+  switch (op) {
+    case 0: TN_BIN_VEC_CASE8(_mm256_add_ps); break;
+    case 1: TN_BIN_VEC_CASE8(_mm256_sub_ps); break;
+    case 2: TN_BIN_VEC_CASE8(_mm256_mul_ps); break;
+    default: TN_BIN_VEC_CASE8(_mm256_div_ps); break;
+  }
+  for (; i < n; i++) {
+    switch (op) {
+      case 0: o[i] = a[i] + b[i]; break;
+      case 1: o[i] = a[i] - b[i]; break;
+      case 2: o[i] = a[i] * b[i]; break;
+      default: o[i] = a[i] / b[i]; break;
+    }
+  }
+}
+static void tn_bin_f32_vec(int op, const float* __restrict__ a,
+                           const float* __restrict__ b,
+                           float* __restrict__ o, int n) {
+  if (getenv("TORCHNIM_BIN_PREFETCH"))
+    tn_bin_f32_vec_pf(op, a, b, o, n);
+  else if (getenv("TORCHNIM_BIN_UNROLL8"))
+    tn_bin_f32_vec8(op, a, b, o, n);
+  else
+    tn_bin_f32_vec_base(op, a, b, o, n);
+}
 TN_BIN_VEC(double, tn_bin_f64_vec, _mm256_loadu_pd,
            _mm256_storeu_pd, 4, _mm256_add_pd, _mm256_sub_pd,
            _mm256_mul_pd, _mm256_div_pd)
+/* Broadcast (bias/escalar por linha) vetorizado sem NT: o caminho
+   comum era o laco escalar (add_bias 8M Kaggle 10,4 ms, igual ao
+   add cheio; so o NT tinha vec e NT fica desligado no AVX2).
+   Fase/linha incrementais, chunk que cruza o mod vai escalar. */
+#define TN_BIN_VEC_BC(T, NAME, VEC, LOAD, STORE, SET1, STEP, \
+                      ADD, SUB, MUL, DIV) \
+static void NAME(int op, int mode, const T* __restrict__ a, \
+                 const T* __restrict__ b, T* __restrict__ o, \
+                 int n, int mod) { \
+  int i = 0; \
+  int phase = 0; \
+  int row = 0; \
+  for (; i + STEP <= n; i += STEP) { \
+    if (phase + STEP > mod) { \
+      for (int j = 0; j < STEP; j++) { \
+        /* cruza a fronteira: fase/linha mudam no meio do chunk, \
+           entao indice por elemento (como TN_NT_ELEM) */ \
+        int ai = mode == 2 ? (i + j) % mod : \
+                 mode == 4 ? (i + j) / mod : i + j; \
+        int bi = mode == 1 ? (i + j) % mod : \
+                 mode == 3 ? (i + j) / mod : i + j; \
+        switch (op) { \
+          case 0: o[i + j] = a[ai] + b[bi]; break; \
+          case 1: o[i + j] = a[ai] - b[bi]; break; \
+          case 2: o[i + j] = a[ai] * b[bi]; break; \
+          default: o[i + j] = a[ai] / b[bi]; break; \
+        } \
+      } \
+    } else { \
+      VEC va = mode == 2 ? LOAD(a + phase) : \
+               mode == 4 ? SET1(a[row]) : LOAD(a + i); \
+      VEC vb = mode == 1 ? LOAD(b + phase) : \
+               mode == 3 ? SET1(b[row]) : LOAD(b + i); \
+      switch (op) { \
+        case 0: STORE(o + i, ADD(va, vb)); break; \
+        case 1: STORE(o + i, SUB(va, vb)); break; \
+        case 2: STORE(o + i, MUL(va, vb)); break; \
+        default: STORE(o + i, DIV(va, vb)); break; \
+      } \
+    } \
+    phase += STEP; \
+    if (phase >= mod) { phase -= mod; row++; } \
+  } \
+  for (; i < n; i++) { \
+    int ai = mode == 2 ? i % mod : mode == 4 ? i / mod : i; \
+    int bi = mode == 1 ? i % mod : mode == 3 ? i / mod : i; \
+    switch (op) { \
+      case 0: o[i] = a[ai] + b[bi]; break; \
+      case 1: o[i] = a[ai] - b[bi]; break; \
+      case 2: o[i] = a[ai] * b[bi]; break; \
+      default: o[i] = a[ai] / b[bi]; break; \
+    } \
+  } \
+}
+TN_BIN_VEC_BC(float, tn_bin_f32_vec_bc, __m256, _mm256_loadu_ps,
+              _mm256_storeu_ps, _mm256_set1_ps, 8,
+              _mm256_add_ps, _mm256_sub_ps, _mm256_mul_ps,
+              _mm256_div_ps)
+TN_BIN_VEC_BC(double, tn_bin_f64_vec_bc, __m256d, _mm256_loadu_pd,
+              _mm256_storeu_pd, _mm256_set1_pd, 4,
+              _mm256_add_pd, _mm256_sub_pd, _mm256_mul_pd,
+              _mm256_div_pd)
 static int tn_bin_vec_ok(void) {
   return getenv("TORCHNIM_NO_BIN_VEC") ? 0 : 1;
 }
 #define TN_BIN_VEC_CALL(T) \
-  if (mode == 0 && tn_bin_vec_ok()) { \
-    if (sizeof(T) == 4) \
-      tn_bin_f32_vec(op, (const float*)a, (const float*)b, \
-                     (float*)o, n); \
-    else \
-      tn_bin_f64_vec(op, (const double*)a, (const double*)b, \
-                     (double*)o, n); \
-    return; \
+  if (tn_bin_vec_ok()) { \
+    if (mode == 0) { \
+      if (sizeof(T) == 4) \
+        tn_bin_f32_vec(op, (const float*)a, (const float*)b, \
+                       (float*)o, n); \
+      else \
+        tn_bin_f64_vec(op, (const double*)a, (const double*)b, \
+                       (double*)o, n); \
+      return; \
+    } \
+    if (mod >= (sizeof(T) == 4 ? 8 : 4)) { \
+      if (sizeof(T) == 4) \
+        tn_bin_f32_vec_bc(op, mode, (const float*)a, \
+                          (const float*)b, (float*)o, n, mod); \
+      else \
+        tn_bin_f64_vec_bc(op, mode, (const double*)a, \
+                          (const double*)b, (double*)o, n, mod); \
+      return; \
+    } \
   }
 #else
 #define TN_BIN_VEC_CALL(T)
@@ -1424,7 +1585,9 @@ static __m256 tn_unary_f32_one(int op, __m256 x) {
 static void tn_unary_f32_vec(int op, const float* __restrict__ a,
                              float* __restrict__ o, int n) {
   int i = 0;
-  /* x2: duas cadeias independentes (ILP no polinomio do exp) */
+  /* x2: duas cadeias independentes (ILP no polinomio do exp;
+     x4 medido 2027-01-01 no Kaggle nao ganhou: exp 6,2 ms na
+     sessao em que o x2 fazia ~4,4-4,8, host ruidoso) */
   for (; i + 16 <= n; i += 16) {
     __m256 y0 = tn_unary_f32_one(op, _mm256_loadu_ps(a + i));
     __m256 y1 = tn_unary_f32_one(op, _mm256_loadu_ps(a + i + 8));
@@ -2452,22 +2615,18 @@ static int tn_ew_threads_ok(void) {
 }
 static void tn_par_range(tn_range_fn fn, void* ctx, int n, int align) {
   int threads = tn_gemm_threads();
-  static int ew_min = -1;
-  if (ew_min < 0) {
-    const char* e = getenv("TORCHNIM_EW_MIN");
-    ew_min = e ? atoi(e) : 2097152;
-    if (ew_min < 1) ew_min = 1;
-  }
+  /* sem cache: getenv por chamada (faixas, nao elementos)
+     permite A/B de granularidade no mesmo processo */
+  const char* emin = getenv("TORCHNIM_EW_MIN");
+  int ew_min = emin ? atoi(emin) : 2097152;
+  if (ew_min < 1) ew_min = 1;
   if (n < ew_min || threads <= 1 || !tn_ew_threads_ok()) {
     fn(ctx, 0, n);
     return;
   }
-  static int mult = -1;
-  if (mult < 0) {
-    const char* e = getenv("TORCHNIM_EW_MULT");
-    mult = e ? atoi(e) : 2;
-    if (mult < 1) mult = 1;
-  }
+  const char* emult = getenv("TORCHNIM_EW_MULT");
+  int mult = emult ? atoi(emult) : 2;
+  if (mult < 1) mult = 1;
   int want = threads * mult;
   int chunk = (n + want - 1) / want;
   if (align > 1) chunk = ((chunk + align - 1) / align) * align;
@@ -5002,6 +5161,8 @@ proc matmul*[T](a, b: Tensor[T]): Tensor[T] =
                                           n.cint, aStride.cint,
                                           (k * n).cint)
     return result
+  when defined(torchnimMiniIa):
+    let observationStart = startMatmulObservation()
   if a.ndim == 2 and b.ndim == 2 and a.isContiguous and b.isContiguous:
     # caminho rápido 2D contíguo: ponteiros crus, loop i,k,j
     let m = a.shape[0]
@@ -5022,6 +5183,9 @@ proc matmul*[T](a, b: Tensor[T]): Tensor[T] =
         mmTbKernel(gp, bp, agp, m, k, n)   # dA = dOut @ B^T
       if b.requiresGrad:
         mmTaKernel(ap, gp, bgp, m, k, n)   # dB = A^T @ dOut
+    when defined(torchnimMiniIa):
+      recordMatmulObservation(observationStart, m, k, n, 1, true,
+                              sizeof(T), "contiguous_2d")
     return result
   let m = a.shape[^2]
   let k = a.shape[^1]
@@ -5068,6 +5232,9 @@ proc matmul*[T](a, b: Tensor[T]): Tensor[T] =
         if b.requiresGrad:
           mmTaKernel(offsetPtr(ap, aBase), offsetPtr(gp, oBase),
                      offsetPtr(bgp, bBase), m, k, n)
+    when defined(torchnimMiniIa):
+      recordMatmulObservation(observationStart, m, k, n, batches, true,
+                              sizeof(T), "contiguous_batch")
     return result
   for batch in 0 ..< batches:
     let batchIdx = unravel(batch, batchShape)
@@ -5110,6 +5277,9 @@ proc matmul*[T](a, b: Tensor[T]): Tensor[T] =
             for j in 0 ..< n:
               b.grad[bGradBase + kk * n + j] +=
                 aik * outT.grad[oBase + i * n + j]
+  when defined(torchnimMiniIa):
+    recordMatmulObservation(observationStart, m, k, n, batches, false,
+                            sizeof(T), "strided")
 
 {.emit: """
 

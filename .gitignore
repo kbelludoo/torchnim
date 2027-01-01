@@ -22,3 +22,5 @@ libtorchnim_cuda.so
 mini_ia.log
 mini_ia.benchmark.observations.jsonl
 /examples/mini_ia_loop
+
+mini_ia.observations.jsonl

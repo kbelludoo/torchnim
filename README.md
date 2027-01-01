@@ -309,6 +309,25 @@ Depois, no seu código: `import torchnim`.
   serial 13,98 ms. Causa segue aberta; próximo passo é comparar
   o assembly do kernel binário com o unary. Resultados brutos
   `kaggle-cpu-2026-12-31-noite2/3/4.json`. Suíte CPU **80/80**.
+  **Broadcast vetorizado + cerco do add (2027-01-01):** binária
+  broadcast (bias/escalar por linha) sem NT caía no laço escalar
+  — só o caminho NT tinha vec e NT fica desligado no AVX2 do
+  Kaggle. Kernel vec broadcast (fase/linha incrementais) cortou
+  add_bias 8M de 10,43 → **8,93 ms** entre sessões comparáveis
+  (add cheio ~10,3–10,6 nas duas). Cerco do add cheio fechou sem
+  causa: assembly ymm normal; prefetch 2 KiB, unroll ×8, mult de
+  chunk 1/4/8, skew de 64 B e de 2 MiB, saída viva em anel e
+  alocação (0,003 ms) todos neutros (~10,1–10,5 ms contra 3,8–4,1
+  do PyTorch, relu empatado 2,76×2,77 no mesmo pool/alocador).
+  Interruptores diagnósticos ficam desligados por padrão
+  (`TORCHNIM_BIN_PREFETCH`, `TORCHNIM_BIN_UNROLL8`); granularidade
+  `TORCHNIM_EW_MULT`/`EW_MIN` agora sem cache p/ A/B. exp com 4
+  cadeias não ganhou e voltou p/ 2. Resultados brutos
+  `kaggle-cpu-2027-01-01-{addab,adddiag2,biasexp,skew}.json`.
+  Correção antes de subir: chunk que cruza a fronteira do mod
+  usava fase/linha velhas nos elementos da linha seguinte
+  (forward broadcast errado com mod não múltiplo do passo);
+  pego pelo teste elementwise, índice por elemento nesse chunk.
   **LayerNorm fundida + RMSNorm (2026-12-30):** LN CPU virou
   kernel de um passe por linha (fwd e bwd, mu/rstd salvos) em vez
   de ~8 passes de ops compostas + grafo; `RMSNorm` nova no mesmo
@@ -700,3 +719,27 @@ e sem alterar pesos. Rodar:
 aceita logs rotulados e auditados de um projeto, separa treino e teste
 cronologicamente e exporta somente um candidato ternário validado.
 Observações sem ação aplicada não constituem rótulos de treinamento.
+
+### Mini IA: coleta em chamadas reais de matmul CPU
+
+Para habilitar a coleta no aplicativo que usa TorchNim, compile-o
+com `-d:torchnimMiniIa`. Cada `matmul` CPU concluído registra
+dimensões reais, lote, contiguidade, bytes por elemento, CPUs lógicas,
+tempo monotônico da operação (inclui construção do grafo, não a escrita
+do log), caminho de execução externo (2D contíguo, lote contíguo ou
+strided) e o regime **sugerido** pela mini IA. Não registra conteúdo
+de tensores, gradientes ou dados do usuário. A sugestão não altera
+kernels nem threads; não há aprendizado automático sem A/B real.
+
+O log local `mini_ia.observations.jsonl` pode ser escolhido por
+`TORCHNIM_MINI_IA_OBSERVATIONS` (vazio desativa) e limita-se a 16 MiB,
+sem excluir dados anteriores. Os pesos existentes são lidos na primeira
+observação da thread de `TORCHNIM_MINI_IA_WEIGHTS` (padrão
+`mini_ia.log`). Uma falha de log não interrompe a operação. Sem a flag,
+não há coleta nem I/O. CUDA não é instrumentado por este especialista
+de CPU; isso evita confundir tempo de lançamento assíncrono com tempo
+real de GPU.
+
+```sh
+nim c -r -d:release -d:torchnimMiniIa tests/test_matmul_observer.nim
+```
