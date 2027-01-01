@@ -153,6 +153,19 @@ suite "torchnim fase 1: reduções, softmax, cat":
       sum(mean(s, dim = 0) * max(c, dim = 0)) +
         sum(stack([sum(a, dim = 0), sum(b, dim = 0)])))
 
+  test "cat backward: gradZero sobrescreve, segundo ramo acumula":
+    for dim in [0, 1]:
+      let a = tensor(@[@[1.0'f32, 2.0], @[3.0, 4.0]], true)
+      let b = tensor(@[@[5.0'f32, 6.0], @[7.0, 8.0]], true)
+      zeroGrad(@[a, b])
+      sum(cat([a, b], dim = dim)).backward()
+      check a.grad == @[1.0'f32, 1.0, 1.0, 1.0]
+      check b.grad == @[1.0'f32, 1.0, 1.0, 1.0]
+      # sem zeroGrad: acumula sobre o anterior
+      sum(cat([a, b], dim = dim)).backward()
+      check a.grad == @[2.0'f32, 2.0, 2.0, 2.0]
+      check b.grad == @[2.0'f32, 2.0, 2.0, 2.0]
+
   test "softmax soma 1 e é estável com valores grandes":
     let a = tensor(@[@[1000.0, 1001.0, 999.0]])
     let s = softmax(a, dim = 1)

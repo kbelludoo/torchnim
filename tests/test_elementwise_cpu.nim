@@ -145,6 +145,19 @@ suite "elementwise/redução CPU":
     zeroGrad([g])
     sum(max(g, dim = -1)).backward()
     check g.grad == @[0.0'f32, 1, 0, 0, 1, 0, 0, 0]
+    # regressão: max inferência grande (threads por linha)
+    # escrevia fora do buffer de saída [rows]
+    var big = newSeq[float32](4096 * 1024)
+    for i in 0 ..< big.len:
+      big[i] = float32((i * 37) mod 101) / 10.0'f32
+    let bt = tensor(big, @[4096, 1024], false)
+    let bm = max(bt, dim = -1)
+    check bm.shape == @[4096]
+    for r in [0, 1000, 4095]:
+      var expect = 0.0'f32
+      for j in 0 ..< 1024:
+        expect = max(expect, big[r * 1024 + j])
+      check bm.data[r] == expect
     zeroGrad([g])
     sum(max(g, dim = 0)).backward()
     check g.grad == @[0.0'f32, 1, 0, 1, 1, 0, 1, 0]

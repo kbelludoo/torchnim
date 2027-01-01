@@ -77,6 +77,10 @@ def workload_meta():
     meta["elementwise_8m"] = ("elementwise 8M a*b+a", 8_000_000 * 4 * 5, "GB/s")
     meta["add_8m"] = ("add puro 8M", 8_000_000 * 4 * 3, "GB/s")
     meta["add_8m_skew"] = ("add puro 8M b deslocado", 8_000_000 * 4 * 3, "GB/s")
+    meta["add_self_8m"] = ("add a+a 8M (2 fluxos)", 8_000_000 * 4 * 2, "GB/s")
+    meta["add_scalar0_8m"] = ("add escalar 0 8M (unary)", 8_000_000 * 4 * 2, "GB/s")
+    for _ab in ("default", "novec", "nt", "serial"):
+        meta[f"add_ab_{_ab}"] = (f"add A/B {_ab} 8M", 8_000_000 * 4 * 3, "GB/s")
     meta["add_4m"] = ("add puro 4M", 4_000_000 * 4 * 3, "GB/s")
     meta["add_2m"] = ("add puro 2M", 2_000_000 * 4 * 3, "GB/s")
     meta["mul_8m"] = ("mul puro 8M", 8_000_000 * 4 * 3, "GB/s")
@@ -117,6 +121,17 @@ def workload_meta():
     meta["transpose_4096"] = ("Transposta 4096x4096 contigua",
                               4096 * 4096 * 4 * 2, "GB/s")
     meta["sum_8m"] = ("Soma total 8M", 8_000_000 * 4, "GB/s")
+    meta["dropout_fwdbwd"] = ("Dropout fwd+bwd 8M p=0.5",
+                              8_000_000 * 4 * 3, "GB/s")
+    for nm, desc in (("mean_last", "mean dim=-1 4096x1024"),
+                     ("sum_last", "sum dim=-1 4096x1024"),
+                     ("max_last", "max dim=-1 4096x1024"),
+                     ("mean_first", "mean dim=0 4096x1024")):
+        meta[nm] = (desc, 4096 * 1024 * 4, "GB/s")
+    meta["cat_dim0"] = ("cat dim=0 2x4096x512 fwd+bwd",
+                        4096 * 1024 * 4 * 2, "GB/s")
+    meta["cat_dim1"] = ("cat dim=1 2x4096x512 fwd+bwd",
+                        4096 * 1024 * 4 * 2, "GB/s")
     return meta
 
 
@@ -398,6 +413,8 @@ def torch_bench(threads, quick):
         b_skew.copy_(b)
         pure = [("add_8m", 3, lambda: a + b),
                 ("add_8m_skew", 3, lambda: a + b_skew),
+                ("add_self_8m", 2, lambda: a + a),
+                ("add_scalar0_8m", 2, lambda: a + 0.0),
                 ("add_4m", 3, lambda: a[:4_000_000] + b[:4_000_000]),
                 ("add_2m", 3, lambda: a[:2_000_000] + b[:2_000_000]),
                 ("mul_8m", 3, lambda: a * b),
@@ -634,12 +651,62 @@ def torch_bench(threads, quick):
             record("sum_8m", 8_000_000, reps, ts, 8_000_000 * 4,
                    "GB/s", chk)
 
+    def bench_dropout(reps):
+        x = fill(8_000_000, 1).requires_grad_(True)
+        ts = []
+        for it in range(warmup + reps):
+            x.grad = None
+            t0 = time.perf_counter()
+            loss = torch.nn.functional.dropout(x, 0.5, True).sum()
+            loss.backward()
+            if it >= warmup:
+                ts.append((time.perf_counter() - t0) * 1000.0)
+        record("dropout_fwdbwd", 8_000_000, reps, ts,
+               8_000_000 * 4 * 3, "GB/s", 0.0)
+
+    def bench_reduce(reps):
+        a = fill(4096 * 1024, 1).reshape(4096, 1024)
+        with torch.no_grad():
+            for name, f in (
+                    ("mean_last", lambda: a.mean(dim=-1)),
+                    ("sum_last", lambda: a.sum(dim=-1)),
+                    ("max_last", lambda: a.max(dim=-1).values),
+                    ("mean_first", lambda: a.mean(dim=0))):
+                chk = float(f().double().sum())
+                ts = []
+                for it in range(warmup + reps):
+                    t0 = time.perf_counter()
+                    y = f()
+                    if it >= warmup:
+                        ts.append((time.perf_counter() - t0) * 1000.0)
+                    chk = float(y.double().sum())
+                record(name, 4096, reps, ts, 4096 * 1024 * 4,
+                       "GB/s", chk)
+
+    def bench_cat(reps):
+        a = fill(4096 * 512, 1).reshape(4096, 512).requires_grad_(True)
+        b = fill(4096 * 512, 2).reshape(4096, 512).requires_grad_(True)
+        for name, dim in (("cat_dim0", 0), ("cat_dim1", 1)):
+            ts = []
+            for it in range(warmup + reps):
+                a.grad = b.grad = None
+                t0 = time.perf_counter()
+                loss = torch.cat([a, b], dim=dim).sum()
+                loss.backward()
+                if it >= warmup:
+                    ts.append((time.perf_counter() - t0) * 1000.0)
+            record(name, 4096, reps, ts, 4096 * 1024 * 4 * 2,
+                   "GB/s", 0.0)
+
     bench_mlp(reps_for(15))
     bench_bit(reps_for(15))
     bench_norm(reps_for(15))
     bench_conv(reps_for(7))
     bench_pool_emb(reps_for(15))
     bench_misc(reps_for(15))
+    bench_dropout(reps_for(15))
+    bench_reduce(reps_for(15))
+    bench_cat(reps_for(15))
     return results
 
 

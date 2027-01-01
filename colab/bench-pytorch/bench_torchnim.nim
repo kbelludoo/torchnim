@@ -25,7 +25,7 @@
 ##     colab/bench-pytorch/bench_torchnim.nim
 ## BENCH_QUICK=1 reduz reps/warmup (o runner passa o mesmo p/ torch).
 
-import std/[algorithm, os, strformat, times]
+import std/[algorithm, os, random, strformat, times]
 import torchnim/tensor
 import torchnim/nn
 import torchnim/optim
@@ -139,6 +139,8 @@ proc benchElementwise(n, reps: int) =
   for (name, arrays, f) in [
       ("add_8m", 3, proc (): Tensor[float32] = a + b),
       ("add_8m_skew", 3, proc (): Tensor[float32] = a + bSkew),
+      ("add_self_8m", 2, proc (): Tensor[float32] = a + a),
+      ("add_scalar0_8m", 2, proc (): Tensor[float32] = a + 0.0),
       ("add_4m", 3, proc (): Tensor[float32] =
         slice(a, 0, 0, 4_000_000) + slice(b, 0, 0, 4_000_000)),
       ("add_2m", 3, proc (): Tensor[float32] =
@@ -164,6 +166,28 @@ proc benchElementwise(n, reps: int) =
       pchk = checksum(y)
     report(name, n, pureReps, pts, float64(n * 4 * arrays),
            "GB/s", pchk)
+
+proc benchBinaryAB(n, reps: int) =
+  ## A/B do add 8M no mesmo processo (interruptores sem cache):
+  ## padrao x sem vec explicito x NT forcado x serial.
+  let a = tensor(fillData(n, 1), @[n], false)
+  let b = tensor(fillData(n, 2), @[n], false)
+  for (name, env, val) in [
+      ("add_ab_default", "", ""),
+      ("add_ab_novec", "TORCHNIM_NO_BIN_VEC", "1"),
+      ("add_ab_nt", "TORCHNIM_NT", "1"),
+      ("add_ab_serial", "TORCHNIM_EW_THREADS", "0")]:
+    if env.len > 0: putEnv(env, val)
+    var ts: seq[float64]
+    var chk = 0.0
+    for _ in 1 .. warmup: chk = checksum(a + b)
+    for _ in 1 .. reps:
+      let t0 = epochTime()
+      let y = a + b
+      ts.add (epochTime() - t0) * 1000.0
+      chk = checksum(y)
+    if env.len > 0: delEnv(env)
+    report(name, n, reps, ts, float64(n * 4 * 3), "GB/s", chk)
 
 proc benchMlp(reps: int) =
   const batch = 256
@@ -275,7 +299,14 @@ proc benchNorm(reps: int) =
   let rn = initRMSNorm[float32](cols)
   for (name, f) in [
       ("layernorm_fwdbwd", proc(): Tensor[float32] = ln.forward(x)),
+      ("layernorm_fwdbwd_old",
+       proc(): Tensor[float32] = ln.forward(x)),
       ("rmsnorm_fwdbwd", proc(): Tensor[float32] = rn.forward(x))]:
+    # A/B LN: uma passada (padrão) x duas passadas (old)
+    if name == "layernorm_fwdbwd_old":
+      putEnv("TORCHNIM_LN_OLD", "1")
+    else:
+      delEnv("TORCHNIM_LN_OLD")
     let y0 = f()
     let chk = checksum(y0)
     freeGraph(y0)
@@ -329,22 +360,28 @@ proc benchConv(reps: int) =
   let chk = checksum(y0)
   freeGraph(y0)
   let params = @[x, conv.weight, conv.bias]
-  var ts: seq[float64]
-  for _ in 1 .. warmup:
-    zeroGrad(params)
-    let loss = sum(conv.forward(x))
-    loss.backward()
-    freeGraph(loss)
-  for _ in 1 .. reps:
-    zeroGrad(params)
-    let t0 = epochTime()
-    let loss = sum(conv.forward(x))
-    loss.backward()
-    ts.add (epochTime() - t0) * 1000.0
-    freeGraph(loss)
-  report("conv2d_fwdbwd", 8, reps, ts,
-         3.0 * 2.0 * float64(8 * 32 * 32 * 64 * 32 * 9),
-         "GFLOPS", chk)
+  # A/B na mesma sessão: direta (padrão) x im2col+GEMM (old)
+  for (name, old) in [("conv2d_fwdbwd", false),
+                      ("conv2d_fwdbwd_old", true)]:
+    if old: putEnv("TORCHNIM_CONV_OLD", "1")
+    else: delEnv("TORCHNIM_CONV_OLD")
+    var ts: seq[float64]
+    for _ in 1 .. warmup:
+      zeroGrad(params)
+      let loss = sum(conv.forward(x))
+      loss.backward()
+      freeGraph(loss)
+    for _ in 1 .. reps:
+      zeroGrad(params)
+      let t0 = epochTime()
+      let loss = sum(conv.forward(x))
+      loss.backward()
+      ts.add (epochTime() - t0) * 1000.0
+      freeGraph(loss)
+    report(name, 8, reps, ts,
+           3.0 * 2.0 * float64(8 * 32 * 32 * 64 * 32 * 9),
+           "GFLOPS", chk)
+  delEnv("TORCHNIM_CONV_OLD")
 
 proc benchPoolEmb(reps: int) =
   let x = tensor(fillData(64 * 32 * 28 * 28, 1), @[64, 32, 28, 28],
@@ -377,21 +414,27 @@ proc benchPoolEmb(reps: int) =
   let y0 = emb.forward(idx)
   let chk = checksum(y0)
   freeGraph(y0)
-  var ts: seq[float64]
-  for _ in 1 .. warmup:
-    zeroGrad(@[emb.weight])
-    let loss = sum(emb.forward(idx))
-    loss.backward()
-    freeGraph(loss)
-  for _ in 1 .. reps:
-    zeroGrad(@[emb.weight])
-    let t0 = epochTime()
-    let loss = sum(emb.forward(idx))
-    loss.backward()
-    ts.add (epochTime() - t0) * 1000.0
-    freeGraph(loss)
-  report("embedding_fwdbwd", 8192, reps, ts,
-         float64(8192 * 256 * 4 * 2), "GB/s", chk)
+  # A/B: partição por faixa (padrão) x idx % nthreads (old)
+  for (name, old) in [("embedding_fwdbwd", false),
+                      ("embedding_fwdbwd_old", true)]:
+    if old: putEnv("TORCHNIM_EMB_OLD", "1")
+    else: delEnv("TORCHNIM_EMB_OLD")
+    var ts: seq[float64]
+    for _ in 1 .. warmup:
+      zeroGrad(@[emb.weight])
+      let loss = sum(emb.forward(idx))
+      loss.backward()
+      freeGraph(loss)
+    for _ in 1 .. reps:
+      zeroGrad(@[emb.weight])
+      let t0 = epochTime()
+      let loss = sum(emb.forward(idx))
+      loss.backward()
+      ts.add (epochTime() - t0) * 1000.0
+      freeGraph(loss)
+    report(name, 8192, reps, ts,
+           float64(8192 * 256 * 4 * 2), "GB/s", chk)
+  delEnv("TORCHNIM_EMB_OLD")
 
 proc benchMisc(reps: int) =
   ## Transposta 4096x4096, soma 8M, dropout 8M fwd+bwd.
@@ -417,15 +460,78 @@ proc benchMisc(reps: int) =
   report("sum_8m", 8_000_000, reps, ts, float64(8_000_000 * 4),
          "GB/s", chk)
 
+proc benchDropout(reps: int) =
+  let x = tensor(fillData(8_000_000, 1), @[8_000_000], true)
+  var rng = initRand(42)
+  var ts: seq[float64]
+  var chk = 0.0
+  for _ in 1 .. warmup:
+    zeroGrad(@[x])
+    let loss = sum(dropout(x, 0.5, rng))
+    loss.backward()
+    freeGraph(loss)
+  for _ in 1 .. reps:
+    zeroGrad(@[x])
+    let t0 = epochTime()
+    let loss = sum(dropout(x, 0.5, rng))
+    loss.backward()
+    ts.add (epochTime() - t0) * 1000.0
+    freeGraph(loss)
+  report("dropout_fwdbwd", 8_000_000, reps, ts,
+         float64(8_000_000 * 4 * 3), "GB/s", chk)
+
+proc benchReduce(reps: int) =
+  let a = tensor(fillData(4096 * 1024, 1), @[4096, 1024], false)
+  for (name, f) in [
+      ("mean_last", proc(): Tensor[float32] = mean(a, dim = -1)),
+      ("sum_last", proc(): Tensor[float32] = sum(a, dim = -1)),
+      ("max_last", proc(): Tensor[float32] = max(a, dim = -1)),
+      ("mean_first", proc(): Tensor[float32] = mean(a, dim = 0))]:
+    var ts: seq[float64]
+    var chk = 0.0
+    for _ in 1 .. warmup: chk = checksum(f())
+    for _ in 1 .. reps:
+      let t0 = epochTime()
+      let y = f()
+      ts.add (epochTime() - t0) * 1000.0
+      chk = checksum(y)
+    report(name, 4096, reps, ts, float64(4096 * 1024 * 4),
+           "GB/s", chk)
+
+proc benchCat(reps: int) =
+  let a = tensor(fillData(4096 * 512, 1), @[4096, 512], true)
+  let b = tensor(fillData(4096 * 512, 2), @[4096, 512], true)
+  for (name, dim) in [("cat_dim0", 0), ("cat_dim1", 1)]:
+    var ts: seq[float64]
+    var chk = 0.0
+    for _ in 1 .. warmup:
+      zeroGrad(@[a, b])
+      let loss = sum(cat(@[a, b], dim = dim))
+      loss.backward()
+      freeGraph(loss)
+    for _ in 1 .. reps:
+      zeroGrad(@[a, b])
+      let t0 = epochTime()
+      let loss = sum(cat(@[a, b], dim = dim))
+      loss.backward()
+      ts.add (epochTime() - t0) * 1000.0
+      freeGraph(loss)
+    report(name, 4096, reps, ts, float64(4096 * 1024 * 4 * 2),
+           "GB/s", chk)
+
 when isMainModule:
   echo &"torchnim bench CPU f32 (quick={quick}, warmup={warmup}, " &
        &"OMP_NUM_THREADS={getEnv(\"OMP_NUM_THREADS\", \"(padrao)\")})"
   benchMatmul(512, repsFor(15))
   benchMatmul(1024, repsFor(7))
   benchElementwise(8_000_000, repsFor(7))
+  benchBinaryAB(8_000_000, repsFor(15))
   benchMlp(repsFor(15))
   benchBit(repsFor(15))
   benchNorm(repsFor(15))
   benchConv(repsFor(7))
   benchPoolEmb(repsFor(15))
   benchMisc(repsFor(15))
+  benchDropout(repsFor(15))
+  benchReduce(repsFor(15))
+  benchCat(repsFor(15))
