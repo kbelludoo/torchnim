@@ -25,6 +25,13 @@ proc tol[T](escala: float64): float64 =
   when T is float32: max(1e-4, escala * 2e-6)
   else: max(1e-9, escala * 1e-12)
 
+proc gradTol[T](expected: float64): float64 =
+  ## Preserve sensitivity when mean gradients scale as 1/N.
+  ## The forward absolute floor (1e-4 for f32) would accept zero
+  ## for a gradient near 1e-6 at the parallelization threshold.
+  when T is float32: max(1e-12, abs(expected) * 2e-5)
+  else: max(1e-15, abs(expected) * 1e-12)
+
 proc confereReducao[T](rows, cols: int) =
   ## Forward total/dim0/dim1 de sum e mean + gradiente ponderado
   ## de cada um, tudo contra o oráculo escalar.
@@ -68,15 +75,23 @@ proc confereReducao[T](rows, cols: int) =
     var maxErr = 0.0
     var checksum = 0.0
     var checksumEsp = 0.0
+    var magEsp = 0.0
+    var allClose = true
     for r in 0 ..< rows:
       for c in 0 ..< cols:
         let e = esperado(r, c)
         let g = float64(a.grad[r * cols + c])
-        maxErr = max(maxErr, abs(g - e))
+        let err = abs(g - e)
+        if classify(g) in {fcNan, fcInf, fcNegInf} or
+            err > gradTol[T](e):
+          allClose = false
+        maxErr = max(maxErr, err)
         checksum += g
         checksumEsp += e
-    check maxErr <= tol[T](1.0)
-    check abs(checksum - checksumEsp) <= tol[T](float64(n))
+        magEsp += abs(e)
+    if not allClose: checkpoint("erro máximo de gradiente: " & $maxErr)
+    check allClose
+    check abs(checksum - checksumEsp) <= gradTol[T](magEsp)
 
   # pesos de cima variados por posição de saída
   proc peso(i: int): float64 = float64((i * 13) mod 7 - 3) / 4.0
@@ -125,6 +140,13 @@ proc confereReducao[T](rows, cols: int) =
       confereGrad(a, proc (r, c: int): float64 = 2.0 * peso(c) * esc)
 
 suite "reduções CPU: oráculo escalar":
+  test "oráculo detecta gradiente mean todo zerado":
+    let e = 2.5 / float64(Limite)
+    # O controle negativo é pequeno, mas não pode ser aprovado.
+    check e > gradTol[float32](e)
+    check 2.5 > gradTol[float32](2.5)
+    check e > gradTol[float64](e)
+
   test "formas não quadradas pequenas float32/float64":
     confereReducao[float32](37, 129)
     confereReducao[float64](37, 129)
