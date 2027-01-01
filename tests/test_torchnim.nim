@@ -1,4 +1,4 @@
-import std/[math, random, unittest]
+import std/[math, random, sequtils, unittest]
 import ../src/torchnim
 
 proc gradcheck[T](params: openArray[Tensor[T]],
@@ -165,6 +165,21 @@ suite "torchnim fase 1: reduções, softmax, cat":
       sum(cat([a, b], dim = dim)).backward()
       check a.grad == @[2.0'f32, 2.0, 2.0, 2.0]
       check b.grad == @[2.0'f32, 2.0, 2.0, 2.0]
+
+  test "sum/mean grande paralelo: gradZero sobrescreve, acumula":
+    # >2M elementos: kernels de linha/flat paralelos + fill sem ler
+    let a = tensor(newSeqWith(2048 * 1024, 0.5'f32), @[2048, 1024], true)
+    zeroGrad(@[a])
+    sum(a).backward()
+    check a.grad[0] == 1.0'f32 and a.grad[^1] == 1.0'f32
+    mean(a).backward()  # acumula 1/n sobre o 1
+    check abs(a.grad[0] - (1.0'f32 + 1.0'f32 / 2097152.0'f32)) < 1e-9
+    zeroGrad(@[a])
+    sum(a, dim = 1).backward()  # bcast_last paralelo
+    check a.grad[0] == 1.0'f32 and a.grad[^1] == 1.0'f32
+    zeroGrad(@[a])
+    sum(a, dim = 0).backward()  # bcast_first + sum_first paralelos
+    check a.grad[0] == 1.0'f32 and a.grad[^1] == 1.0'f32
 
   test "cat multi grande: 3 tensores desiguais, dim 0 e 1":
     for dim in [0, 1]:

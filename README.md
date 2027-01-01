@@ -338,6 +338,17 @@ Depois, no seu código: `import torchnim`.
   ressalva: host Kaggle varia entre sessões (add fez 6,33 nesta
   contra ~10,3 nas anteriores), ratio vale dentro da sessão.
   Resultado bruto `kaggle-cpu-2027-01-01-catmulti.json`.
+  **Redução paralela (2027-01-01):** kernels de backward da
+  redução eram seriais (`add_scalar`, broadcast última/primeira
+  dim) — agora paralelizam acima de 2M elementos no pool, e o
+  backward de `sum` total com grad zerado conhecido escreve sem
+  ler (fill). Teste novo >2M: sobrescreve/acumula nos três
+  caminhos. Kaggle CPU: cat 0,37× na sessão (neutro dentro da
+  variação do host; o gargalo do cat não era esse fill),
+  `mean_first` 0,82×. Tentativa de paralelizar `sum_first` por
+  faixa de colunas regrediu `mean_first` 0,73→4,44 ms e foi
+  revertida (serial com saída em cache ganha). Brutos
+  `kaggle-cpu-2027-01-01-redpar{,2}.json`.
   **LayerNorm fundida + RMSNorm (2026-12-30):** LN CPU virou
   kernel de um passe por linha (fwd e bwd, mu/rstd salvos) em vez
   de ~8 passes de ops compostas + grafo; `RMSNorm` nova no mesmo

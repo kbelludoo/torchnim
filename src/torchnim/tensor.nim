@@ -2435,11 +2435,78 @@ static T NAME##_sum_all(const T* __restrict__ a, int n, T scale) { \
   for (int t = 0; t < ntasks; t++) total += partials[t]; \
   return total * scale; \
 } \
+typedef struct { \
+  const T* g; const T* a; T* ga; T* o; \
+  int rows, cols, chunk, mode; T scale; \
+} NAME##_row_ctx; \
+static void NAME##_row_task(void* vctx, int task) { \
+  NAME##_row_ctx* c = (NAME##_row_ctx*)vctx; \
+  int begin = task * c->chunk; \
+  if (c->mode <= 1) { \
+    int end = begin + c->chunk < c->rows ? begin + c->chunk \
+                                         : c->rows; \
+    if (c->mode == 0) { \
+      for (int i = begin; i < end; i++) c->ga[i] += c->scale; \
+    } else { \
+      for (int i = begin; i < end; i++) c->ga[i] = c->scale; \
+    } \
+    return; \
+  } \
+  if (c->mode == 5) { \
+    int end = begin + c->chunk < c->cols ? begin + c->chunk \
+                                         : c->cols; \
+    for (int j = begin; j < end; j++) c->o[j] = 0; \
+    if (c->scale == (T)1) { \
+      for (int r = 0; r < c->rows; r++) { \
+        const T* arow = c->a + (long)r * c->cols; \
+        for (int j = begin; j < end; j++) c->o[j] += arow[j]; \
+      } \
+    } else { \
+      for (int r = 0; r < c->rows; r++) { \
+        const T* arow = c->a + (long)r * c->cols; \
+        for (int j = begin; j < end; j++) \
+          c->o[j] += arow[j] * c->scale; \
+      } \
+    } \
+    return; \
+  } \
+  int end = begin + c->chunk < c->rows ? begin + c->chunk \
+                                       : c->rows; \
+  for (int r = begin; r < end; r++) { \
+    if (c->mode == 2) { \
+      T v = c->g[r] * c->scale; \
+      T* garow = c->ga + (long)r * c->cols; \
+      for (int j = 0; j < c->cols; j++) garow[j] += v; \
+    } else if (c->mode == 3) { \
+      T* garow = c->ga + (long)r * c->cols; \
+      for (int j = 0; j < c->cols; j++) \
+        garow[j] += c->g[j] * c->scale; \
+    } else { \
+      c->o[r] = SUMRANGE(c->a + (long)r * c->cols, c->cols) \
+                * c->scale; \
+    } \
+  } \
+} \
+static void NAME##_row_run(NAME##_row_ctx* c, long total) { \
+  int threads = tn_gemm_threads(); \
+  int units = c->mode == 5 ? c->cols : c->rows; \
+  if (total < 2097152 || threads <= 1 || units <= 1 || \
+      !tn_ew_threads_ok()) { \
+    c->chunk = units; \
+    NAME##_row_task(c, 0); \
+    return; \
+  } \
+  int want = threads * 4; \
+  c->chunk = (units + want - 1) / want; \
+  if (c->chunk < 1) c->chunk = 1; \
+  tn_parfor(NAME##_row_task, c, \
+            (units + c->chunk - 1) / c->chunk, total); \
+} \
 static void NAME##_sum_last(const T* __restrict__ a, \
                             T* __restrict__ o, int rows, int last, \
                             T scale) { \
   for (int r = 0; r < rows; r++) \
-    o[r] = SUMRANGE(a + r * last, last) * scale; \
+    o[r] = SUMRANGE(a + (long)r * last, last) * scale; \
 } \
 static void NAME##_sum_first(const T* __restrict__ a, \
                              T* __restrict__ o, int rows, int cols, \
@@ -2447,35 +2514,43 @@ static void NAME##_sum_first(const T* __restrict__ a, \
   for (int j = 0; j < cols; j++) o[j] = 0; \
   if (scale == (T)1) { \
     for (int r = 0; r < rows; r++) { \
-      const T* arow = a + r * cols; \
+      const T* arow = a + (long)r * cols; \
       for (int j = 0; j < cols; j++) o[j] += arow[j]; \
     } \
   } else { \
     for (int r = 0; r < rows; r++) { \
-      const T* arow = a + r * cols; \
+      const T* arow = a + (long)r * cols; \
       for (int j = 0; j < cols; j++) o[j] += arow[j] * scale; \
     } \
   } \
 } \
 static void NAME##_add_scalar(T* __restrict__ ga, int n, T v) { \
-  for (int i = 0; i < n; i++) ga[i] += v; \
+  NAME##_row_ctx c; \
+  c.g = 0; c.a = 0; c.ga = ga; c.o = 0; \
+  c.rows = n; c.cols = 1; c.mode = 0; c.scale = v; \
+  NAME##_row_run(&c, n); \
+} \
+static void NAME##_fill_scalar(T* __restrict__ ga, int n, T v) { \
+  NAME##_row_ctx c; \
+  c.g = 0; c.a = 0; c.ga = ga; c.o = 0; \
+  c.rows = n; c.cols = 1; c.mode = 1; c.scale = v; \
+  NAME##_row_run(&c, n); \
 } \
 static void NAME##_bcast_last_bwd(const T* __restrict__ g, \
                                   T* __restrict__ ga, int rows, \
                                   int last, T scale) { \
-  for (int r = 0; r < rows; r++) { \
-    T v = g[r] * scale; \
-    T* garow = ga + r * last; \
-    for (int j = 0; j < last; j++) garow[j] += v; \
-  } \
+  NAME##_row_ctx c; \
+  c.g = g; c.a = 0; c.ga = ga; c.o = 0; \
+  c.rows = rows; c.cols = last; c.mode = 2; c.scale = scale; \
+  NAME##_row_run(&c, (long)rows * last); \
 } \
 static void NAME##_bcast_first_bwd(const T* __restrict__ g, \
                                    T* __restrict__ ga, int rows, \
                                    int cols, T scale) { \
-  for (int r = 0; r < rows; r++) { \
-    T* garow = ga + r * cols; \
-    for (int j = 0; j < cols; j++) garow[j] += g[j] * scale; \
-  } \
+  NAME##_row_ctx c; \
+  c.g = g; c.a = 0; c.ga = ga; c.o = 0; \
+  c.rows = rows; c.cols = cols; c.mode = 3; c.scale = scale; \
+  NAME##_row_run(&c, (long)rows * cols); \
 } \
 static void NAME##_max_last(const T* __restrict__ a, \
                             T* __restrict__ o, int* __restrict__ arg, \
@@ -3485,6 +3560,10 @@ proc tnAddScalarF32(ga: ptr UncheckedArray[float32], n: cint, v: float32)
   {.importc: "tn_red_f32_add_scalar", nodecl.}
 proc tnAddScalarF64(ga: ptr UncheckedArray[float64], n: cint, v: float64)
   {.importc: "tn_red_f64_add_scalar", nodecl.}
+proc tnFillScalarF32(ga: ptr UncheckedArray[float32], n: cint, v: float32)
+  {.importc: "tn_red_f32_fill_scalar", nodecl.}
+proc tnFillScalarF64(ga: ptr UncheckedArray[float64], n: cint, v: float64)
+  {.importc: "tn_red_f64_fill_scalar", nodecl.}
 proc tnBcastLastBwdF32(g, ga: ptr UncheckedArray[float32],
                        rows, last: cint, scale: float32)
   {.importc: "tn_red_f32_bcast_last_bwd", nodecl.}
@@ -3528,9 +3607,15 @@ proc sumFirstKernel[T](a, o: ptr UncheckedArray[T], rows, cols: int,
   else:
     tnSumFirstF64(a, o, rows.cint, cols.cint, scale)
 
-proc addScalarKernel[T](ga: ptr UncheckedArray[T], n: int, v: T) =
-  when T is float32: tnAddScalarF32(ga, n.cint, v)
-  else: tnAddScalarF64(ga, n.cint, v)
+proc addScalarKernel[T](ga: ptr UncheckedArray[T], n: int, v: T,
+                        overwrite = false) =
+  ## overwrite = grad sabidamente zerado: escreve sem ler.
+  if overwrite:
+    when T is float32: tnFillScalarF32(ga, n.cint, v)
+    else: tnFillScalarF64(ga, n.cint, v)
+  else:
+    when T is float32: tnAddScalarF32(ga, n.cint, v)
+    else: tnAddScalarF64(ga, n.cint, v)
 
 proc bcastLastBwdKernel[T](g, ga: ptr UncheckedArray[T], rows, last: int,
                            scale: T) =
@@ -3928,7 +4013,7 @@ proc reduce[T](a: Tensor[T], dim: int, keepdim: bool,
       if a.requiresGrad and a.numel > 0:
         addScalarKernel(
           gradAddr(a), a.numel,
-          outT.grad[0] * T(scale))
+          outT.grad[0] * T(scale), a.gradIsZero)
     return result
   if dim != -999 and a.ndim > 0 and
      normalizeDim(dim, a.ndim) == a.ndim - 1 and a.isContiguous:
