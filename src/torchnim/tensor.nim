@@ -25,6 +25,8 @@
 
 import std/[math, random, sequtils, sets, strformat, strutils]
 import ./cuda as cudabackend
+when defined(torchnimMiniIa):
+  import ./matmul_observer
 
 # Fase 4 (performance CPU): kernels em C emitido com threads no matmul
 # (elementwise com threads foi medido e piorou: é limitado por memória)
@@ -5002,6 +5004,8 @@ proc matmul*[T](a, b: Tensor[T]): Tensor[T] =
                                           n.cint, aStride.cint,
                                           (k * n).cint)
     return result
+  when defined(torchnimMiniIa):
+    let observationStart = startMatmulObservation()
   if a.ndim == 2 and b.ndim == 2 and a.isContiguous and b.isContiguous:
     # caminho rápido 2D contíguo: ponteiros crus, loop i,k,j
     let m = a.shape[0]
@@ -5022,6 +5026,9 @@ proc matmul*[T](a, b: Tensor[T]): Tensor[T] =
         mmTbKernel(gp, bp, agp, m, k, n)   # dA = dOut @ B^T
       if b.requiresGrad:
         mmTaKernel(ap, gp, bgp, m, k, n)   # dB = A^T @ dOut
+    when defined(torchnimMiniIa):
+      recordMatmulObservation(observationStart, m, k, n, 1, true,
+                              sizeof(T), "contiguous_2d")
     return result
   let m = a.shape[^2]
   let k = a.shape[^1]
@@ -5068,6 +5075,9 @@ proc matmul*[T](a, b: Tensor[T]): Tensor[T] =
         if b.requiresGrad:
           mmTaKernel(offsetPtr(ap, aBase), offsetPtr(gp, oBase),
                      offsetPtr(bgp, bBase), m, k, n)
+    when defined(torchnimMiniIa):
+      recordMatmulObservation(observationStart, m, k, n, batches, true,
+                              sizeof(T), "contiguous_batch")
     return result
   for batch in 0 ..< batches:
     let batchIdx = unravel(batch, batchShape)
@@ -5110,6 +5120,9 @@ proc matmul*[T](a, b: Tensor[T]): Tensor[T] =
             for j in 0 ..< n:
               b.grad[bGradBase + kk * n + j] +=
                 aik * outT.grad[oBase + i * n + j]
+  when defined(torchnimMiniIa):
+    recordMatmulObservation(observationStart, m, k, n, batches, false,
+                            sizeof(T), "strided")
 
 {.emit: """
 

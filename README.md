@@ -699,3 +699,27 @@ rápido que o ingênuo, mesmas matrizes), gravando no log que o próprio
 programa pediu via `miniIaComLog(caminho)` e provando a retomada dos
 pesos ao reabrir. Rodar:
 `nim c -r -d:release examples/mini_ia_loop.nim [log]`.
+
+### Mini IA: coleta em chamadas reais de matmul CPU
+
+Para habilitar a coleta no aplicativo que usa TorchNim, compile-o
+com `-d:torchnimMiniIa`. Cada `matmul` CPU concluído registra
+dimensões reais, lote, contiguidade, bytes por elemento, CPUs lógicas,
+tempo monotônico da operação (inclui construção do grafo, não a escrita
+do log), caminho de execução externo (2D contíguo, lote contíguo ou
+strided) e o regime **sugerido** pela mini IA. Não registra conteúdo
+de tensores, gradientes ou dados do usuário. A sugestão não altera
+kernels nem threads; não há aprendizado automático sem A/B real.
+
+O log local `mini_ia.observations.jsonl` pode ser escolhido por
+`TORCHNIM_MINI_IA_OBSERVATIONS` (vazio desativa) e limita-se a 16 MiB,
+sem excluir dados anteriores. Os pesos existentes são lidos na primeira
+observação da thread de `TORCHNIM_MINI_IA_WEIGHTS` (padrão
+`mini_ia.log`). Uma falha de log não interrompe a operação. Sem a flag,
+não há coleta nem I/O. CUDA não é instrumentado por este especialista
+de CPU; isso evita confundir tempo de lançamento assíncrono com tempo
+real de GPU.
+
+```sh
+nim c -r -d:release -d:torchnimMiniIa tests/test_matmul_observer.nim
+```

@@ -21,3 +21,5 @@ libtorchnim_cuda.so
 # Log local da mini IA (aprendizado da maquina, nao versionar)
 mini_ia.log
 /examples/mini_ia_loop
+
+mini_ia.observations.jsonl
