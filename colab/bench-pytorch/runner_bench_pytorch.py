@@ -77,6 +77,10 @@ def workload_meta():
     meta["elementwise_8m"] = ("elementwise 8M a*b+a", 8_000_000 * 4 * 5, "GB/s")
     meta["add_8m"] = ("add puro 8M", 8_000_000 * 4 * 3, "GB/s")
     meta["add_8m_skew"] = ("add puro 8M b deslocado", 8_000_000 * 4 * 3, "GB/s")
+    meta["add_self_8m"] = ("add a+a 8M (2 fluxos)", 8_000_000 * 4 * 2, "GB/s")
+    meta["add_scalar0_8m"] = ("add escalar 0 8M (unary)", 8_000_000 * 4 * 2, "GB/s")
+    for _ab in ("default", "novec", "nt", "serial"):
+        meta[f"add_ab_{_ab}"] = (f"add A/B {_ab} 8M", 8_000_000 * 4 * 3, "GB/s")
     meta["add_4m"] = ("add puro 4M", 4_000_000 * 4 * 3, "GB/s")
     meta["add_2m"] = ("add puro 2M", 2_000_000 * 4 * 3, "GB/s")
     meta["mul_8m"] = ("mul puro 8M", 8_000_000 * 4 * 3, "GB/s")
@@ -409,6 +413,8 @@ def torch_bench(threads, quick):
         b_skew.copy_(b)
         pure = [("add_8m", 3, lambda: a + b),
                 ("add_8m_skew", 3, lambda: a + b_skew),
+                ("add_self_8m", 2, lambda: a + a),
+                ("add_scalar0_8m", 2, lambda: a + 0.0),
                 ("add_4m", 3, lambda: a[:4_000_000] + b[:4_000_000]),
                 ("add_2m", 3, lambda: a[:2_000_000] + b[:2_000_000]),
                 ("mul_8m", 3, lambda: a * b),

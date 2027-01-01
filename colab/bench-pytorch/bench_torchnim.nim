@@ -139,6 +139,8 @@ proc benchElementwise(n, reps: int) =
   for (name, arrays, f) in [
       ("add_8m", 3, proc (): Tensor[float32] = a + b),
       ("add_8m_skew", 3, proc (): Tensor[float32] = a + bSkew),
+      ("add_self_8m", 2, proc (): Tensor[float32] = a + a),
+      ("add_scalar0_8m", 2, proc (): Tensor[float32] = a + 0.0),
       ("add_4m", 3, proc (): Tensor[float32] =
         slice(a, 0, 0, 4_000_000) + slice(b, 0, 0, 4_000_000)),
       ("add_2m", 3, proc (): Tensor[float32] =
@@ -164,6 +166,28 @@ proc benchElementwise(n, reps: int) =
       pchk = checksum(y)
     report(name, n, pureReps, pts, float64(n * 4 * arrays),
            "GB/s", pchk)
+
+proc benchBinaryAB(n, reps: int) =
+  ## A/B do add 8M no mesmo processo (interruptores sem cache):
+  ## padrao x sem vec explicito x NT forcado x serial.
+  let a = tensor(fillData(n, 1), @[n], false)
+  let b = tensor(fillData(n, 2), @[n], false)
+  for (name, env, val) in [
+      ("add_ab_default", "", ""),
+      ("add_ab_novec", "TORCHNIM_NO_BIN_VEC", "1"),
+      ("add_ab_nt", "TORCHNIM_NT", "1"),
+      ("add_ab_serial", "TORCHNIM_EW_THREADS", "0")]:
+    if env.len > 0: putEnv(env, val)
+    var ts: seq[float64]
+    var chk = 0.0
+    for _ in 1 .. warmup: chk = checksum(a + b)
+    for _ in 1 .. reps:
+      let t0 = epochTime()
+      let y = a + b
+      ts.add (epochTime() - t0) * 1000.0
+      chk = checksum(y)
+    if env.len > 0: delEnv(env)
+    report(name, n, reps, ts, float64(n * 4 * 3), "GB/s", chk)
 
 proc benchMlp(reps: int) =
   const batch = 256
@@ -501,6 +525,7 @@ when isMainModule:
   benchMatmul(512, repsFor(15))
   benchMatmul(1024, repsFor(7))
   benchElementwise(8_000_000, repsFor(7))
+  benchBinaryAB(8_000_000, repsFor(15))
   benchMlp(repsFor(15))
   benchBit(repsFor(15))
   benchNorm(repsFor(15))

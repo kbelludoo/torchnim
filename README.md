@@ -296,6 +296,19 @@ Depois, no seu código: `import torchnim`.
   superinscreve mais a cota. Resultado bruto em
   `colab/bench-pytorch/resultados/kaggle-cpu-2026-12-31-noite.json`.
   Suíte CPU **79/79**.
+  **Cat gradZero + diagnóstico do add (2026-12-31 noite):** backward
+  do `cat` com grad zerado conhecido copia sem ler/acumular
+  (memcpy no lugar do axpy; segundo ramo acumula, teste de
+  regressão nos dois dims). Kaggle mesma sessão: cat dim1
+  9,11 → **8,03 ms** (0,30× → 0,34×), dim0 8,14 → 7,83 ms.
+  Diagnóstico novo do add: `a+a` (2 fluxos) 8,82 ms contra
+  `a+0` unary 2,84 ms e relu 2,84 ms — o gargalo é o caminho
+  binário em si, não o terceiro fluxo nem alocação/pool.
+  A/B no mesmo processo (interruptores de ambiente sem cache):
+  padrão 10,24, sem vec explícito 9,05, NT forçado 9,93,
+  serial 13,98 ms. Causa segue aberta; próximo passo é comparar
+  o assembly do kernel binário com o unary. Resultados brutos
+  `kaggle-cpu-2026-12-31-noite2/3/4.json`. Suíte CPU **80/80**.
   **LayerNorm fundida + RMSNorm (2026-12-30):** LN CPU virou
   kernel de um passe por linha (fwd e bwd, mu/rstd salvos) em vez
   de ~8 passes de ops compostas + grafo; `RMSNorm` nova no mesmo

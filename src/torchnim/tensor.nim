@@ -1043,13 +1043,11 @@ static int tn_vec512_ok(void) {
    com NT contra 6,4 sem, PyTorch 3,3-3,8), entao AVX2 usa
    store normal. TORCHNIM_NT=1 forca, TORCHNIM_NO_NT=1 desliga. */
 static int tn_no_nt(void) {
-  static int cached = -1;
-  if (cached < 0) {
-    if (getenv("TORCHNIM_NO_NT")) cached = 1;
-    else if (getenv("TORCHNIM_NT")) cached = 0;
-    else cached = tn_vec512_ok() ? 0 : 1;
-  }
-  return cached;
+  /* sem cache: getenv por chamada de kernel (faixas, nao elementos)
+     permite A/B no mesmo processo via putEnv no bench */
+  if (getenv("TORCHNIM_NO_NT")) return 1;
+  if (getenv("TORCHNIM_NT")) return 0;
+  return tn_vec512_ok() ? 0 : 1;
 }
 static void tn_bin_f32_nt(int op, int mode, const float* a,
                           const float* b, float* o, int n, int mod);
@@ -1098,9 +1096,7 @@ TN_BIN_VEC(double, tn_bin_f64_vec, _mm256_loadu_pd,
            _mm256_storeu_pd, 4, _mm256_add_pd, _mm256_sub_pd,
            _mm256_mul_pd, _mm256_div_pd)
 static int tn_bin_vec_ok(void) {
-  static int cached = -1;
-  if (cached < 0) cached = getenv("TORCHNIM_NO_BIN_VEC") ? 0 : 1;
-  return cached;
+  return getenv("TORCHNIM_NO_BIN_VEC") ? 0 : 1;
 }
 #define TN_BIN_VEC_CALL(T) \
   if (mode == 0 && tn_bin_vec_ok()) { \
@@ -2447,12 +2443,8 @@ static void tn_range_task(void* vctx, int task) {
   if (begin < end) x->fn(x->ctx, begin, end);
 }
 static int tn_ew_threads_ok(void) {
-  static int cached = -1;
-  if (cached < 0) {
-    const char* e = getenv("TORCHNIM_EW_THREADS");
-    cached = !(e && e[0] == '0');
-  }
-  return cached;
+  const char* e = getenv("TORCHNIM_EW_THREADS");
+  return !(e && e[0] == '0');
 }
 static void tn_par_range(tn_range_fn fn, void* ctx, int n, int align) {
   int threads = tn_gemm_threads();
@@ -4105,7 +4097,7 @@ TN_AXPY(double, tn_axpy_f64)
 #define TN_CAT_AXPY(T, NAME) \
 typedef struct { \
   T* dst; const T* src; int outer, total, offset, block_len; \
-  int inner, chunk; \
+  int inner, chunk, acc; \
 } NAME##_ctx; \
 static void NAME##_task(void* vctx, int task) { \
   NAME##_ctx* c = (NAME##_ctx*)vctx; \
@@ -4114,7 +4106,8 @@ static void NAME##_task(void* vctx, int task) { \
     long end = begin + c->chunk < c->block_len \
       ? begin + c->chunk : c->block_len; \
     const T* src = c->src + (long)c->offset * c->inner; \
-    for (long i = begin; i < end; i++) c->dst[i] += src[i]; \
+    if (c->acc) { for (long i = begin; i < end; i++) c->dst[i] += src[i]; } \
+    else memcpy(c->dst + begin, src + begin, sizeof(T) * (end - begin)); \
     return; \
   } \
   int begin = task * c->chunk; \
@@ -4124,14 +4117,16 @@ static void NAME##_task(void* vctx, int task) { \
     T* dst = c->dst + (long)o * c->block_len; \
     const T* src = c->src + \
       ((long)o * c->total + c->offset) * c->inner; \
-    for (int i = 0; i < c->block_len; i++) dst[i] += src[i]; \
+    if (c->acc) { for (int i = 0; i < c->block_len; i++) dst[i] += src[i]; } \
+    else memcpy(dst, src, sizeof(T) * c->block_len); \
   } \
 } \
 static void NAME(T* dst, const T* src, int outer, int total, \
-                 int offset, int block_len, int inner) { \
+                 int offset, int block_len, int inner, int acc) { \
   NAME##_ctx c; \
   c.dst = dst; c.src = src; c.outer = outer; c.total = total; \
   c.offset = offset; c.block_len = block_len; c.inner = inner; \
+  c.acc = acc; \
   int want = tn_gemm_threads() * 2; \
   int units = outer == 1 ? block_len : outer; \
   c.chunk = (units + want - 1) / want; \
@@ -4144,10 +4139,10 @@ TN_CAT_AXPY(double, tn_cat_axpy_f64)
 """.}
 
 proc tnCatAxpyF32(dst, src: ptr UncheckedArray[float32],
-                  outer, total, offset, blockLen, inner: cint)
+                  outer, total, offset, blockLen, inner, acc: cint)
   {.importc: "tn_cat_axpy_f32", nodecl.}
 proc tnCatAxpyF64(dst, src: ptr UncheckedArray[float64],
-                  outer, total, offset, blockLen, inner: cint)
+                  outer, total, offset, blockLen, inner, acc: cint)
   {.importc: "tn_cat_axpy_f64", nodecl.}
 
 proc tnAxpyF32(dst, src: ptr UncheckedArray[float32], n: clong)
@@ -4210,10 +4205,12 @@ proc cat*[T](tensors: openArray[Tensor[T]], dim = 0): Tensor[T] =
         let src = cast[ptr UncheckedArray[T]](addr outT.grad[0])
         when T is float32:
           tnCatAxpyF32(dst, src, outer.cint, total.cint,
-                       offsets[ti].cint, blockLen.cint, inner.cint)
+                       offsets[ti].cint, blockLen.cint, inner.cint,
+                       (if t.gradIsZero: 0 else: 1).cint)
         else:
           tnCatAxpyF64(dst, src, outer.cint, total.cint,
-                       offsets[ti].cint, blockLen.cint, inner.cint)
+                       offsets[ti].cint, blockLen.cint, inner.cint,
+                       (if t.gradIsZero: 0 else: 1).cint)
 
 proc stack*[T](tensors: openArray[Tensor[T]], dim = 0): Tensor[T] =
   var expanded: seq[Tensor[T]]
