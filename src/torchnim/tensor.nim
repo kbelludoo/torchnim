@@ -82,6 +82,10 @@ type
     offset*: int
     storage: Storage[T]
     grad*: seq[T]          ## sempre contíguo, na ordem lógica do tensor
+    gradZero: bool         ## grad sabidamente zerado (zeroGrad/alocação
+                           ## nova): backward pode escrever sem acumular.
+                           ## Escrita manual em grad depois de zeroGrad
+                           ## exige touchGrad (senão é sobrescrita).
     gradDev: ptr T   ## gradiente na GPU (nil até o 1º uso)
     device*: Device
     requiresGrad*: bool
@@ -172,6 +176,17 @@ proc ensureGrad*[T](t: Tensor[T]) =
   ## Garante `t.grad` alocado e zerado se ainda não existir.
   if t.grad.len != t.numel:
     t.grad = newSeq[T](t.numel)
+    t.gradZero = true
+
+proc touchGrad*[T](t: Tensor[T]) =
+  ## Marca o grad como sujo: chame após escrever em `t.grad` à mão
+  ## (depois de zeroGrad) para o backward acumular em vez de
+  ## sobrescrever.
+  t.gradZero = false
+
+proc gradIsZero*[T](t: Tensor[T]): bool =
+  ## O grad está sabidamente zerado (backward pode sobrescrever).
+  t.gradZero and t.grad.len == t.numel
 
 proc gradAddr[T](t: Tensor[T]): ptr UncheckedArray[T] =
   ## Endereço do grad, ou nil se não alocado (pai sem gradiente:
@@ -572,10 +587,15 @@ proc backward*[T](loss: Tensor[T]) =
   else:
     for i in 0 ..< loss.grad.len:
       loss.grad[i] += T(1)
+  loss.gradZero = false
   for i in countdown(topo.high, 0):
     # nó sem requiresGrad tem ancestrais sem requiresGrad: nada a propagar
     if topo[i].requiresGrad and topo[i].backwardFn != nil:
       topo[i].backwardFn()
+      # quem recebeu gradiente não está mais zerado: o próximo
+      # ramo que apontar p/ o mesmo pai acumula
+      for p in topo[i].parents:
+        p.gradZero = false
   var freed = initHashSet[uint]()
   for t in topo:
     if t.device == devCuda and syncAllGrads:
@@ -595,6 +615,7 @@ proc zeroGrad*[T](params: openArray[Tensor[T]]) =
     ensureGrad(p)
     if p.grad.len > 0:
       zeroMem(addr p.grad[0], p.grad.len * sizeof(T))
+    p.gradZero = true
     if p.gradDev != nil:
       cudabackend.devZero(p.gradDev, p.numel)
 
@@ -910,6 +931,13 @@ proc expand*[T](t: Tensor[T], shape: openArray[int]): Tensor[T] =
 typedef void (*tn_task_fn)(void* ctx, int task);
 void tn_parfor(tn_task_fn fn, void* ctx, int ntasks, long long work);
 int tn_gemm_threads(void);
+/* Backward unario com grad zerado conhecido: escreve sem acumular.
+   O wrapper paralelo poe a flag na thread que executa a faixa. */
+#if defined(_MSC_VER)
+static __declspec(thread) int tn_unary_ow;
+#else
+static __thread int tn_unary_ow;
+#endif
 #if defined(__AVX2__) && !defined(_MSC_VER)
 #include <immintrin.h>
 #define TN_AVX2 1
@@ -1121,8 +1149,10 @@ static void NAME(int op, int mode, const T* __restrict__ a, \
 #define TN_DB_DIV(X, Y) (-(X) / ((Y) * (Y)))
 #define TN_BB_STEP(T, DA, DB, DOA, DOB, AI, BI, I) \
   { T x = a[AI], y = b[BI], gv = g[I]; \
-    if (DOA) ga[AI] += gv * DA(x, y); \
-    if (DOB) gb[BI] += gv * DB(x, y); }
+    if (DOA) { if (owA) ga[AI] = gv * DA(x, y); \
+               else ga[AI] += gv * DA(x, y); } \
+    if (DOB) { if (owB) gb[BI] = gv * DB(x, y); \
+               else gb[BI] += gv * DB(x, y); } }
 #define TN_BB_LOOP(T, DA, DB, DOA, DOB) \
   if (mode == 0) { \
     for (int i = 0; i < n; i++) TN_BB_STEP(T, DA, DB, DOA, DOB, i, i, i) \
@@ -1151,7 +1181,8 @@ static void NAME(int op, int mode, const T* __restrict__ a, \
 static void NAME(int op, int mode, const T* __restrict__ a, \
                  const T* __restrict__ b, const T* __restrict__ g, \
                  T* __restrict__ ga, T* __restrict__ gb, \
-                 int n, int mod, int doA, int doB) { \
+                 int n, int mod, int doA, int doB, \
+                 int owA, int owB) { \
   switch (op) { \
     case 0: TN_BB_OP(T, TN_DA_ADD, TN_DB_ADD); break; \
     case 1: TN_BB_OP(T, TN_DA_SUB, TN_DB_SUB); break; \
@@ -1346,6 +1377,10 @@ static __m256 tn_exp_f32_256(__m256 x) {
   x = _mm256_min_ps(_mm256_max_ps(x, _mm256_set1_ps(-87.0f)),
                     _mm256_set1_ps(88.73f));
   __m256 fx = _mm256_mul_ps(x, _mm256_set1_ps(1.4426950408889634f));
+  /* Truque do numero magico p/ k (sem cvt) foi medido em
+     2026-12-31 e nao ganhou local (best 2,27-2,49 contra
+     2,18-2,33 ms do cvt, AVX2 forcado): nao reintroduzir sem
+     medir na CPU alvo. */
   __m256i emm = _mm256_cvtps_epi32(fx);
   __m256 k = _mm256_cvtepi32_ps(emm);
   __m256 r = _mm256_fnmadd_ps(k, _mm256_set1_ps(0.693145751953125f), x);
@@ -1438,8 +1473,7 @@ static void tn_unary_f32_bwd_vec(int op, const float* __restrict__ a,
               _mm256_mul_ps(x, _mm256_sub_ps(one, v)))); break; }
       default: d = tn_exp_f32_256(x); break; /* 4 exp */
     }
-    _mm256_storeu_ps(ga + i, _mm256_add_ps(
-      _mm256_loadu_ps(ga + i), _mm256_mul_ps(gv, d)));
+    tn_unary_ow ? _mm256_storeu_ps(ga + i, _mm256_mul_ps(gv, d)) : _mm256_storeu_ps(ga + i, _mm256_add_ps(_mm256_loadu_ps(ga + i), _mm256_mul_ps(gv, d)));
   }
   if (i < n) tn_unary_f32_bwd_scalar(op, a + i, g + i, ga + i, n - i, 0.0f);
 }
@@ -1508,8 +1542,7 @@ static void tn_unary_f64_bwd_vec(int op, const double* __restrict__ a,
               _mm256_mul_pd(x, _mm256_sub_pd(one, v)))); break; }
       default: d = tn_vexp(x); break;
     }
-    _mm256_storeu_pd(ga + i, _mm256_add_pd(
-      _mm256_loadu_pd(ga + i), _mm256_mul_pd(gv, d)));
+    tn_unary_ow ? _mm256_storeu_pd(ga + i, _mm256_mul_pd(gv, d)) : _mm256_storeu_pd(ga + i, _mm256_add_pd(_mm256_loadu_pd(ga + i), _mm256_mul_pd(gv, d)));
   }
   if (i < n) tn_unary_f64_bwd_scalar(op, a + i, g + i, ga + i, n - i, 0.0);
 }
@@ -1584,8 +1617,7 @@ static void tn_unary_f32_bwd_vec512(int op,
               _mm512_mul_ps(x, _mm512_sub_ps(one, v)))); break; }
       default: d = tn_vexpf512(x); break; /* 4 exp */
     }
-    _mm512_storeu_ps(ga + i, _mm512_add_ps(
-      _mm512_loadu_ps(ga + i), _mm512_mul_ps(gv, d)));
+    tn_unary_ow ? _mm512_storeu_ps(ga + i, _mm512_mul_ps(gv, d)) : _mm512_storeu_ps(ga + i, _mm512_add_ps(_mm512_loadu_ps(ga + i), _mm512_mul_ps(gv, d)));
   }
   if (i < n) tn_unary_f32_bwd_vec(op, a + i, g + i, ga + i, n - i);
 }
@@ -1657,8 +1689,7 @@ static void tn_unary_f64_bwd_vec512(int op,
               _mm512_mul_pd(x, _mm512_sub_pd(one, v)))); break; }
       default: d = tn_vexp512(x); break;
     }
-    _mm512_storeu_pd(ga + i, _mm512_add_pd(
-      _mm512_loadu_pd(ga + i), _mm512_mul_pd(gv, d)));
+    tn_unary_ow ? _mm512_storeu_pd(ga + i, _mm512_mul_pd(gv, d)) : _mm512_storeu_pd(ga + i, _mm512_add_pd(_mm512_loadu_pd(ga + i), _mm512_mul_pd(gv, d)));
   }
   if (i < n) tn_unary_f64_bwd_vec(op, a + i, g + i, ga + i, n - i);
 }
@@ -2484,25 +2515,25 @@ TN_PAR_BIN(double, tn_bin_f64_par, tn_bin_f64, tn_bin_f64_nt)
    gradiente do lado curto acumula entre fatias: corrida). */
 #define TN_PAR_BIN_BWD(T, NAME, IMPL) \
 typedef struct { \
-  int op, mode, mod, doA, doB; \
+  int op, mode, mod, doA, doB, owA, owB; \
   const T* a; const T* b; const T* g; T* ga; T* gb; \
 } NAME##_ctx; \
 static void NAME##_range(void* vctx, int begin, int end) { \
   NAME##_ctx* x = (NAME##_ctx*)vctx; \
   IMPL(x->op, 0, x->a + begin, x->b + begin, x->g + begin, \
        x->ga + begin, x->gb + begin, end - begin, x->mod, \
-       x->doA, x->doB); \
+       x->doA, x->doB, x->owA, x->owB); \
 } \
 static void NAME(int op, int mode, const T* a, const T* b, \
                  const T* g, T* ga, T* gb, int n, int mod, \
-                 int doA, int doB) { \
+                 int doA, int doB, int owA, int owB) { \
   if (mode != 0) { \
-    IMPL(op, mode, a, b, g, ga, gb, n, mod, doA, doB); \
+    IMPL(op, mode, a, b, g, ga, gb, n, mod, doA, doB, owA, owB); \
     return; \
   } \
   NAME##_ctx ctx; \
   ctx.op = op; ctx.mode = mode; ctx.mod = mod; \
-  ctx.doA = doA; ctx.doB = doB; \
+  ctx.doA = doA; ctx.doB = doB; ctx.owA = owA; ctx.owB = owB; \
   ctx.a = a; ctx.b = b; ctx.g = g; ctx.ga = ga; ctx.gb = gb; \
   tn_par_range(NAME##_range, &ctx, n, 8); \
 }
@@ -2532,17 +2563,20 @@ TN_PAR_UNARY(double, tn_unary_f64_par, tn_unary_f64, tn_unary_f64)
 #endif
 #define TN_PAR_UNARY_BWD(T, NAME, IMPL) \
 typedef struct { \
-  int op; const T* a; const T* g; T* ga; T s; \
+  int op, ow; const T* a; const T* g; T* ga; T s; \
 } NAME##_ctx; \
 static void NAME##_range(void* vctx, int begin, int end) { \
   NAME##_ctx* x = (NAME##_ctx*)vctx; \
+  tn_unary_ow = x->ow; \
   IMPL(x->op, x->a + begin, x->g + begin, x->ga + begin, \
        end - begin, x->s); \
+  tn_unary_ow = 0; \
 } \
 static void NAME(int op, const T* a, const T* g, T* ga, int n, \
-                 T s) { \
+                 T s, int ow) { \
   NAME##_ctx ctx; \
-  ctx.op = op; ctx.a = a; ctx.g = g; ctx.ga = ga; ctx.s = s; \
+  ctx.op = op; ctx.ow = ow; ctx.a = a; ctx.g = g; ctx.ga = ga; \
+  ctx.s = s; \
   tn_par_range(NAME##_range, &ctx, n, 8); \
 }
 TN_PAR_UNARY_BWD(float, tn_unary_f32_bwd_par, tn_unary_f32_bwd)
@@ -3202,20 +3236,20 @@ proc tnBinF32(op, mode: cint, a, b, o: ptr UncheckedArray[float32],
 proc tnBinF64(op, mode: cint, a, b, o: ptr UncheckedArray[float64],
               n, modv: cint) {.importc: "tn_bin_f64_par", nodecl.}
 proc tnBinBwdF32(op, mode: cint, a, b, g, ga, gb: ptr UncheckedArray[float32],
-                 n, modv, doA, doB: cint)
+                 n, modv, doA, doB, owA, owB: cint)
   {.importc: "tn_bin_bwd_f32_par", nodecl.}
 proc tnBinBwdF64(op, mode: cint, a, b, g, ga, gb: ptr UncheckedArray[float64],
-                 n, modv, doA, doB: cint)
+                 n, modv, doA, doB, owA, owB: cint)
   {.importc: "tn_bin_bwd_f64_par", nodecl.}
 proc tnUnaryF32(op: cint, a, o: ptr UncheckedArray[float32], n: cint,
                 s: float32) {.importc: "tn_unary_f32_par", nodecl.}
 proc tnUnaryF64(op: cint, a, o: ptr UncheckedArray[float64], n: cint,
                 s: float64) {.importc: "tn_unary_f64_par", nodecl.}
 proc tnUnaryBwdF32(op: cint, a, g, ga: ptr UncheckedArray[float32],
-                   n: cint, s: float32)
+                   n: cint, s: float32, ow: cint)
   {.importc: "tn_unary_f32_bwd_par", nodecl.}
 proc tnUnaryBwdF64(op: cint, a, g, ga: ptr UncheckedArray[float64],
-                   n: cint, s: float64)
+                   n: cint, s: float64, ow: cint)
   {.importc: "tn_unary_f64_bwd_par", nodecl.}
 proc tnSoftmaxF32(a, o: ptr UncheckedArray[float32], rows, last: cint)
   {.importc: "tn_softmax_f32_par", nodecl.}
@@ -3236,13 +3270,14 @@ proc binKernel[T](op, mode: int, a, b, o: ptr UncheckedArray[T],
     tnBinF64(op.cint, mode.cint, a, b, o, n.cint, modv.cint)
 
 proc binBwdKernel[T](op, mode: int, a, b, g, ga, gb: ptr UncheckedArray[T],
-                     n, modv: int, doA, doB: bool) =
+                     n, modv: int, doA, doB: bool,
+                     owA = false, owB = false) =
   when T is float32:
     tnBinBwdF32(op.cint, mode.cint, a, b, g, ga, gb, n.cint, modv.cint,
-                doA.cint, doB.cint)
+                doA.cint, doB.cint, owA.cint, owB.cint)
   else:
     tnBinBwdF64(op.cint, mode.cint, a, b, g, ga, gb, n.cint, modv.cint,
-                doA.cint, doB.cint)
+                doA.cint, doB.cint, owA.cint, owB.cint)
 
 proc unaryKernel[T](op: int, a, o: ptr UncheckedArray[T], n: int,
                     s: T) =
@@ -3252,11 +3287,11 @@ proc unaryKernel[T](op: int, a, o: ptr UncheckedArray[T], n: int,
     tnUnaryF64(op.cint, a, o, n.cint, s)
 
 proc unaryBwdKernel[T](op: int, a, g, ga: ptr UncheckedArray[T],
-                       n: int, s: T) =
+                       n: int, s: T, ow = false) =
   when T is float32:
-    tnUnaryBwdF32(op.cint, a, g, ga, n.cint, s)
+    tnUnaryBwdF32(op.cint, a, g, ga, n.cint, s, ow.cint)
   else:
-    tnUnaryBwdF64(op.cint, a, g, ga, n.cint, s)
+    tnUnaryBwdF64(op.cint, a, g, ga, n.cint, s, ow.cint)
 
 proc softmaxKernel[T](a, o: ptr UncheckedArray[T], rows, last: int) =
   when T is float32:
@@ -3423,7 +3458,7 @@ proc unaryOp[T](a: Tensor[T], op: int, scalar = 0.0): Tensor[T] =
       unaryBwdKernel(op, src.dataPtr,
                      gradAddr(outT),
                      gradAddr(src),
-                     src.numel, T(scalar))
+                     src.numel, T(scalar), src.gradIsZero)
 
 proc relu*[T](a: Tensor[T]): Tensor[T] = unaryOp(a, 0)
 
@@ -3604,14 +3639,20 @@ proc binary[T](a, b: Tensor[T], f, da, db: proc (x, y: T): T,
         let gp = gradAddr(outT)
         let gap = gradAddr(a)
         let gbp = gradAddr(b)
+        # grad zerado conhecido: escreve sem ler/acumular. Só no
+        # lado de tamanho cheio (broadcast acumula dentro do kernel).
+        let owA = a.gradIsZero and mode in {0, 1, 3}
+        let owB = b.gradIsZero and mode in {0, 2, 4}
         if cast[pointer](a) == cast[pointer](b):
           binBwdKernel(op, mode, a.dataPtr, b.dataPtr, gp, gap, gbp,
-                       data.len, modv, a.requiresGrad, false)
+                       data.len, modv, a.requiresGrad, false,
+                       owA, false)
           binBwdKernel(op, mode, a.dataPtr, b.dataPtr, gp, gap, gbp,
                        data.len, modv, false, b.requiresGrad)
         else:
           binBwdKernel(op, mode, a.dataPtr, b.dataPtr, gp, gap, gbp,
-                       data.len, modv, a.requiresGrad, b.requiresGrad)
+                       data.len, modv, a.requiresGrad, b.requiresGrad,
+                       owA, owB)
       return result
   doAssert a.device == devCpu and b.device == devCpu,
     "broadcast CUDA: só mesmo shape, bias (sufixo) ou escalar por linha"
@@ -4237,6 +4278,8 @@ proc batchGradBase[T](t: Tensor[T], batchIdx: seq[int],
 #include <pthread.h>
 #include <unistd.h>
 #include <time.h>
+#include <sched.h>
+#include <stdio.h>
 #elif defined(_OPENMP)
 #include <omp.h>
 #endif
@@ -4256,7 +4299,29 @@ int tn_gemm_threads(void) {
     const char* e = getenv("OMP_NUM_THREADS");
     if (e) { int v = atoi(e); if (v > 0) cached = v; }
     else {
+      /* CPUs utilizaveis, nao as do host: afinidade do processo
+         e cota cgroup v2 (cpu.max). Em container (Kaggle/Docker)
+         sysconf devolve as CPUs do host e o pool superinscrevia
+         a cota (dezenas de workers p/ 4 vCPU). */
       long n = sysconf(_SC_NPROCESSORS_ONLN);
+      cpu_set_t set;
+      if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+        int a = CPU_COUNT(&set);
+        if (a > 0 && a < n) n = a;
+      }
+      FILE* f = fopen("/sys/fs/cgroup/cpu.max", "r");
+      if (f) {
+        char buf[64];
+        if (fgets(buf, sizeof(buf), f)) {
+          long quota = 0, period = 0;
+          if (sscanf(buf, "%ld %ld", &quota, &period) == 2 &&
+              quota > 0 && period > 0) {
+            long q = (quota + period - 1) / period;
+            if (q >= 1 && q < n) n = q;
+          }
+        }
+        fclose(f);
+      }
       if (n > 0) cached = (int)n;
     }
     if (cached > 64) cached = 64;
@@ -5357,27 +5422,44 @@ static void NAME(const T* __restrict__ g, \
 }
 TN_SCATTER_ROWS(float, tn_scatter_rows_f32)
 TN_SCATTER_ROWS(double, tn_scatter_rows_f64)
-/* Embedding paralelo: fwd copia linhas (dst disjunto por indice);
-   bwd particiona por idx % nthreads (dst disjunto por tarefa,
-   deterministico, sem atomics; cada tarefa varre os indices).
+/* Embedding paralelo: fwd copia linhas (dst disjunto por indice,
+   prefetch da linha de daqui a 4); bwd particiona por FAIXA de
+   idx (dst de cada tarefa e uma faixa contigua do gradiente, que
+   cabe no cache; idx % nthreads espalhava o destino inteiro por
+   tarefa e as tarefas brigavam pelo cache). Deterministico, sem
+   atomics, ordem de acumulacao por linha identica a serial.
+   TORCHNIM_EMB_OLD=1 volta p/ idx % nthreads (A/B).
    Antes serial: embedding 8192x256 Kaggle 6,6 ms contra 3,0
    do PyTorch. */
 #include <stdlib.h>
 typedef void (*tn_task_fn)(void* ctx, int task);
 void tn_parfor(tn_task_fn fn, void* ctx, int ntasks, long long work);
 int tn_gemm_threads(void);
+static void tn_prefetch_row(const void* p, long bytes) {
+#if defined(__GNUC__) || defined(__clang__)
+  const char* c = (const char*)p;
+  for (long off = 0; off < bytes; off += 64)
+    __builtin_prefetch(c + off, 0, 1);
+#else
+  (void)p; (void)bytes;
+#endif
+}
 #define TN_INDEX_ROWS(T, NAME, SERIAL) \
 typedef struct { \
   const T* src; const long* idx; T* dst; T* gx; \
-  int nidx, row, chunk, nparts; \
+  int nidx, row, chunk, nparts, nrows; \
 } NAME##_ctx; \
 static void NAME##_fwd_task(void* vctx, int task) { \
   NAME##_ctx* c = (NAME##_ctx*)vctx; \
   int begin = task * c->chunk; \
   int end = begin + c->chunk < c->nidx ? begin + c->chunk : c->nidx; \
-  for (int i = begin; i < end; i++) \
+  for (int i = begin; i < end; i++) { \
+    if (i + 4 < end) \
+      tn_prefetch_row(c->src + c->idx[i + 4] * c->row, \
+                      (long)sizeof(T) * c->row); \
     memcpy(c->dst + (long)i * c->row, \
            c->src + c->idx[i] * c->row, sizeof(T) * c->row); \
+  } \
 } \
 static void NAME##_fwd(const T* src, const long* idx, T* dst, \
                        int nidx, int row) { \
@@ -5392,15 +5474,22 @@ static void NAME##_fwd(const T* src, const long* idx, T* dst, \
 } \
 static void NAME##_bwd_task(void* vctx, int task) { \
   NAME##_ctx* c = (NAME##_ctx*)vctx; \
+  long lo, hi; \
+  if (c->nrows > 0) { \
+    lo = (long)c->nrows * task / c->nparts; \
+    hi = (long)c->nrows * (task + 1) / c->nparts; \
+  } else { lo = -1; hi = -1; } \
   for (int i = 0; i < c->nidx; i++) { \
-    if ((int)(c->idx[i] % c->nparts) != task) continue; \
-    T* dst = c->gx + c->idx[i] * c->row; \
+    long id = c->idx[i]; \
+    if (c->nrows > 0) { if (id < lo || id >= hi) continue; } \
+    else if ((int)(id % c->nparts) != task) continue; \
+    T* dst = c->gx + id * c->row; \
     const T* src = c->src + (long)i * c->row; \
     for (int j = 0; j < c->row; j++) dst[j] += src[j]; \
   } \
 } \
 static void NAME##_bwd(const T* g, const long* idx, T* gx, \
-                       int nidx, int row) { \
+                       int nidx, int row, int nrows) { \
   int threads = tn_gemm_threads(); \
   const char* e = getenv("TORCHNIM_EW_THREADS"); \
   if (threads <= 1 || (long long)nidx * row < 262144 || \
@@ -5411,6 +5500,7 @@ static void NAME##_bwd(const T* g, const long* idx, T* gx, \
   NAME##_ctx c; \
   c.src = g; c.idx = idx; c.gx = gx; c.nidx = nidx; c.row = row; \
   c.nparts = threads; \
+  c.nrows = getenv("TORCHNIM_EMB_OLD") ? 0 : nrows; \
   tn_parfor(NAME##_bwd_task, &c, threads, \
             (long long)nidx * row * 4); \
 }
@@ -5431,12 +5521,12 @@ proc tnIndexRowsFwdF64(src: ptr UncheckedArray[float64],
 proc tnIndexRowsBwdF32(g: ptr UncheckedArray[float32],
                        idx: ptr UncheckedArray[clong],
                        gx: ptr UncheckedArray[float32],
-                       nidx, row: cint)
+                       nidx, row, nrows: cint)
   {.importc: "tn_index_rows_f32_bwd", nodecl.}
 proc tnIndexRowsBwdF64(g: ptr UncheckedArray[float64],
                        idx: ptr UncheckedArray[clong],
                        gx: ptr UncheckedArray[float64],
-                       nidx, row: cint)
+                       nidx, row, nrows: cint)
   {.importc: "tn_index_rows_f64_bwd", nodecl.}
 
 proc tnScatterRowsF32(g: ptr UncheckedArray[float32],
@@ -5504,11 +5594,13 @@ proc indexSelect*[T](t: Tensor[T], dim: int,
         when T is float32:
           tnIndexRowsBwdF32(gradAddr(outT),
             cast[ptr UncheckedArray[clong]](addr idxCopy[0]),
-            gradAddr(t), idxCopy.len.cint, rowSize.cint)
+            gradAddr(t), idxCopy.len.cint, rowSize.cint,
+            t.shape[0].cint)
         else:
           tnIndexRowsBwdF64(gradAddr(outT),
             cast[ptr UncheckedArray[clong]](addr idxCopy[0]),
-            gradAddr(t), idxCopy.len.cint, rowSize.cint)
+            gradAddr(t), idxCopy.len.cint, rowSize.cint,
+            t.shape[0].cint)
     return result
   var indexMap = newSeq[int](numel(outShape))
   for flat in 0 ..< indexMap.len:

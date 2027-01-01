@@ -261,6 +261,41 @@ Depois, no seu código: `import torchnim`.
   ~0,95×; bug de escrita fora do buffer no max grande achado e
   corrigido com regressão) e cat paralelo (10,5/11,8 →
   7,3/8,1 ms, 0,28–0,31×).
+  **Fatia 2026-12-31 noite (alvos do placar):** embedding backward
+  particiona por faixa de índice (destino contíguo por tarefa;
+  antes `idx % nthreads` espalhava o gradiente inteiro por
+  tarefa) + prefetch da linha seguinte no forward — A/B local
+  intercalado 2,76–3,15 → melhor tempo ~10–14% menor, checksum
+  idêntico (`TORCHNIM_EMB_OLD=1` volta). LayerNorm f32 forward
+  em uma passada (soma e soma de quadrados de `x - x0`, com
+  fallback exato se houver cancelamento; teste com x≈1000) e
+  backward desenrolado (`TORCHNIM_LN_OLD=1` volta). **Grad
+  zerado conhecido** (`gradZero`): depois de `zeroGrad` ou
+  alocação nova, backward binário/unário/LN/RMS/conv escreve sem
+  ler/acumular o grad (o PyTorch faz o equivalente com
+  `grad=None`); segundo ramo no mesmo pai volta a acumular.
+  Escrita manual em `grad` depois de `zeroGrad` exige
+  `touchGrad(t)`. Conv2d f32 k3/s1 pad 0/1 ganhou kernel direto
+  (entrada copiada p/ buffer com borda zero, bloco de 16 saídas
+  em registrador, backward direto nos três lados; sem im2col
+  nem GEMMs por imagem; `TORCHNIM_CONV_OLD=1` volta) — valores e
+  grads conferidos contra o caminho im2col em pad 0/1 e largura
+  ímpar. Host local muito disputado nesta fatia: A/B de conv/LN
+  local ficou em paridade/ruído. Lote Kaggle CPU da noite
+  (Xeon 2,20 GHz, 4 threads, mesma sessão, workloads `_old`):
+  conv direta **19,6 ms (0,44×)** contra 23,0 do im2col na mesma
+  sessão (antes 0,36×); embedding **4,21 ms (0,71×)** contra
+  5,06 do particionamento antigo; LN **8,42 ms (0,72×)**,
+  uma passada empatada com duas (8,89 × 8,91 na rodada 1) —
+  ganho da LN veio do grad zerado, não da passada. Add/mul/sub
+  seguem ~0,37× e exp 0,62×: causa do add segue aberta (relu
+  empata 0,97× no mesmo pool/alocador; skew, NT, chunk, prefetch
+  e loop explícito já descartados com número). Threads agora
+  respeitam afinidade do processo e cota cgroup v2
+  (`cpu.max`), não as CPUs do host — em container o pool não
+  superinscreve mais a cota. Resultado bruto em
+  `colab/bench-pytorch/resultados/kaggle-cpu-2026-12-31-noite.json`.
+  Suíte CPU **79/79**.
   **LayerNorm fundida + RMSNorm (2026-12-30):** LN CPU virou
   kernel de um passe por linha (fwd e bwd, mu/rstd salvos) em vez
   de ~8 passes de ops compostas + grafo; `RMSNorm` nova no mesmo

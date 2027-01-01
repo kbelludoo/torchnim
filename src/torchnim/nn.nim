@@ -541,6 +541,340 @@ proc tnCol2imTF64(dcol, gx: ptr UncheckedArray[float64],
                   padding: cint)
   {.importc: "tn_conv_f64_col2imt", nodecl.}
 
+{.emit: """
+/* Conv direta f32 k3/s1 (pad 0/1): sem im2col (que escrevia e
+   relia n*kdim*hw floats, 9,4 MB no bench 8x32x32x32->64) nem
+   GEMMs pequenos por imagem. A entrada e copiada uma vez p/
+   buffer com borda de 1 zero (1,2 MB no bench): o kernel interno
+   nao checa borda nem cai em escalar nas colunas da ponta.
+   Bloco de 16 saidas em registrador, FMA com peso broadcast.
+   Backward direto nos tres lados; ow_* = grad zerado conhecido
+   (escreve sem acumular). TORCHNIM_CONV_OLD=1 volta p/
+   im2col+GEMM (A/B, lado Nim). */
+#include <stdlib.h>
+#include <string.h>
+typedef void (*tn_task_fn)(void* ctx, int task);
+void tn_parfor(tn_task_fn fn, void* ctx, int ntasks, long long work);
+int tn_gemm_threads(void);
+typedef struct {
+  const float* x; const float* w; const float* bias;
+  const float* g; float* y; float* gx; float* dw; float* dbias;
+  const float* xp; const float* gp;
+  const float* pad_src; float* pad_dst;
+  int n, cin, cout, h, wdt, hout, wout, pad, chunk;
+  int pad_c, pad_h, pad_w;
+  int do_x, do_w, do_b, ow_x, ow_w, ow_b;
+} tn_convd_ctx;
+static void tn_convd_run(void (*task)(void*, int), tn_convd_ctx* c,
+                         int slices, long long work) {
+  int want = tn_gemm_threads() * 2;
+  c->chunk = (slices + want - 1) / want;
+  if (c->chunk < 1) c->chunk = 1;
+  tn_parfor(task, c, (slices + c->chunk - 1) / c->chunk, work);
+}
+static void tn_convd_pad_task(void* vctx, int task) {
+  tn_convd_ctx* c = (tn_convd_ctx*)vctx;
+  int slices = c->n * c->pad_c;
+  int begin = task * c->chunk;
+  int end = begin + c->chunk < slices ? begin + c->chunk : slices;
+  int pw = c->pad_w + 2;
+  for (int s = begin; s < end; s++) {
+    const float* src = c->pad_src + (long)s * c->pad_h * c->pad_w;
+    float* dst = c->pad_dst + (long)s * (c->pad_h + 2) * pw;
+    for (int r = 0; r < c->pad_h; r++)
+      memcpy(dst + (long)(r + 1) * pw + 1,
+             src + (long)r * c->pad_w, sizeof(float) * c->pad_w);
+  }
+}
+static float* tn_convd_padded(tn_convd_ctx* c, const float* src,
+                              int ch, int h, int wdt) {
+  float* dst = (float*)calloc((size_t)c->n * ch * (h + 2) *
+                               (wdt + 2), sizeof(float));
+  c->pad_src = src; c->pad_dst = dst;
+  c->pad_c = ch; c->pad_h = h; c->pad_w = wdt;
+  tn_convd_run(tn_convd_pad_task, c, c->n * ch,
+               (long long)c->n * ch * h * wdt);
+  return dst;
+}
+static void tn_convd_fwd_slice(tn_convd_ctx* c, int s) {
+  int ni = s / c->cout, co = s % c->cout;
+  int pw = c->wdt + 2;
+  /* xp com borda: linha ho+ki, coluna wo+kj (pad ja embutido:
+     pad=1 usa a borda; pad=0 comeca 1 dentro) */
+  int off = 1 - c->pad;
+  const float* xs = c->xp + (long)ni * c->cin * (c->h + 2) * pw;
+  const float* ws = c->w + (long)co * c->cin * 9;
+  float* ys = c->y + ((long)ni * c->cout + co) * c->hout * c->wout;
+  for (int ho = 0; ho < c->hout; ho++) {
+    float* yrow = ys + (long)ho * c->wout;
+    int wo = 0;
+#ifdef TN_NN_AVX2
+    for (; wo + 16 <= c->wout; wo += 16) {
+      __m256 a0 = _mm256_set1_ps(c->bias[co]);
+      __m256 a1 = a0;
+      for (int ci = 0; ci < c->cin; ci++) {
+        const float* xc = xs + (long)ci * (c->h + 2) * pw;
+        const float* wc = ws + ci * 9;
+        for (int ki = 0; ki < 3; ki++) {
+          const float* xrow = xc + (long)(ho + ki + off) * pw + off;
+          __m256 w0 = _mm256_set1_ps(wc[ki * 3]);
+          __m256 w1 = _mm256_set1_ps(wc[ki * 3 + 1]);
+          __m256 w2 = _mm256_set1_ps(wc[ki * 3 + 2]);
+          a0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xrow + wo), a0);
+          a1 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xrow + wo + 8), a1);
+          a0 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xrow + wo + 1), a0);
+          a1 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xrow + wo + 9), a1);
+          a0 = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xrow + wo + 2), a0);
+          a1 = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xrow + wo + 10), a1);
+        }
+      }
+      _mm256_storeu_ps(yrow + wo, a0);
+      _mm256_storeu_ps(yrow + wo + 8, a1);
+    }
+#endif
+    for (; wo < c->wout; wo++) {
+      float acc = c->bias[co];
+      for (int ci = 0; ci < c->cin; ci++) {
+        const float* xc = xs + (long)ci * (c->h + 2) * pw;
+        const float* wc = ws + ci * 9;
+        for (int ki = 0; ki < 3; ki++) {
+          const float* xrow = xc + (long)(ho + ki + off) * pw + off;
+          acc += wc[ki * 3] * xrow[wo] +
+                 wc[ki * 3 + 1] * xrow[wo + 1] +
+                 wc[ki * 3 + 2] * xrow[wo + 2];
+        }
+      }
+      yrow[wo] = acc;
+    }
+  }
+}
+static void tn_convd_fwd_task(void* vctx, int task) {
+  tn_convd_ctx* c = (tn_convd_ctx*)vctx;
+  int slices = c->n * c->cout;
+  int begin = task * c->chunk;
+  int end = begin + c->chunk < slices ? begin + c->chunk : slices;
+  for (int s = begin; s < end; s++) tn_convd_fwd_slice(c, s);
+}
+static void tn_convd_dx_slice(tn_convd_ctx* c, int s) {
+  int ni = s / c->cin, ci = s % c->cin;
+  int pw = c->wout + 2;
+  /* gp com borda: wo = wi - kj + pad -> coluna wi - kj + pad + 1;
+     ho = hi - ki + pad -> linha hi - ki + pad + 1 */
+  const float* gs = c->gp + (long)ni * c->cout * (c->hout + 2) * pw;
+  float* gxs = c->gx + ((long)ni * c->cin + ci) * c->h * c->wdt;
+  for (int hi = 0; hi < c->h; hi++) {
+    float* grow = gxs + (long)hi * c->wdt;
+    int wi = 0;
+#ifdef TN_NN_AVX2
+    for (; wi + 16 <= c->wdt; wi += 16) {
+      __m256 a0 = c->ow_x ? _mm256_setzero_ps()
+                          : _mm256_loadu_ps(grow + wi);
+      __m256 a1 = c->ow_x ? _mm256_setzero_ps()
+                          : _mm256_loadu_ps(grow + wi + 8);
+      for (int co = 0; co < c->cout; co++) {
+        const float* gc = gs + (long)co * (c->hout + 2) * pw;
+        const float* wc = c->w + ((long)co * c->cin + ci) * 9;
+        for (int ki = 0; ki < 3; ki++) {
+          const float* grow2 = gc +
+            (long)(hi - ki + c->pad + 1) * pw + c->pad + 1;
+          __m256 w0 = _mm256_set1_ps(wc[ki * 3]);
+          __m256 w1 = _mm256_set1_ps(wc[ki * 3 + 1]);
+          __m256 w2 = _mm256_set1_ps(wc[ki * 3 + 2]);
+          a0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(grow2 + wi), a0);
+          a1 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(grow2 + wi + 8), a1);
+          a0 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(grow2 + wi - 1), a0);
+          a1 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(grow2 + wi + 7), a1);
+          a0 = _mm256_fmadd_ps(w2, _mm256_loadu_ps(grow2 + wi - 2), a0);
+          a1 = _mm256_fmadd_ps(w2, _mm256_loadu_ps(grow2 + wi + 6), a1);
+        }
+      }
+      _mm256_storeu_ps(grow + wi, a0);
+      _mm256_storeu_ps(grow + wi + 8, a1);
+    }
+#endif
+    for (; wi < c->wdt; wi++) {
+      float acc = c->ow_x ? 0.0f : grow[wi];
+      for (int co = 0; co < c->cout; co++) {
+        const float* gc = gs + (long)co * (c->hout + 2) * pw;
+        const float* wc = c->w + ((long)co * c->cin + ci) * 9;
+        for (int ki = 0; ki < 3; ki++) {
+          const float* grow2 = gc +
+            (long)(hi - ki + c->pad + 1) * pw + c->pad + 1;
+          acc += wc[ki * 3] * grow2[wi] +
+                 wc[ki * 3 + 1] * grow2[wi - 1] +
+                 wc[ki * 3 + 2] * grow2[wi - 2];
+        }
+      }
+      grow[wi] = acc;
+    }
+  }
+}
+static void tn_convd_dx_task(void* vctx, int task) {
+  tn_convd_ctx* c = (tn_convd_ctx*)vctx;
+  int slices = c->n * c->cin;
+  int begin = task * c->chunk;
+  int end = begin + c->chunk < slices ? begin + c->chunk : slices;
+  for (int s = begin; s < end; s++) tn_convd_dx_slice(c, s);
+}
+static void tn_convd_dw_slice(tn_convd_ctx* c, int s) {
+  int co = s / c->cin, ci = s % c->cin;
+  int pw = c->wdt + 2;
+  int off = 1 - c->pad;
+  float* dw = c->dw + ((long)co * c->cin + ci) * 9;
+  float acc[9];
+  for (int k = 0; k < 9; k++) acc[k] = c->ow_w ? 0.0f : dw[k];
+#ifdef TN_NN_AVX2
+  __m256 vacc[9];
+  for (int k = 0; k < 9; k++) vacc[k] = _mm256_setzero_ps();
+#endif
+  for (int ni = 0; ni < c->n; ni++) {
+    const float* gc = c->g +
+      ((long)ni * c->cout + co) * c->hout * c->wout;
+    const float* xc = c->xp +
+      ((long)ni * c->cin + ci) * (c->h + 2) * pw;
+    for (int ho = 0; ho < c->hout; ho++) {
+      const float* grow = gc + (long)ho * c->wout;
+      int wo = 0;
+#ifdef TN_NN_AVX2
+      for (; wo + 16 <= c->wout; wo += 16) {
+        __m256 g0 = _mm256_loadu_ps(grow + wo);
+        __m256 g1 = _mm256_loadu_ps(grow + wo + 8);
+        for (int ki = 0; ki < 3; ki++) {
+          const float* xrow = xc + (long)(ho + ki + off) * pw + off;
+          vacc[ki * 3] = _mm256_fmadd_ps(g0,
+            _mm256_loadu_ps(xrow + wo), vacc[ki * 3]);
+          vacc[ki * 3] = _mm256_fmadd_ps(g1,
+            _mm256_loadu_ps(xrow + wo + 8), vacc[ki * 3]);
+          vacc[ki * 3 + 1] = _mm256_fmadd_ps(g0,
+            _mm256_loadu_ps(xrow + wo + 1), vacc[ki * 3 + 1]);
+          vacc[ki * 3 + 1] = _mm256_fmadd_ps(g1,
+            _mm256_loadu_ps(xrow + wo + 9), vacc[ki * 3 + 1]);
+          vacc[ki * 3 + 2] = _mm256_fmadd_ps(g0,
+            _mm256_loadu_ps(xrow + wo + 2), vacc[ki * 3 + 2]);
+          vacc[ki * 3 + 2] = _mm256_fmadd_ps(g1,
+            _mm256_loadu_ps(xrow + wo + 10), vacc[ki * 3 + 2]);
+        }
+      }
+      for (; wo + 8 <= c->wout; wo += 8) {
+        __m256 g0 = _mm256_loadu_ps(grow + wo);
+        for (int ki = 0; ki < 3; ki++) {
+          const float* xrow = xc + (long)(ho + ki + off) * pw + off;
+          vacc[ki * 3] = _mm256_fmadd_ps(g0,
+            _mm256_loadu_ps(xrow + wo), vacc[ki * 3]);
+          vacc[ki * 3 + 1] = _mm256_fmadd_ps(g0,
+            _mm256_loadu_ps(xrow + wo + 1), vacc[ki * 3 + 1]);
+          vacc[ki * 3 + 2] = _mm256_fmadd_ps(g0,
+            _mm256_loadu_ps(xrow + wo + 2), vacc[ki * 3 + 2]);
+        }
+      }
+#endif
+      for (; wo < c->wout; wo++)
+        for (int ki = 0; ki < 3; ki++) {
+          const float* xrow = xc + (long)(ho + ki + off) * pw + off;
+          acc[ki * 3] += grow[wo] * xrow[wo];
+          acc[ki * 3 + 1] += grow[wo] * xrow[wo + 1];
+          acc[ki * 3 + 2] += grow[wo] * xrow[wo + 2];
+        }
+    }
+  }
+#ifdef TN_NN_AVX2
+  for (int k = 0; k < 9; k++) {
+    float tmp[8];
+    _mm256_storeu_ps(tmp, vacc[k]);
+    for (int t = 0; t < 8; t++) acc[k] += tmp[t];
+  }
+#endif
+  for (int k = 0; k < 9; k++) dw[k] = acc[k];
+}
+static void tn_convd_dw_task(void* vctx, int task) {
+  tn_convd_ctx* c = (tn_convd_ctx*)vctx;
+  int slices = c->cout * c->cin;
+  int begin = task * c->chunk;
+  int end = begin + c->chunk < slices ? begin + c->chunk : slices;
+  for (int s = begin; s < end; s++) tn_convd_dw_slice(c, s);
+}
+static void tn_convd_db_task(void* vctx, int task) {
+  tn_convd_ctx* c = (tn_convd_ctx*)vctx;
+  int begin = task * c->chunk;
+  int end = begin + c->chunk < c->cout ? begin + c->chunk : c->cout;
+  for (int co = begin; co < end; co++) {
+    float acc = c->ow_b ? 0.0f : c->dbias[co];
+    for (int ni = 0; ni < c->n; ni++) {
+      const float* gc = c->g +
+        ((long)ni * c->cout + co) * c->hout * c->wout;
+      int hw = c->hout * c->wout, i = 0;
+#ifdef TN_NN_AVX2
+      __m256 vacc = _mm256_setzero_ps();
+      __m256 vacc2 = _mm256_setzero_ps();
+      for (; i + 16 <= hw; i += 16) {
+        vacc = _mm256_add_ps(vacc, _mm256_loadu_ps(gc + i));
+        vacc2 = _mm256_add_ps(vacc2, _mm256_loadu_ps(gc + i + 8));
+      }
+      for (; i + 8 <= hw; i += 8)
+        vacc = _mm256_add_ps(vacc, _mm256_loadu_ps(gc + i));
+      {
+        float tmp[8];
+        _mm256_storeu_ps(tmp, _mm256_add_ps(vacc, vacc2));
+        for (int t = 0; t < 8; t++) acc += tmp[t];
+      }
+#endif
+      for (; i < hw; i++) acc += gc[i];
+    }
+    c->dbias[co] = acc;
+  }
+}
+static void tn_conv_direct_f32_fwd(const float* x, const float* w,
+    const float* bias, float* y, int n, int cin, int cout,
+    int h, int wdt, int pad) {
+  tn_convd_ctx c;
+  c.x = x; c.w = w; c.bias = bias; c.y = y;
+  c.n = n; c.cin = cin; c.cout = cout; c.h = h; c.wdt = wdt;
+  c.hout = h + 2 * pad - 2; c.wout = wdt + 2 * pad - 2;
+  c.pad = pad;
+  float* xp = tn_convd_padded(&c, x, cin, h, wdt);
+  c.xp = xp;
+  tn_convd_run(tn_convd_fwd_task, &c, n * cout,
+               (long long)n * cout * c.hout * c.wout * cin * 9);
+  free(xp);
+}
+static void tn_conv_direct_f32_bwd(const float* x, const float* w,
+    const float* g, float* gx, float* dw, float* dbias,
+    int n, int cin, int cout, int h, int wdt, int pad,
+    int do_x, int do_w, int do_b, int ow_x, int ow_w, int ow_b) {
+  tn_convd_ctx c;
+  c.x = x; c.w = w; c.g = g; c.gx = gx; c.dw = dw; c.dbias = dbias;
+  c.n = n; c.cin = cin; c.cout = cout; c.h = h; c.wdt = wdt;
+  c.hout = h + 2 * pad - 2; c.wout = wdt + 2 * pad - 2;
+  c.pad = pad; c.do_x = do_x; c.do_w = do_w; c.do_b = do_b;
+  c.ow_x = ow_x; c.ow_w = ow_w; c.ow_b = ow_b;
+  long long work = (long long)n * cout * c.hout * c.wout * cin * 9;
+  if (do_b) tn_convd_run(tn_convd_db_task, &c, cout, work / 9);
+  float* xp = 0;
+  float* gp = 0;
+  if (do_w) {
+    xp = tn_convd_padded(&c, x, cin, h, wdt);
+    c.xp = xp;
+    tn_convd_run(tn_convd_dw_task, &c, cout * cin, work);
+  }
+  if (do_x) {
+    gp = tn_convd_padded(&c, g, cout, c.hout, c.wout);
+    c.gp = gp;
+    tn_convd_run(tn_convd_dx_task, &c, n * cin, work);
+  }
+  free(xp);
+  free(gp);
+}
+""".}
+
+proc tnConvDirectFwd(x, w, bias, y: ptr UncheckedArray[float32],
+                     n, cin, cout, h, wdt, pad: cint)
+  {.importc: "tn_conv_direct_f32_fwd", nodecl.}
+proc tnConvDirectBwd(x, w, g, gx, dw, dbias:
+                       ptr UncheckedArray[float32],
+                     n, cin, cout, h, wdt, pad: cint,
+                     doX, doW, doB, owX, owW, owB: cint)
+  {.importc: "tn_conv_direct_f32_bwd", nodecl.}
+
 proc forward*[T](c: Conv2d[T], x: Tensor[T]): Tensor[T] =
   ## x: [N, Cin, H, W] -> [N, Cout, Hout, Wout], via im2col + matmul
   ## (o autograd atravessa o gather e o matmul sozinho).
@@ -554,7 +888,38 @@ proc forward*[T](c: Conv2d[T], x: Tensor[T]): Tensor[T] =
   let wout = (w + 2 * c.padding - kw) div c.stride + 1
   doAssert hout > 0 and wout > 0
   if x.device == devCpu and x.isContiguous and
-     c.weight.device == devCpu and c.weight.isContiguous:
+     c.weight.device == devCpu and c.weight.isContiguous and
+     c.bias.isContiguous:
+    when T is float32:
+      proc cGetenv(name: cstring): cstring
+        {.importc: "getenv", nodecl.}
+      if kh == 3 and kw == 3 and c.stride == 1 and
+         c.padding <= 1 and cGetenv("TORCHNIM_CONV_OLD") == nil:
+        # Conv direta k3/s1: sem im2col nem GEMMs por imagem.
+        var data = newSeqUninit[T](n * cout * hout * wout)
+        if data.len > 0:
+          tnConvDirectFwd(x.dataPtr, c.weight.dataPtr,
+                          c.bias.dataPtr,
+                          cast[ptr UncheckedArray[T]](addr data[0]),
+                          n.cint, cin.cint, cout.cint, h.cint,
+                          w.cint, c.padding.cint)
+        let weight = c.weight
+        let bias = c.bias
+        let pad = c.padding
+        return node(@[n, cout, hout, wout], data, [x, weight, bias],
+          proc (grad: openArray[T]) =
+            var dummy = newSeq[T](1)
+            let dummyPtr = cast[ptr UncheckedArray[T]](addr dummy[0])
+            tnConvDirectBwd(x.dataPtr, weight.dataPtr,
+              cast[ptr UncheckedArray[T]](unsafeAddr grad[0]),
+              if x.requiresGrad: x.gradPtr else: dummyPtr,
+              if weight.requiresGrad: weight.gradPtr else: dummyPtr,
+              if bias.requiresGrad: bias.gradPtr else: dummyPtr,
+              n.cint, cin.cint, cout.cint, h.cint, w.cint,
+              pad.cint, x.requiresGrad.cint,
+              weight.requiresGrad.cint, bias.requiresGrad.cint,
+              x.gradIsZero.cint, weight.gradIsZero.cint,
+              bias.gradIsZero.cint))
     # Nó único CPU: im2col em kernel C + matmul; backward com
     # col2im em kernel. (Antes: índices montados em Nim a cada
     # forward + gather/scatter escalar no grafo.)
@@ -1097,7 +1462,7 @@ static void NAME(const T* __restrict__ x, \
                  const T* __restrict__ rstd_in, \
                  T* __restrict__ gx, T* __restrict__ dgamma, \
                  T* __restrict__ dbeta, int rows, int cols, \
-                 int do_x, int do_gamma, int do_beta) { \
+                 int do_x, int do_gamma, int do_beta, int ow_x) { \
   for (int r = 0; r < rows; r++) { \
     const T* xr = x + (long)r * cols; \
     const T* gr = g + (long)r * cols; \
@@ -1118,7 +1483,7 @@ static void NAME(const T* __restrict__ x, \
       for (int j = 0; j < cols; j++) { \
         T xhat = (xr[j] - mu) * rstd; \
         T dxhat = gr[j] * gamma[j]; \
-        gxr[j] += coef * ((T)cols * dxhat - s_dxhat - \
+        gxr[j] = (ow_x ? (T)0 : gxr[j]) + coef * ((T)cols * dxhat - s_dxhat - \
                           xhat * s_dxhat_xhat); \
       } \
     } \
@@ -1155,7 +1520,7 @@ static void NAME(const T* __restrict__ x, \
                  const T* __restrict__ g, \
                  const T* __restrict__ rstd_in, \
                  T* __restrict__ gx, T* __restrict__ dgamma, \
-                 int rows, int cols, int do_x, int do_gamma) { \
+                 int rows, int cols, int do_x, int do_gamma, int ow_x) { \
   for (int r = 0; r < rows; r++) { \
     const T* xr = x + (long)r * cols; \
     const T* gr = g + (long)r * cols; \
@@ -1171,7 +1536,7 @@ static void NAME(const T* __restrict__ x, \
       T coef = rstd / (T)cols; \
       for (int j = 0; j < cols; j++) { \
         T xhat = xr[j] * rstd; \
-        gxr[j] += rstd * gr[j] * gamma[j] - coef * xhat * s; \
+        gxr[j] = (ow_x ? (T)0 : gxr[j]) + rstd * gr[j] * gamma[j] - coef * xhat * s; \
       } \
     } \
   } \
@@ -1193,44 +1558,74 @@ static void tn_ln_fwd_f32_vec(const float* __restrict__ x,
     const float* __restrict__ gamma, const float* __restrict__ beta,
     float* __restrict__ y, float* __restrict__ mu_out,
     float* __restrict__ rstd_out, int rows, int cols, double eps) {
+  int ln_old = getenv("TORCHNIM_LN_OLD") ? 1 : 0;
   for (int r = 0; r < rows; r++) {
     const float* xr = x + (long)r * cols;
+    /* Uma passada: soma e soma de quadrados de (x - x0), x0 = xr[0]
+       (deslocamento mantem a variancia estavel); var = E[d^2]-E[d]^2.
+       Se o deslocamento for ruim (cancelamento: var << E[d^2] ou
+       var < 0), refaz a passada exata em volta da media.
+       TORCHNIM_LN_OLD=1 volta p/ duas passadas (A/B). */
+    float x0 = cols > 0 ? xr[0] : 0.0f;
+    __m256 vx0 = _mm256_set1_ps(x0);
     __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
     __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+    __m256 q0 = _mm256_setzero_ps(), q1 = _mm256_setzero_ps();
+    __m256 q2 = _mm256_setzero_ps(), q3 = _mm256_setzero_ps();
     int j = 0;
     for (; j + 32 <= cols; j += 32) {
-      a0 = _mm256_add_ps(a0, _mm256_loadu_ps(xr + j));
-      a1 = _mm256_add_ps(a1, _mm256_loadu_ps(xr + j + 8));
-      a2 = _mm256_add_ps(a2, _mm256_loadu_ps(xr + j + 16));
-      a3 = _mm256_add_ps(a3, _mm256_loadu_ps(xr + j + 24));
-    }
-    for (; j + 8 <= cols; j += 8)
-      a0 = _mm256_add_ps(a0, _mm256_loadu_ps(xr + j));
-    float sum = tn_nn_hsum(_mm256_add_ps(_mm256_add_ps(a0, a1),
-                                         _mm256_add_ps(a2, a3)));
-    for (; j < cols; j++) sum += xr[j];
-    float mu = sum / (float)cols;
-    __m256 vmu = _mm256_set1_ps(mu);
-    a0 = a1 = a2 = a3 = _mm256_setzero_ps();
-    j = 0;
-    for (; j + 32 <= cols; j += 32) {
-      __m256 d0 = _mm256_sub_ps(_mm256_loadu_ps(xr + j), vmu);
-      __m256 d1 = _mm256_sub_ps(_mm256_loadu_ps(xr + j + 8), vmu);
-      __m256 d2 = _mm256_sub_ps(_mm256_loadu_ps(xr + j + 16), vmu);
-      __m256 d3 = _mm256_sub_ps(_mm256_loadu_ps(xr + j + 24), vmu);
-      a0 = _mm256_fmadd_ps(d0, d0, a0);
-      a1 = _mm256_fmadd_ps(d1, d1, a1);
-      a2 = _mm256_fmadd_ps(d2, d2, a2);
-      a3 = _mm256_fmadd_ps(d3, d3, a3);
+      __m256 d0 = _mm256_sub_ps(_mm256_loadu_ps(xr + j), vx0);
+      __m256 d1 = _mm256_sub_ps(_mm256_loadu_ps(xr + j + 8), vx0);
+      __m256 d2 = _mm256_sub_ps(_mm256_loadu_ps(xr + j + 16), vx0);
+      __m256 d3 = _mm256_sub_ps(_mm256_loadu_ps(xr + j + 24), vx0);
+      a0 = _mm256_add_ps(a0, d0); a1 = _mm256_add_ps(a1, d1);
+      a2 = _mm256_add_ps(a2, d2); a3 = _mm256_add_ps(a3, d3);
+      q0 = _mm256_fmadd_ps(d0, d0, q0);
+      q1 = _mm256_fmadd_ps(d1, d1, q1);
+      q2 = _mm256_fmadd_ps(d2, d2, q2);
+      q3 = _mm256_fmadd_ps(d3, d3, q3);
     }
     for (; j + 8 <= cols; j += 8) {
-      __m256 d = _mm256_sub_ps(_mm256_loadu_ps(xr + j), vmu);
-      a0 = _mm256_fmadd_ps(d, d, a0);
+      __m256 d = _mm256_sub_ps(_mm256_loadu_ps(xr + j), vx0);
+      a0 = _mm256_add_ps(a0, d);
+      q0 = _mm256_fmadd_ps(d, d, q0);
     }
-    float vsum = tn_nn_hsum(_mm256_add_ps(_mm256_add_ps(a0, a1),
-                                          _mm256_add_ps(a2, a3)));
-    for (; j < cols; j++) { float d = xr[j] - mu; vsum += d * d; }
-    float rstd = 1.0f / sqrtf(vsum / (float)cols + (float)eps);
+    float sum = tn_nn_hsum(_mm256_add_ps(_mm256_add_ps(a0, a1),
+                                         _mm256_add_ps(a2, a3)));
+    float qsum = tn_nn_hsum(_mm256_add_ps(_mm256_add_ps(q0, q1),
+                                          _mm256_add_ps(q2, q3)));
+    for (; j < cols; j++) {
+      float d = xr[j] - x0; sum += d; qsum += d * d;
+    }
+    float dmu = sum / (float)cols;
+    float mu = x0 + dmu;
+    float var = qsum / (float)cols - dmu * dmu;
+    if (ln_old || var < 0.0f ||
+        var < 1e-4f * (qsum / (float)cols)) {
+      __m256 vmu2 = _mm256_set1_ps(mu);
+      a0 = a1 = a2 = a3 = _mm256_setzero_ps();
+      j = 0;
+      for (; j + 32 <= cols; j += 32) {
+        __m256 d0 = _mm256_sub_ps(_mm256_loadu_ps(xr + j), vmu2);
+        __m256 d1 = _mm256_sub_ps(_mm256_loadu_ps(xr + j + 8), vmu2);
+        __m256 d2 = _mm256_sub_ps(_mm256_loadu_ps(xr + j + 16), vmu2);
+        __m256 d3 = _mm256_sub_ps(_mm256_loadu_ps(xr + j + 24), vmu2);
+        a0 = _mm256_fmadd_ps(d0, d0, a0);
+        a1 = _mm256_fmadd_ps(d1, d1, a1);
+        a2 = _mm256_fmadd_ps(d2, d2, a2);
+        a3 = _mm256_fmadd_ps(d3, d3, a3);
+      }
+      for (; j + 8 <= cols; j += 8) {
+        __m256 d = _mm256_sub_ps(_mm256_loadu_ps(xr + j), vmu2);
+        a0 = _mm256_fmadd_ps(d, d, a0);
+      }
+      float vsum = tn_nn_hsum(_mm256_add_ps(_mm256_add_ps(a0, a1),
+                                            _mm256_add_ps(a2, a3)));
+      for (; j < cols; j++) { float d = xr[j] - mu; vsum += d * d; }
+      var = vsum / (float)cols;
+    }
+    __m256 vmu = _mm256_set1_ps(mu);
+    float rstd = 1.0f / sqrtf(var + (float)eps);
     mu_out[r] = mu;
     rstd_out[r] = rstd;
     __m256 vrstd = _mm256_set1_ps(rstd);
@@ -1252,7 +1647,7 @@ static void tn_ln_bwd_f32_vec(const float* __restrict__ x,
     const float* __restrict__ mu_in,
     const float* __restrict__ rstd_in, float* __restrict__ gx,
     float* __restrict__ dgamma, float* __restrict__ dbeta,
-    int rows, int cols, int do_x, int do_gamma, int do_beta) {
+    int rows, int cols, int do_x, int do_gamma, int do_beta, int ow_x) {
   for (int r = 0; r < rows; r++) {
     const float* xr = x + (long)r * cols;
     const float* gr = g + (long)r * cols;
@@ -1261,7 +1656,35 @@ static void tn_ln_bwd_f32_vec(const float* __restrict__ x,
     __m256 vmu = _mm256_set1_ps(mu);
     __m256 vrstd = _mm256_set1_ps(rstd);
     __m256 s1 = _mm256_setzero_ps(), s2 = _mm256_setzero_ps();
+    __m256 s1b = _mm256_setzero_ps(), s2b = _mm256_setzero_ps();
     int j = 0;
+    for (; j + 16 <= cols; j += 16) {
+      __m256 xhat0 = _mm256_mul_ps(
+        _mm256_sub_ps(_mm256_loadu_ps(xr + j), vmu), vrstd);
+      __m256 gv0 = _mm256_loadu_ps(gr + j);
+      __m256 dxhat0 = _mm256_mul_ps(gv0, _mm256_loadu_ps(gamma + j));
+      __m256 xhat1 = _mm256_mul_ps(
+        _mm256_sub_ps(_mm256_loadu_ps(xr + j + 8), vmu), vrstd);
+      __m256 gv1 = _mm256_loadu_ps(gr + j + 8);
+      __m256 dxhat1 = _mm256_mul_ps(gv1,
+                                    _mm256_loadu_ps(gamma + j + 8));
+      s1 = _mm256_add_ps(s1, dxhat0);
+      s2 = _mm256_fmadd_ps(dxhat0, xhat0, s2);
+      s1b = _mm256_add_ps(s1b, dxhat1);
+      s2b = _mm256_fmadd_ps(dxhat1, xhat1, s2b);
+      if (do_gamma) {
+        _mm256_storeu_ps(dgamma + j, _mm256_fmadd_ps(
+          gv0, xhat0, _mm256_loadu_ps(dgamma + j)));
+        _mm256_storeu_ps(dgamma + j + 8, _mm256_fmadd_ps(
+          gv1, xhat1, _mm256_loadu_ps(dgamma + j + 8)));
+      }
+      if (do_beta) {
+        _mm256_storeu_ps(dbeta + j, _mm256_add_ps(
+          _mm256_loadu_ps(dbeta + j), gv0));
+        _mm256_storeu_ps(dbeta + j + 8, _mm256_add_ps(
+          _mm256_loadu_ps(dbeta + j + 8), gv1));
+      }
+    }
     for (; j + 8 <= cols; j += 8) {
       __m256 xhat = _mm256_mul_ps(
         _mm256_sub_ps(_mm256_loadu_ps(xr + j), vmu), vrstd);
@@ -1276,8 +1699,8 @@ static void tn_ln_bwd_f32_vec(const float* __restrict__ x,
         _mm256_storeu_ps(dbeta + j, _mm256_add_ps(
           _mm256_loadu_ps(dbeta + j), gv));
     }
-    float s_dxhat = tn_nn_hsum(s1);
-    float s_dxhat_xhat = tn_nn_hsum(s2);
+    float s_dxhat = tn_nn_hsum(_mm256_add_ps(s1, s1b));
+    float s_dxhat_xhat = tn_nn_hsum(_mm256_add_ps(s2, s2b));
     for (; j < cols; j++) {
       float xhat = (xr[j] - mu) * rstd;
       float dxhat = gr[j] * gamma[j];
@@ -1302,13 +1725,12 @@ static void tn_ln_bwd_f32_vec(const float* __restrict__ x,
         __m256 val = _mm256_fnmadd_ps(xhat, vs2,
                        _mm256_sub_ps(_mm256_mul_ps(vcols, dxhat),
                                      vs1));
-        _mm256_storeu_ps(gxr + j, _mm256_fmadd_ps(
-          vcoef, val, _mm256_loadu_ps(gxr + j)));
+        ow_x ? _mm256_storeu_ps(gxr + j, _mm256_mul_ps(vcoef, val)) : _mm256_storeu_ps(gxr + j, _mm256_fmadd_ps(vcoef, val, _mm256_loadu_ps(gxr + j)));
       }
       for (; j < cols; j++) {
         float xhat = (xr[j] - mu) * rstd;
         float dxhat = gr[j] * gamma[j];
-        gxr[j] += coef * ((float)cols * dxhat - s_dxhat -
+        gxr[j] = (ow_x ? 0.0f : gxr[j]) + coef * ((float)cols * dxhat - s_dxhat -
                           xhat * s_dxhat_xhat);
       }
     }
@@ -1355,7 +1777,7 @@ static void tn_rms_bwd_f32_vec(const float* __restrict__ x,
     const float* __restrict__ gamma, const float* __restrict__ g,
     const float* __restrict__ rstd_in, float* __restrict__ gx,
     float* __restrict__ dgamma, int rows, int cols,
-    int do_x, int do_gamma) {
+    int do_x, int do_gamma, int ow_x) {
   for (int r = 0; r < rows; r++) {
     const float* xr = x + (long)r * cols;
     const float* gr = g + (long)r * cols;
@@ -1389,12 +1811,11 @@ static void tn_rms_bwd_f32_vec(const float* __restrict__ x,
           _mm256_mul_ps(vrstd, _mm256_mul_ps(
             _mm256_loadu_ps(gr + j),
             _mm256_loadu_ps(gamma + j))));
-        _mm256_storeu_ps(gxr + j, _mm256_add_ps(
-          _mm256_loadu_ps(gxr + j), val));
+        ow_x ? _mm256_storeu_ps(gxr + j, val) : _mm256_storeu_ps(gxr + j, _mm256_add_ps(_mm256_loadu_ps(gxr + j), val));
       }
       for (; j < cols; j++) {
         float xhat = xr[j] * rstd;
-        gxr[j] += rstd * gr[j] * gamma[j] - coef * xhat * s;
+        gxr[j] = (ow_x ? 0.0f : gxr[j]) + rstd * gr[j] * gamma[j] - coef * xhat * s;
       }
     }
   }
@@ -1495,7 +1916,7 @@ typedef struct { \
   const T* x; const T* gamma; const T* g; \
   const T* mu; const T* rstd; T* gx; \
   T* partials; int rows, cols, chunk; \
-  int do_x, do_gamma, do_beta; \
+  int do_x, do_gamma, do_beta, ow_x; \
 } NAME##_ctx; \
 static void NAME##_task(void* vctx, int task) { \
   NAME##_ctx* c = (NAME##_ctx*)vctx; \
@@ -1511,12 +1932,12 @@ static void NAME##_task(void* vctx, int task) { \
        c->rstd + begin, \
        c->gx ? c->gx + (long)begin * c->cols : c->gx, \
        dg, db, end - begin, c->cols, \
-       c->do_x, c->do_gamma, c->do_beta); \
+       c->do_x, c->do_gamma, c->do_beta, c->ow_x); \
 } \
 static void NAME(const T* x, const T* gamma, const T* g, \
                  const T* mu, const T* rstd, T* gx, \
                  T* dgamma, T* dbeta, int rows, int cols, \
-                 int do_x, int do_gamma, int do_beta) { \
+                 int do_x, int do_gamma, int do_beta, int ow_x) { \
   if (!tn_nn_par_ok((long long)rows * cols) || \
       (!do_gamma && !do_beta)) { \
     if (tn_nn_par_ok((long long)rows * cols) && do_x && \
@@ -1524,7 +1945,7 @@ static void NAME(const T* x, const T* gamma, const T* g, \
       /* so dx: linhas disjuntas, sem parcial */ \
     } else { \
       IMPL(x, gamma, g, mu, rstd, gx, dgamma, dbeta, rows, \
-           cols, do_x, do_gamma, do_beta); \
+           cols, do_x, do_gamma, do_beta, ow_x); \
       return; \
     } \
   } \
@@ -1536,6 +1957,7 @@ static void NAME(const T* x, const T* gamma, const T* g, \
   c.gx = gx; c.partials = partials; c.rows = rows; \
   c.cols = cols; c.chunk = chunk; \
   c.do_x = do_x; c.do_gamma = do_gamma; c.do_beta = do_beta; \
+  c.ow_x = ow_x; \
   tn_parfor(NAME##_task, &c, ntasks, (long long)rows * cols); \
   for (int t = 0; t < ntasks; t++) { \
     T* dg = partials + (long)t * 2 * cols; \
@@ -1552,7 +1974,7 @@ TN_LN_BWD_PAR(double, tn_ln_bwd_f64_par, tn_ln_bwd_f64)
 typedef struct { \
   const T* x; const T* gamma; const T* g; const T* rstd; \
   T* gx; T* partials; int rows, cols, chunk; \
-  int do_x, do_gamma; \
+  int do_x, do_gamma, ow_x; \
 } NAME##_ctx; \
 static void NAME##_task(void* vctx, int task) { \
   NAME##_ctx* c = (NAME##_ctx*)vctx; \
@@ -1565,14 +1987,14 @@ static void NAME##_task(void* vctx, int task) { \
   IMPL(c->x + (long)begin * c->cols, c->gamma, \
        c->g + (long)begin * c->cols, c->rstd + begin, \
        c->gx ? c->gx + (long)begin * c->cols : c->gx, dg, \
-       end - begin, c->cols, c->do_x, c->do_gamma); \
+       end - begin, c->cols, c->do_x, c->do_gamma, c->ow_x); \
 } \
 static void NAME(const T* x, const T* gamma, const T* g, \
                  const T* rstd, T* gx, T* dgamma, \
-                 int rows, int cols, int do_x, int do_gamma) { \
+                 int rows, int cols, int do_x, int do_gamma, int ow_x) { \
   if (!tn_nn_par_ok((long long)rows * cols)) { \
     IMPL(x, gamma, g, rstd, gx, dgamma, rows, cols, do_x, \
-         do_gamma); \
+         do_gamma, ow_x); \
     return; \
   } \
   int chunk = tn_nn_chunk(rows); \
@@ -1582,7 +2004,7 @@ static void NAME(const T* x, const T* gamma, const T* g, \
   c.x = x; c.gamma = gamma; c.g = g; c.rstd = rstd; \
   c.gx = gx; c.partials = partials; c.rows = rows; \
   c.cols = cols; c.chunk = chunk; \
-  c.do_x = do_x; c.do_gamma = do_gamma; \
+  c.do_x = do_x; c.do_gamma = do_gamma; c.ow_x = ow_x; \
   tn_parfor(NAME##_task, &c, ntasks, (long long)rows * cols); \
   if (do_gamma) \
     for (int t = 0; t < ntasks; t++) { \
@@ -1605,11 +2027,11 @@ proc tnLnFwdF64(x, gamma, beta, y, mu, rstd:
   {.importc: "tn_ln_fwd_f64_par", nodecl.}
 proc tnLnBwdF32(x, gamma, g, mu, rstd, gx, dgamma, dbeta:
                   ptr UncheckedArray[float32],
-                rows, cols: cint, doX, doGamma, doBeta: cint)
+                rows, cols: cint, doX, doGamma, doBeta, owX: cint)
   {.importc: "tn_ln_bwd_f32_par", nodecl.}
 proc tnLnBwdF64(x, gamma, g, mu, rstd, gx, dgamma, dbeta:
                   ptr UncheckedArray[float64],
-                rows, cols: cint, doX, doGamma, doBeta: cint)
+                rows, cols: cint, doX, doGamma, doBeta, owX: cint)
   {.importc: "tn_ln_bwd_f64_par", nodecl.}
 proc tnRmsFwdF32(x, gamma, y, rstd: ptr UncheckedArray[float32],
                  rows, cols: cint, eps: float64)
@@ -1619,11 +2041,11 @@ proc tnRmsFwdF64(x, gamma, y, rstd: ptr UncheckedArray[float64],
   {.importc: "tn_rms_fwd_f64_par", nodecl.}
 proc tnRmsBwdF32(x, gamma, g, rstd, gx, dgamma:
                    ptr UncheckedArray[float32],
-                 rows, cols: cint, doX, doGamma: cint)
+                 rows, cols: cint, doX, doGamma, owX: cint)
   {.importc: "tn_rms_bwd_f32_par", nodecl.}
 proc tnRmsBwdF64(x, gamma, g, rstd, gx, dgamma:
                    ptr UncheckedArray[float64],
-                 rows, cols: cint, doX, doGamma: cint)
+                 rows, cols: cint, doX, doGamma, owX: cint)
   {.importc: "tn_rms_bwd_f64_par", nodecl.}
 
 type
@@ -1683,7 +2105,7 @@ proc forward*[T](ln: LayerNorm[T], x: Tensor[T]): Tensor[T] =
                      cast[ptr UncheckedArray[T]](addr rstd[0]),
                      gx, dg, db, rows.cint, cols.cint,
                      x.requiresGrad.cint, gamma.requiresGrad.cint,
-                     beta.requiresGrad.cint)
+                     beta.requiresGrad.cint, x.gradIsZero.cint)
         else:
           tnLnBwdF64(xp, gp,
                      cast[ptr UncheckedArray[T]](
@@ -1692,7 +2114,7 @@ proc forward*[T](ln: LayerNorm[T], x: Tensor[T]): Tensor[T] =
                      cast[ptr UncheckedArray[T]](addr rstd[0]),
                      gx, dg, db, rows.cint, cols.cint,
                      x.requiresGrad.cint, gamma.requiresGrad.cint,
-                     beta.requiresGrad.cint))
+                     beta.requiresGrad.cint, x.gradIsZero.cint))
   let mu = mean(x, dim = -1, keepdim = true)
   let centered = x - mu
   let variance = mean(centered * centered, dim = -1, keepdim = true)
@@ -1750,7 +2172,7 @@ proc forward*[T](rn: RMSNorm[T], x: Tensor[T]): Tensor[T] =
                       cast[ptr UncheckedArray[T]](addr rstd[0]),
                       gx, dg, rows.cint, cols.cint,
                       x.requiresGrad.cint,
-                      gamma.requiresGrad.cint)
+                      gamma.requiresGrad.cint, x.gradIsZero.cint)
         else:
           tnRmsBwdF64(xp, gp,
                       cast[ptr UncheckedArray[T]](
@@ -1758,7 +2180,7 @@ proc forward*[T](rn: RMSNorm[T], x: Tensor[T]): Tensor[T] =
                       cast[ptr UncheckedArray[T]](addr rstd[0]),
                       gx, dg, rows.cint, cols.cint,
                       x.requiresGrad.cint,
-                      gamma.requiresGrad.cint))
+                      gamma.requiresGrad.cint, x.gradIsZero.cint))
   let ms = mean(x * x, dim = -1, keepdim = true)
   x * pow(ms + rn.eps, -0.5) * rn.weight
 

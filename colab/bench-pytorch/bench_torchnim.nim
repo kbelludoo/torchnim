@@ -275,7 +275,14 @@ proc benchNorm(reps: int) =
   let rn = initRMSNorm[float32](cols)
   for (name, f) in [
       ("layernorm_fwdbwd", proc(): Tensor[float32] = ln.forward(x)),
+      ("layernorm_fwdbwd_old",
+       proc(): Tensor[float32] = ln.forward(x)),
       ("rmsnorm_fwdbwd", proc(): Tensor[float32] = rn.forward(x))]:
+    # A/B LN: uma passada (padrão) x duas passadas (old)
+    if name == "layernorm_fwdbwd_old":
+      putEnv("TORCHNIM_LN_OLD", "1")
+    else:
+      delEnv("TORCHNIM_LN_OLD")
     let y0 = f()
     let chk = checksum(y0)
     freeGraph(y0)
@@ -329,22 +336,28 @@ proc benchConv(reps: int) =
   let chk = checksum(y0)
   freeGraph(y0)
   let params = @[x, conv.weight, conv.bias]
-  var ts: seq[float64]
-  for _ in 1 .. warmup:
-    zeroGrad(params)
-    let loss = sum(conv.forward(x))
-    loss.backward()
-    freeGraph(loss)
-  for _ in 1 .. reps:
-    zeroGrad(params)
-    let t0 = epochTime()
-    let loss = sum(conv.forward(x))
-    loss.backward()
-    ts.add (epochTime() - t0) * 1000.0
-    freeGraph(loss)
-  report("conv2d_fwdbwd", 8, reps, ts,
-         3.0 * 2.0 * float64(8 * 32 * 32 * 64 * 32 * 9),
-         "GFLOPS", chk)
+  # A/B na mesma sessão: direta (padrão) x im2col+GEMM (old)
+  for (name, old) in [("conv2d_fwdbwd", false),
+                      ("conv2d_fwdbwd_old", true)]:
+    if old: putEnv("TORCHNIM_CONV_OLD", "1")
+    else: delEnv("TORCHNIM_CONV_OLD")
+    var ts: seq[float64]
+    for _ in 1 .. warmup:
+      zeroGrad(params)
+      let loss = sum(conv.forward(x))
+      loss.backward()
+      freeGraph(loss)
+    for _ in 1 .. reps:
+      zeroGrad(params)
+      let t0 = epochTime()
+      let loss = sum(conv.forward(x))
+      loss.backward()
+      ts.add (epochTime() - t0) * 1000.0
+      freeGraph(loss)
+    report(name, 8, reps, ts,
+           3.0 * 2.0 * float64(8 * 32 * 32 * 64 * 32 * 9),
+           "GFLOPS", chk)
+  delEnv("TORCHNIM_CONV_OLD")
 
 proc benchPoolEmb(reps: int) =
   let x = tensor(fillData(64 * 32 * 28 * 28, 1), @[64, 32, 28, 28],
@@ -377,21 +390,27 @@ proc benchPoolEmb(reps: int) =
   let y0 = emb.forward(idx)
   let chk = checksum(y0)
   freeGraph(y0)
-  var ts: seq[float64]
-  for _ in 1 .. warmup:
-    zeroGrad(@[emb.weight])
-    let loss = sum(emb.forward(idx))
-    loss.backward()
-    freeGraph(loss)
-  for _ in 1 .. reps:
-    zeroGrad(@[emb.weight])
-    let t0 = epochTime()
-    let loss = sum(emb.forward(idx))
-    loss.backward()
-    ts.add (epochTime() - t0) * 1000.0
-    freeGraph(loss)
-  report("embedding_fwdbwd", 8192, reps, ts,
-         float64(8192 * 256 * 4 * 2), "GB/s", chk)
+  # A/B: partição por faixa (padrão) x idx % nthreads (old)
+  for (name, old) in [("embedding_fwdbwd", false),
+                      ("embedding_fwdbwd_old", true)]:
+    if old: putEnv("TORCHNIM_EMB_OLD", "1")
+    else: delEnv("TORCHNIM_EMB_OLD")
+    var ts: seq[float64]
+    for _ in 1 .. warmup:
+      zeroGrad(@[emb.weight])
+      let loss = sum(emb.forward(idx))
+      loss.backward()
+      freeGraph(loss)
+    for _ in 1 .. reps:
+      zeroGrad(@[emb.weight])
+      let t0 = epochTime()
+      let loss = sum(emb.forward(idx))
+      loss.backward()
+      ts.add (epochTime() - t0) * 1000.0
+      freeGraph(loss)
+    report(name, 8192, reps, ts,
+           float64(8192 * 256 * 4 * 2), "GB/s", chk)
+  delEnv("TORCHNIM_EMB_OLD")
 
 proc benchMisc(reps: int) =
   ## Transposta 4096x4096, soma 8M, dropout 8M fwd+bwd.

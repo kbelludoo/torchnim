@@ -30,6 +30,34 @@ suite "torchnim fase 2: nn":
     gradcheck([x, conv.weight, conv.bias], proc (): Tensor[float64] =
       sum(tanh(conv.forward(x)) * w))
 
+  test "Conv2d direta f32 k3/s1 == im2col (valores e grads)":
+    var rng = initRand(61)
+    for pad in [0, 1]:
+      let conv = initConv2d[float32](3, 5, 3, rng, stride = 1,
+                                     padding = pad)
+      let x = randn[float32](@[2, 3, 9, 11], rng, 0.5, true)
+      let w = randn[float32](@[2, 5, 9 + 2 * pad - 2,
+                                11 + 2 * pad - 2], rng)
+      zeroGrad([x, conv.weight, conv.bias])
+      let yNew = conv.forward(x)
+      sum(tanh(yNew) * w).backward()
+      let gxNew = x.grad
+      let gwNew = conv.weight.grad
+      let gbNew = conv.bias.grad
+      putEnv("TORCHNIM_CONV_OLD", "1")
+      zeroGrad([x, conv.weight, conv.bias])
+      let yOld = conv.forward(x)
+      sum(tanh(yOld) * w).backward()
+      delEnv("TORCHNIM_CONV_OLD")
+      for i in 0 ..< yNew.numel:
+        check abs(yNew.getFlat(i) - yOld.getFlat(i)) < 1e-4
+      for i in 0 ..< x.numel:
+        check abs(x.grad[i] - gxNew[i]) < 1e-3
+      for i in 0 ..< conv.weight.numel:
+        check abs(conv.weight.grad[i] - gwNew[i]) < 1e-3
+      for i in 0 ..< conv.bias.numel:
+        check abs(conv.bias.grad[i] - gbNew[i]) < 1e-3
+
   test "MaxPool/AvgPool shape e gradcheck":
     var rng = initRand(23)
     let x = randn[float64](@[2, 3, 6, 6], rng, 1.0, true)
@@ -60,6 +88,48 @@ suite "torchnim fase 2: nn":
       check abs(mu) < 1e-9
     gradcheck([x, ln.weight, ln.bias], proc (): Tensor[float64] =
       sum(tanh(ln.forward(x)) * x))
+
+  test "grad zerado: dois ramos acumulam, touchGrad protege manual":
+    # backward escreve sem acumular quando o grad está zerado
+    # conhecido; o segundo ramo no mesmo pai tem que somar.
+    var rng = initRand(53)
+    let x = randn[float64](@[6, 8], rng, 1.0, true)
+    let ln = initLayerNorm[float64](8)
+    zeroGrad(@[x] & ln.parameters)
+    let loss = sum(tanh(ln.forward(x)) * x) + sum(x * x)
+    loss.backward()
+    let gx = x.grad
+    gradcheck([x, ln.weight, ln.bias], proc (): Tensor[float64] =
+      sum(tanh(ln.forward(x)) * x) + sum(x * x))
+    for i in 0 ..< x.numel:
+      check abs(x.grad[i] - gx[i]) < 1e-9
+    # escrita manual depois de zeroGrad + touchGrad: acumula
+    zeroGrad([x])
+    x.grad[0] = 0.25
+    touchGrad(x)
+    sum(x * x).backward()
+    check abs(x.grad[0] - (2 * float64(x.getFlat(0)) + 0.25)) < 1e-9
+
+  test "LayerNorm f32 com deslocamento grande (uma passada)":
+    # x ~ 1000 + ruído: E[x^2]-mu^2 sem deslocamento cancelaria;
+    # a passada deslocada (x - x0) tem que manter a variância.
+    var rng = initRand(59)
+    let ln = initLayerNorm[float32](64)
+    var data = newSeq[float32](8 * 64)
+    for i in 0 ..< data.len:
+      data[i] = 1000.0'f32 + float32(rng.rand(2.0) - 1.0)
+    let x = tensor(data, @[8, 64], true)
+    let y = ln.forward(x)
+    for r in 0 ..< 8:
+      var mu, varr = 0.0
+      for c in 0 ..< 64: mu += float64(y[r, c])
+      mu /= 64
+      for c in 0 ..< 64:
+        let d = float64(y[r, c]) - mu
+        varr += d * d
+      varr /= 64
+      check abs(mu) < 1e-3
+      check abs(varr - 1.0) < 1e-2
 
   test "Dropout: avaliação é identidade, treino escala e zera":
     var rng = initRand(37)
@@ -104,6 +174,7 @@ suite "torchnim fase 2: nn":
       let gwRef = w.grad
       zeroGrad([x, w])
       w.grad[0] = 0.25  # contribuição de outro ramo (embedding)
+      touchGrad(w)      # escrita manual: backward acumula, não sobrescreve
       let lossF = linearCrossEntropyLoss(x, w, targets)
       lossF.backward()
       check abs(lossF.item - lossRef.item) < 1e-9
