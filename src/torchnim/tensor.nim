@@ -929,6 +929,7 @@ proc expand*[T](t: Tensor[T], shape: openArray[int]): Tensor[T] =
 {.emit: """
 #include <math.h>
 #include <stdlib.h>
+#include <string.h>
 /* pool de threads do GEMM (definido no emit do matmul, abaixo) */
 typedef void (*tn_task_fn)(void* ctx, int task);
 void tn_parfor(tn_task_fn fn, void* ctx, int ntasks, long long work);
