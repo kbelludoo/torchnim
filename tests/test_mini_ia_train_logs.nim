@@ -1,5 +1,5 @@
 ## Synthetic fixtures test the trainer, not the quality of a deployed AI.
-import std/[os, json, strutils, tempfiles, unittest]
+import std/[os, json, strutils, tempfiles, unittest, math]
 import ../tools/mini_ia_train_logs
 
 proc mockLog(n: int, reverseHoldout = false, singleAction = false,
@@ -84,4 +84,56 @@ suite "Offline mini IA log trainer":
   test "exact packed ternary format":
     let n = Neuron(w: @[-1,0,1,-1,1], bias: 0.0)
     check packedHex(@[n]) == toHex(0+3+18+0+162,2)
+  test "direct dataset rejects invalid action and feature shape":
+    writeFile(path, mockLog(240))
+    for brokenAction in [-1, actions.len, high(int)]:
+      var d = parseDataset(path, 2, actions)
+      d.rows[35].action = brokenAction
+      let r = fitReport(d, "test_fixture", 2, actions)
+      check r["reason"].getStr() == "invalid_labeled_rows"
+      check not r["eligible_candidate"].getBool()
+      check r["model"].kind == JNull
+    for width in [0, 1, 3]:
+      var d = parseDataset(path, 2, actions)
+      d.rows[35].x.setLen(width)
+      let r = fitReport(d, "test_fixture", 2, actions)
+      check r["reason"].getStr() == "invalid_labeled_rows"
+      check r["model"].kind == JNull
+
+  test "direct dataset rejects nonfinite and out-of-range features":
+    writeFile(path, mockLog(240))
+    for invalid in [NaN, Inf, NegInf, -0.01, 1.01]:
+      var d = parseDataset(path, 2, actions)
+      d.rows[35].x[0] = invalid
+      let r = fitReport(d, "test_fixture", 2, actions)
+      check r["reason"].getStr() == "invalid_labeled_rows"
+      check r["model"].kind == JNull
+
+  test "direct dataset rejects negative and unordered timestamps":
+    writeFile(path, mockLog(240))
+    for brokenTime in [-1'i64, 1'i64]:
+      var d = parseDataset(path, 2, actions)
+      d.rows[192].ts = brokenTime
+      let r = fitReport(d, "test_fixture", 2, actions)
+      check r["reason"].getStr() == "invalid_labeled_rows"
+      check r["model"].kind == JNull
+
+  test "direct dataset refuses invalid configuration":
+    writeFile(path, mockLog(240))
+    let d = parseDataset(path, 2, actions)
+    for features in [0, 17]:
+      expect ValueError:
+        discard fitReport(d, "test_fixture", features, actions)
+    for badNames in [@["0", "0"], newSeq[string](),
+                     @["0", "bad action"]]:
+      expect ValueError:
+        discard fitReport(d, "test_fixture", 2, badNames)
+
+  test "direct dataset refuses impossible metadata and excess rows":
+    for d in [Dataset(rejected: -1), Dataset(observations: -1),
+              Dataset(rows: newSeq[Sample](50_001))]:
+      let r = fitReport(d, "test_fixture", 2, actions)
+      check r["reason"].getStr() == "invalid_dataset_metadata"
+      check r["model"].kind == JNull
+
   removeDir(tmp)

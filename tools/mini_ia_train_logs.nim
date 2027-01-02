@@ -29,7 +29,7 @@ proc validName(s: string): bool =
   s.len > 0 and s.len <= 80 and
     s.allCharsInSet({'a'..'z', 'A'..'Z', '0'..'9', '-', '_', '.'})
 
-proc parseDataset*(path: string, features: int, actions: seq[string]): Dataset =
+proc validateConfig(features: int, actions: seq[string]) =
   if features notin 1..16 or actions.len notin 1..16:
     raise newException(ValueError, "feature/action count outside 1..16")
   var names = initHashSet[string]()
@@ -37,6 +37,18 @@ proc parseDataset*(path: string, features: int, actions: seq[string]): Dataset =
     if not validName(action) or action in names:
       raise newException(ValueError, "invalid or duplicate action")
     names.incl(action)
+
+proc validSample(row: Sample, features, actionCount: int): bool =
+  if row.ts < 0 or row.action < 0 or row.action >= actionCount or
+     row.x.len != features:
+    return false
+  for value in row.x:
+    if value.classify in {fcNan, fcInf, fcNegInf} or value < 0 or value > 1:
+      return false
+  true
+
+proc parseDataset*(path: string, features: int, actions: seq[string]): Dataset =
+  validateConfig(features, actions)
   if getFileSize(path) > MaxBytes:
     raise newException(ValueError, "log exceeds 16 MiB; use an audited chronological segment")
   for line in lines(path):
@@ -170,15 +182,26 @@ proc packedHex*(model: seq[Neuron]): string =
 proc fitReport*(data: Dataset, project: string, features: int,
                 actions: seq[string]): JsonNode =
   if not validName(project): raise newException(ValueError, "invalid project name")
+  validateConfig(features, actions)
   result = %*{
     "schema": 1, "project": project, "features": features, "actions": actions,
     "labeled_rows": data.rows.len, "rejected_rows": data.rejected,
     "observation_only_rows": data.observations, "eligible_candidate": false,
     "deployment_approved": false, "model": newJNull()
   }
+  if data.rejected < 0 or data.observations < 0 or data.rows.len > MaxRows:
+    result["reason"] = %"invalid_dataset_metadata"
+    return
   if data.rejected > 0:
     result["reason"] = %"invalid_labeled_rows"
     return
+  # Dataset and Sample are public: callers may construct them without
+  # parseDataset. Validate before indexing, splitting or fitting a model.
+  for i, row in data.rows:
+    if not validSample(row, features, actions.len) or
+       (i > 0 and row.ts < data.rows[i-1].ts):
+      result["reason"] = %"invalid_labeled_rows"
+      return
   if data.rows.len < MinTrain + MinHoldout:
     result["reason"] = %"insufficient_labeled_data"
     return
