@@ -133,6 +133,33 @@ suite "torchnim fase 1: broadcasting e elementwise":
       sum(log(exp(a) / b) + sqrt(a * b) + pow(a, 3.0) +
           clamp(a - b, -0.5, 0.5) * 2.0 - 1.0))
 
+  test "borda de clamp/abs: subgradiente 0 nos kinks (float64 e float32)":
+    # Subgradiente escolhido nos kinks: 0 no limite do clamp (x <= lo ou
+    # x >= hi) e 0 em abs(0), como no PyTorch; fora: clamp'=1 em (lo, hi),
+    # abs'=sinal(x). Limitação: CPU, float32/float64; o gradcheck usa
+    # float64 e pontos longe dos kinks (diferença central eps=1e-6).
+    let a = tensor(@[-2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0],
+                   requiresGrad = true)
+    let w = tensor(@[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    zeroGrad([a])
+    sum((clamp(a, -1.0, 1.0) + abs(a)) * w).backward()
+    check a.grad == @[-1.0, -2.0, 0.0, 4.0, 10.0, 6.0, 7.0]
+    let af = tensor(@[-1.0'f32, 0.0'f32, 1.0'f32], requiresGrad = true)
+    zeroGrad([af])
+    sum(clamp(af, -1.0, 1.0) + abs(af)).backward()
+    check af.grad == @[-1.0'f32, 1.0'f32, 1.0'f32]
+
+  test "gradcheck: clamp e abs fora dos pontos de borda":
+    # Pontos a >= 0.2 de -1, 0 e 1: a diferença central não cruza kink.
+    let a = tensor(@[-1.7, -0.8, -0.3, 0.2, 0.7, 1.4],
+                   requiresGrad = true)
+    let wc = tensor(@[1.5, 2.0, 0.7, 0.5, 3.0, 1.2])
+    let wa = tensor(@[2.0, 1.5, 1.0, 1.5, 0.5, 2.5])
+    gradcheck([a], proc (): Tensor[float64] =
+      sum(clamp(a, -1.0, 1.0) * wc))
+    gradcheck([a], proc (): Tensor[float64] =
+      sum(abs(a) * wa))
+
 suite "torchnim fase 1: reduções, softmax, cat":
   test "sum/mean/max/argmax por dim":
     let a = tensor(@[@[1.0, 2.0, 3.0], @[4.0, 5.0, 6.0]])
