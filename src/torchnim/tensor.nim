@@ -127,6 +127,8 @@ proc unravel*(flat: int, shape: openArray[int]): seq[int] =
     rest = rest div shape[i]
 
 proc ravel*(idx: openArray[int], shape: openArray[int]): int =
+  doAssert idx.len == shape.len,
+    &"ravel: idx com {idx.len} dims para shape com {shape.len} dims"
   for i in 0 ..< shape.len:
     result = result * shape[i] + idx[i]
 

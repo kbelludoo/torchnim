@@ -259,3 +259,17 @@ suite "torchnim fase 1: matmul em lote e float32":
     # Linear aceita entrada N-d: [..., in] -> [..., out]
     let x3 = randn[float32](@[5, 7, 2], rng)
     check layer.forward(x3).shape == @[5, 7, 3]
+
+suite "ravel: contrato de rank":
+  test "válidos e escalar vazio":
+    check ravel([1, 2], [3, 4]) == 6
+    check ravel([2], [5]) == 2
+    check ravel([1, 0, 2], [2, 3, 4]) == 14
+    check ravel(newSeq[int](), newSeq[int]()) == 0
+    check ravel(unravel(14, [2, 3, 4]), [2, 3, 4]) == 14
+  test "rank curto e longo falham alto":
+    expect AssertionDefect: discard ravel([1], [3, 4])
+    expect AssertionDefect: discard ravel(newSeq[int](), [3])
+    expect AssertionDefect: discard ravel([1, 2, 99], [3, 4])
+    expect AssertionDefect: discard ravel([1, 2], [3])
+    expect AssertionDefect: discard ravel([5], newSeq[int]())
